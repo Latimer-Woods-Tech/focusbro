@@ -1,5 +1,5 @@
-# FocusBro — Architecture Plan & Deployment Backlog
-**Version:** 1.0 | **Date:** 2026-03-25 | **Status:** Authoritative Planning Document
+# FocusBro — Historical Pre-Build Architecture Plan & Backlog (2026-03-25)
+**Version:** 1.0 | **Date:** 2026-03-25 | **Status:** Historical / Superseded — see canonical [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for live architecture and [`docs/IMPROVEMENT_PLAN.md`](./docs/IMPROVEMENT_PLAN.md) for current execution gates.
 
 ---
 

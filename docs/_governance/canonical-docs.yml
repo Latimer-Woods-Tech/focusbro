@@ -1,5 +1,5 @@
 version: 1
-last_updated: 2026-05-28
+last_updated: '2026-11-28'
 policy: docs/_catalog/agent-truth-map.json
 defaults:
   owner: focusbro
@@ -9,6 +9,39 @@ defaults:
 canonical_docs:
   - path: README.md
     owner: focusbro
+    verified_at: '2026-11-28'
+    verified_by:
+      - gemini-ed33c801
     scope: Repo entry point and current orientation.
     truth_sources:
+      - source-code
+      - manual-review
+  - path: CLAUDE.md
+    owner: focusbro
+    verified_at: '2026-11-28'
+    verified_by:
+      - gemini-ed33c801
+    scope: Repo-local standing orders and runtime constraints.
+    truth_sources:
+      - source-code
+      - manual-review
+  - path: docs/VISION.md
+    owner: focusbro
+    scope: Product thesis, focus/wellness wedge, and monetization guardrails.
+    truth_sources:
+      - manual-review
+  - path: docs/ARCHITECTURE.md
+    owner: focusbro
+    verified_at: '2026-11-28'
+    verified_by:
+      - gemini-ed33c801
+    scope: Single authoritative system architecture (Worker, D1 migrations 0001-0019, KV, mobile).
+    truth_sources:
+      - source-code
+      - github-workflows
+  - path: docs/REQUIREMENTS.md
+    owner: focusbro
+    scope: Functional, privacy/retention, and quality requirements.
+    truth_sources:
+      - source-code
       - manual-review

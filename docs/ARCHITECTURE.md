@@ -1,14 +1,20 @@
 ---
-verified: "2026-07-26"
-verified_by: agent (repository, CI/deploy history, production health, and read-only D1 inspection)
-last_updated: "2026-07-26"
+verified: '2026-11-28'
+verified_by:
+  - agent (repository, CI/deploy history, production health, and read-only D1 inspection)
+  - gemini-ed33c801 (reconciled migrations 0006 -> 0019 and retired root ARCHITECTURE_PLAN split-brain)
+last_updated: '2026-11-28'
 ---
 
 # FocusBro — Architecture
 
+**Last Updated:** 2026-11-28
+
+> Canonical architecture reference for `focusbro`. The March 2026 pre-build backlog at [`../ARCHITECTURE_PLAN.md`](../ARCHITECTURE_PLAN.md) is preserved solely as historical context.
+
 ## Current system
 
-FocusBro is a single Cloudflare Worker serving `https://focusbro.net`. It uses
+FocusBro is a single Cloudflare Worker serving `https://focusbro.net` (with mobile packaging under `mobile/`). It uses
 itty-router, Cloudflare D1, and Cloudflare KV; there is no Pages, Neon, or
 separate application runtime. The Worker serves the generated acquisition shell
 from `api/src/html.js` (built from `public/index.html`) and focused server-owned
@@ -17,7 +23,7 @@ surfaces such as `/me/`, `/me/report`, and `/coach/` from Worker modules.
 | Component | Current implementation |
 |---|---|
 | Runtime and routes | Cloudflare Worker, `api/src/index.js`, itty-router |
-| Database | D1 `focusbro-db`, immutable migrations through `0006_sync_device_log_schema` |
+| Database | D1 `focusbro-db`, immutable migrations through `0019_retention_purge_indexes.sql` (`migrations/`) |
 | Cache | KV binding `KV_CACHE` |
 | Authentication | PBKDF2 password hashes, revocable hash-only sessions, secure HttpOnly cookies |
 | Delivery | Minute cron for accountability check-ins; Web Push and consent-gated text boundaries |
