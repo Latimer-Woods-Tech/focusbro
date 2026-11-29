@@ -4,23 +4,17 @@ policy: docs/_catalog/agent-truth-map.json
 defaults:
   owner: focusbro
   status: canonical
-  fidelity: owner-reviewed
+  fidelity: unverified
   quality: usable
 canonical_docs:
   - path: README.md
     owner: focusbro
-    verified_at: '2026-11-28'
-    verified_by:
-      - gemini-ed33c801
     scope: Repo entry point and current orientation.
     truth_sources:
       - source-code
       - manual-review
   - path: CLAUDE.md
     owner: focusbro
-    verified_at: '2026-11-28'
-    verified_by:
-      - gemini-ed33c801
     scope: Repo-local standing orders and runtime constraints.
     truth_sources:
       - source-code
@@ -32,10 +26,7 @@ canonical_docs:
       - manual-review
   - path: docs/ARCHITECTURE.md
     owner: focusbro
-    verified_at: '2026-11-28'
-    verified_by:
-      - gemini-ed33c801
-    scope: Single authoritative system architecture (Worker, D1 migrations 0001-0019, KV, mobile).
+    scope: Single authoritative system architecture (Worker, D1 migrations 0000-0019, KV, R2 AUDIO bucket focusbro-audio, mobile).
     truth_sources:
       - source-code
       - github-workflows
