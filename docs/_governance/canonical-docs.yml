@@ -1,14 +1,38 @@
 version: 1
-last_updated: 2026-05-28
+last_updated: '2026-11-28'
 policy: docs/_catalog/agent-truth-map.json
 defaults:
   owner: focusbro
   status: canonical
-  fidelity: owner-reviewed
+  fidelity: unverified
   quality: usable
 canonical_docs:
   - path: README.md
     owner: focusbro
     scope: Repo entry point and current orientation.
     truth_sources:
+      - source-code
+      - manual-review
+  - path: CLAUDE.md
+    owner: focusbro
+    scope: Repo-local standing orders and runtime constraints.
+    truth_sources:
+      - source-code
+      - manual-review
+  - path: docs/VISION.md
+    owner: focusbro
+    scope: Product thesis, focus/wellness wedge, and monetization guardrails.
+    truth_sources:
+      - manual-review
+  - path: docs/ARCHITECTURE.md
+    owner: focusbro
+    scope: Single authoritative system architecture (Worker, D1 migrations 0000-0019, KV, R2 AUDIO bucket focusbro-audio, mobile).
+    truth_sources:
+      - source-code
+      - github-workflows
+  - path: docs/REQUIREMENTS.md
+    owner: focusbro
+    scope: Functional, privacy/retention, and quality requirements.
+    truth_sources:
+      - source-code
       - manual-review
