@@ -1,0 +1,8 @@
+# Path-scoped ownership routing (aligned with Latimer-Woods-Tech org standard)
+# Note: .github/CODEOWNERS is a RULE_PATHS file requiring deliberate founder release.
+* @adrper79-dot @factory-cross-repo[bot]
+.github/ @adrper79-dot @factory-cross-repo[bot]
+packages/ @adrper79-dot @factory-cross-repo[bot]
+scripts/ @adrper79-dot @factory-cross-repo[bot]
+docs/** @adrper79-dot @factory-cross-repo[bot]
+*.md @adrper79-dot @factory-cross-repo[bot]
