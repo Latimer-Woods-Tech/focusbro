@@ -43,6 +43,7 @@ on:
     paths:
       - 'mobile/**'
       - '.github/workflows/android-release.yml'
+      - '.github/scripts/android-release-structure.test.sh'
 
 concurrency:
   group: android-release-${{ github.ref }}

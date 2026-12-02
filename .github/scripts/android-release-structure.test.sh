@@ -24,12 +24,68 @@ chk("unsigned has no google-github-actions", "google-github-actions" not in u)
 chk("unsigned never mentions gcloud", "gcloud" not in u)
 chk("unsigned has no secrets. reference", "secrets." not in u)
 chk("unsigned has no keystore env", "KEYSTORE" not in u and "bundleRelease" not in u and "assembleRelease" not in u)
-chk("unsigned runs only on pull_request", "pull_request" in jobs.get("unsigned", {}).get("if", ""))
 chk("signed is the ONLY id-token: write job", [j for j in jobs if perms(j).get("id-token") == "write"] == ["signed"])
-cond = jobs.get("signed", {}).get("if", "")
-chk("signed if never admits pull_request", "pull_request" not in cond)
-chk("signed if requires main for dispatch", "github.ref == 'refs/heads/main'" in cond and "workflow_dispatch" in cond)
-chk("signed if admits tags only via push", "refs/tags/android-v" in cond)
+import re
+def tokenize(src):
+    toks, i = [], 0
+    while i < len(src):
+        m = re.compile(r"\s+|'[^']*'|==|!=|&&|\|\||[!(),]|[A-Za-z_][A-Za-z0-9_.]*").match(src, i)
+        if not m: raise ValueError("unsupported token at %r" % src[i:i+10])
+        if not m.group().isspace(): toks.append(m.group())
+        i = m.end()
+    return toks
+def evaluate(expr, ctx):
+    e = expr.strip()
+    if e.startswith("${{") and e.endswith("}}"): e = e[3:-2]
+    t = tokenize(e); pos = [0]
+    def peek(): return t[pos[0]] if pos[0] < len(t) else None
+    def eat(x=None):
+        v = peek()
+        if v is None or (x is not None and v != x): raise ValueError("unexpected %r" % v)
+        pos[0] += 1; return v
+    def prim():
+        v = eat()
+        if v == "(":
+            r = orx(); eat(")"); return r
+        if v == "!": return not prim()
+        if v.startswith("'"): return v[1:-1]
+        if v in ("true", "false"): return v == "true"
+        if v == "startsWith":
+            eat("("); a = orx(); eat(","); b = orx(); eat(")")
+            return str(a).lower().startswith(str(b).lower())
+        if v in ("github.event_name", "github.ref"): return ctx[v[7:]]
+        raise ValueError("unsupported identifier %r" % v)
+    def eq():
+        l = prim()
+        while peek() in ("==", "!="):
+            o = eat(); r = prim()
+            l = (str(l).lower() == str(r).lower()) if o == "==" else (str(l).lower() != str(r).lower())
+        return l
+    def andx():
+        l = eq()
+        while peek() == "&&":
+            eat(); r = eq(); l = bool(l) and bool(r)
+        return l
+    def orx():
+        l = andx()
+        while peek() == "||":
+            eat(); r = andx(); l = bool(l) or bool(r)
+        return l
+    r = orx()
+    if peek() is not None: raise ValueError("trailing tokens")
+    return bool(r)
+FIX = [
+ ("pull_request", "refs/pull/1/merge", False, True),
+ ("push", "refs/tags/android-v1.2.3", True, False),
+ ("workflow_dispatch", "refs/heads/main", True, False),
+ ("workflow_dispatch", "refs/heads/feature-x", False, False),
+]
+conds = {j: (jobs.get(j) or {}).get("if") for j in ("signed", "unsigned")}
+for ev, ref, es, eu in FIX:
+    for j, exp in (("signed", es), ("unsigned", eu)):
+        try: got = evaluate(conds[j], {"event_name": ev, "ref": ref})
+        except Exception as x: got = "error: %s" % x
+        chk("%s on %s %s -> %s" % (j, ev, ref, exp), got is exp)
 chk("no self-hosted runners", all("self-hosted" not in json.dumps(j.get("runs-on", "")) for j in jobs.values()))
 for n, o in res: print(("PASS " if o else "FAIL ") + n)
 sys.exit(0 if all(o for _, o in res) else 1)
