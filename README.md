@@ -61,3 +61,7 @@ Actions secret `CLOUDFLARE_API_TOKEN`. Never paste a value into a doc or PR.
 
 `CLAUDE.md` holds the rules for people and agents working here.
 `ARCHITECTURE_PLAN.md` and `PRODUCT_PRINCIPLES.md` explain the design.
+
+## License
+
+All rights reserved. The source is published for viewing; see [LICENSE](LICENSE).
