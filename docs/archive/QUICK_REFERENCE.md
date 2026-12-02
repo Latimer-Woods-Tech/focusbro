@@ -1,3 +1,5 @@
+> SUPERSEDED: current deploy and rollback steps are in [docs/runbooks/deploy-and-rollback.md](../runbooks/deploy-and-rollback.md). This file is kept for history.
+
 # FocusBro API - Quick Reference Guide
 
 A quick lookup for all API files, endpoints, and commands.
