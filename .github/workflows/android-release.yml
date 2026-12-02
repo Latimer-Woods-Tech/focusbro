@@ -8,8 +8,10 @@ name: Android Release — build + sign (AAB + APK)
 #   - workflow_dispatch: signed AAB + APK; optional Firebase App Distribution
 #     to the emails in `distribute_to`.
 #   - tags android-vX.Y.Z: signed AAB + APK (versionName from the tag).
-#   - pull_request touching mobile/** or this file: the same signed build, so a
-#     native change proves the build + signing rail before merge. Never distributes.
+#   - pull_request touching mobile/** or this file: job `unsigned` only, an
+#     UNSIGNED debug compile. It has contents: read, NO id-token, NO GCP auth, NO
+#     secrets and no signing. Signing runs only in job `signed`, which is limited
+#     to tags and workflow_dispatch on main. Never distributes.
 #
 # Secrets: GCP Secret Manager (factory-495015) via WIF ONLY — no GitHub secrets
 # (Standing Law 3). factory-sa needs secretAccessor on:
@@ -41,6 +43,7 @@ on:
     paths:
       - 'mobile/**'
       - '.github/workflows/android-release.yml'
+      - '.github/scripts/android-release-structure.test.sh'
 
 concurrency:
   group: android-release-${{ github.ref }}
@@ -48,10 +51,63 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write   # WIF → GCP Secret Manager
 
 jobs:
-  build:
+  unsigned:
+    # Pull request path: compile only, no release credentials of any kind.
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+
+      - name: Workflow structure test (no secrets, no id-token on the PR job)
+        run: bash .github/scripts/android-release-structure.test.sh
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          accept-android-sdk-licenses: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Capacitor sync
+        working-directory: mobile
+        run: npx cap sync android
+
+      - name: Compile unsigned debug build
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+  signed:
+    # Release path only: tags and workflow_dispatch on main. Never a pull_request.
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    permissions:
+      contents: read
+      id-token: write   # WIF → GCP Secret Manager (this job only)
     # Android SDK build tools (aapt2) are x86_64-only.
     runs-on: ubuntu-latest
     timeout-minutes: 30
