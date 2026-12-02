@@ -53,6 +53,7 @@ permissions:
 jobs:
   build:
     # Android SDK build tools (aapt2) are x86_64-only.
+    # hosted-runner-justified: holds the Play upload keystore via GCP WIF (production signing secret); D613
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:

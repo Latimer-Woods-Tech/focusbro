@@ -16,7 +16,8 @@ on:
 
 jobs:
   lighthouse:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 20
     # For the post-deploy trigger, only run when the deploy actually succeeded.
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     steps:

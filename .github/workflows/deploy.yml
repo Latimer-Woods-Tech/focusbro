@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   deploy:
+    # hosted-runner-justified: holds PRODUCTION secrets (Cloudflare deploy token); D613
     runs-on: ubuntu-latest
     
     steps:
