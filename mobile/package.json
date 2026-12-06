@@ -22,7 +22,7 @@
     "@capawesome-team/capacitor-android-foreground-service": "^8.1.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "^8.5.2",
+    "@capacitor/cli": "^8.6.3",
     "sharp": "^0.35.4"
   }
 }
