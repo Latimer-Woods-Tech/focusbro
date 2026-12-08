@@ -502,6 +502,7 @@ async function deliverText(env, row, message, opts = {}) {
 
   const cap = await reserveSmsSegments(env, {
     scopeKey: row.user_id || to,
+    secondaryScopeKey: to,
     segments: 1,
     nowISO: opts.nowISO,
   });

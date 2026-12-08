@@ -370,4 +370,59 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
     expect(s.sent).toBe(1);
   });
+
+  it('shares one 5/day cap across scheduled user check-ins and inbound STOP/HELP phone replies (5 scheduled + 3 HELP => 5 total segments, never 8) and 0020 carries -- ROLLBACK:', async () => {
+    const migSql = readFileSync(fileURLToPath(new URL('../../../migrations/0020_sms_send_counters.sql', import.meta.url)), 'utf8');
+    expect(migSql).toMatch(/^-- ROLLBACK:/m);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(DAYTIME));
+      const handlers = {};
+      const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+      registerConsentRoutes(router, {
+        getAuthToken: () => null, verifyToken: async () => null,
+        jsonResponse: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+        generateUUID: () => crypto.randomUUID(),
+        verifyInboundSignature: async () => true,
+      });
+
+      db.sqlite.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+        VALUES ('cm1', 'u1', 'open the tax folder', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active')`).run();
+      for (let i = 1; i <= 5; i++) {
+        const ts = `2026-07-06T15:5${i}:00.000Z`;
+        db.sqlite.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+          VALUES (?, 'cm1', 'u1', ?, 'text', 'pending')`).run(`ci_cap_${i}`, ts);
+      }
+
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      const envOn = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+
+      const s = await runDueCheckins(envOn, { now: DAYTIME });
+      expect(s.sent).toBe(5);
+      expect(telnyxCalls(spy)).toHaveLength(5);
+
+      const post = (id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
+        method: 'POST',
+        headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
+        body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
+      }), envOn);
+
+      for (let h = 1; h <= 3; h++) {
+        const r = await post(`evt_help_after_5_${h}`, 'HELP');
+        expect(r.status).toBe(200);
+      }
+      // Daily 5-per-user/phone cap already reached by the 5 scheduled texts -> ZERO extra HELP texts!
+      expect(telnyxCalls(spy)).toHaveLength(5);
+
+      // STOP still revokes consent in D1 even when the outbound confirmation text is capped at 5/day!
+      const rStop = await post('evt_stop_after_5', 'STOP');
+      expect(rStop.status).toBe(200);
+      expect(db.sqlite.prepare('SELECT status FROM contact_consent WHERE id = ?').get('cc1').status).toBe('revoked');
+      expect(telnyxCalls(spy)).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

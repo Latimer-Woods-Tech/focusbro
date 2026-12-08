@@ -424,6 +424,7 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       }
       const cap = await reserveSmsSegments(env, {
         scopeKey: (opts && opts.scopeKey) || to,
+        secondaryScopeKey: to,
         segments: 1,
         nowISO: opts && opts.nowISO,
       });
@@ -694,19 +695,22 @@ export function registerConsentRoutes(router, ctx) {
       ).bind(phone).all();
       if (!((holders && holders.results) || []).length) return finish({ ok: true, ignored: 'unknown_number' });
 
-      // ── Compliance keywords first (STOP always wins; HELP is informational) ──
-      if (isStopKeyword(text)) {
-        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms' });
-        await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: phone });
-        return finish({ ok: true, action: 'opted_out' });
-      }
-      if (isHelpKeyword(text)) {
-        await sendSms(env, phone, helpReplyCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: phone });
-        return finish({ ok: true, action: 'help' });
-      }
       const user = await env.DB.prepare(
         `SELECT id FROM users WHERE phone = ? AND phone_verified_at IS NOT NULL`,
       ).bind(phone).first();
+      const inboundNowISO = new Date().toISOString();
+      const complianceScopeKey = (user && user.id) || phone;
+
+      // ── Compliance keywords first (STOP always wins; HELP is informational) ──
+      if (isStopKeyword(text)) {
+        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms' });
+        await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
+        return finish({ ok: true, action: 'opted_out' });
+      }
+      if (isHelpKeyword(text)) {
+        await sendSms(env, phone, helpReplyCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
+        return finish({ ok: true, action: 'help' });
+      }
       if (!user) return finish({ ok: true, ignored: 'unverified_number' });
       // START/YES only means "resume" when the person is actually opted out.
       // Otherwise a bare "yes" is an answer to a check-in, not a re-subscribe.
@@ -717,7 +721,7 @@ export function registerConsentRoutes(router, ctx) {
             WHERE user_id = ? AND channel = 'text' AND status = 'revoked'`
         ).bind(user.id).run();
         if (res && res.meta && res.meta.changes) {
-          await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id });
+          await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
           return finish({ ok: true, action: 'opted_in' });
         }
         // not opted out → fall through and treat as a check-in reply

@@ -200,19 +200,28 @@ function parseUtcBuckets(nowISO) {
  * Read current SMS counter totals for logging / cap classification.
  * Throws on DB error so callers fail closed.
  */
-export async function readSmsCounterTotals(env, { scopeKey = 'all', nowISO } = {}) {
+export async function readSmsCounterTotals(env, { scopeKey = 'all', secondaryScopeKey = null, nowISO } = {}) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function') {
     throw new Error('missing_db');
   }
   const { dayBucket, monthBucket } = parseUtcBuckets(nowISO);
   const hashedKey = scopeKey === 'all' ? 'all' : await hashSmsScopeKey(scopeKey);
+  const hashedSecondary = (secondaryScopeKey && secondaryScopeKey !== 'all' && String(secondaryScopeKey) !== String(scopeKey))
+    ? await hashSmsScopeKey(secondaryScopeKey)
+    : hashedKey;
   const row = await env.DB.prepare(
     `SELECT
-       COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0) AS user_day,
-       COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0) AS user_30d,
+       MAX(
+         COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0),
+         COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date = ?2), 0)
+       ) AS user_day,
+       MAX(
+         COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0),
+         COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date >= date(?2, '-29 days')), 0)
+       ) AS user_30d,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) AS global_day,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) AS global_month`
-  ).bind(hashedKey, dayBucket, monthBucket).first();
+  ).bind(hashedKey, dayBucket, monthBucket, hashedSecondary).first();
   if (!row) return { user_day: 0, user_30d: 0, global_day: 0, global_month: 0, dayBucket, monthBucket };
   return {
     user_day: Number(row.user_day) || 0,
@@ -226,10 +235,13 @@ export async function readSmsCounterTotals(env, { scopeKey = 'all', nowISO } = {
 
 /**
  * Atomically check and reserve `segments` (always 1) across all four caps using
- * env.DB.batch([...]). FAILS CLOSED on any missing DB / missing batch / D1 throw:
+ * env.DB.batch([...]), enforcing per-user/phone limits across BOTH `scopeKey`
+ * (e.g. user_id) and optional `secondaryScopeKey` (e.g. destination E.164 phone)
+ * so scheduled check-ins and inbound STOP/HELP replies share one 5/day & 60/30d cap.
+ * FAILS CLOSED on any missing DB / missing batch / D1 throw:
  * refuses send, logs refused_db_error, and returns { allowed: false, reason: 'refused_db_error' }.
  */
-export async function reserveSmsSegments(env, { scopeKey, segments = 1, nowISO } = {}) {
+export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = null, segments = 1, nowISO } = {}) {
   const seg = Number(segments) || 0;
   if (!scopeKey || seg < 1 || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
     console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', detail: 'db_or_batch_missing' }));
@@ -237,22 +249,27 @@ export async function reserveSmsSegments(env, { scopeKey, segments = 1, nowISO }
   }
   const { iso, dayBucket, monthBucket } = parseUtcBuckets(nowISO);
   const key = await hashSmsScopeKey(scopeKey);
+  const key2 = (secondaryScopeKey && String(secondaryScopeKey) !== String(scopeKey))
+    ? await hashSmsScopeKey(secondaryScopeKey)
+    : key;
   const stamp = `${iso}#${randomNonce()}`;
 
   try {
-    // s1 conditionally inserts/increments the user daily bucket ONLY when ALL 4 caps have room,
-    // stamping updated_at = stamp. s2 and s3 increment global daily & monthly IFF s1 landed.
+    // s1 conditionally inserts/increments the primary user/phone bucket ONLY when ALL caps
+    // (including secondaryScopeKey when distinct) have room, stamping updated_at = stamp.
     const s1 = env.DB.prepare(
       `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
        SELECT 'user', ?1, ?2, ?4, ?5
         WHERE COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY}
           AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D}
+          AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY}
+          AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D}
           AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.GLOBAL_DAILY}
           AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) + ?4 <= ${SMS_CAPS.GLOBAL_MONTHLY}
        ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
          segments = sms_send_counters.segments + excluded.segments,
          updated_at = excluded.updated_at`
-    ).bind(key, dayBucket, monthBucket, seg, stamp);
+    ).bind(key, dayBucket, monthBucket, seg, stamp, key2);
 
     const s2 = env.DB.prepare(
       `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
@@ -272,13 +289,26 @@ export async function reserveSmsSegments(env, { scopeKey, segments = 1, nowISO }
          updated_at = excluded.updated_at`
     ).bind(key, dayBucket, monthBucket, seg, stamp);
 
-    const res = await env.DB.batch([s1, s2, s3]);
-    if (!Array.isArray(res) || res.length < 3 || !res[0] || !res[0].meta) {
+    const batchStmts = [s1, s2, s3];
+    if (key2 !== key) {
+      const s1b = env.DB.prepare(
+        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+         SELECT 'user', ?2, ?3, ?4, ?5
+          WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?3 AND updated_at = ?5)
+         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
+           segments = sms_send_counters.segments + excluded.segments,
+           updated_at = excluded.updated_at`
+      ).bind(key, key2, dayBucket, seg, stamp);
+      batchStmts.push(s1b);
+    }
+
+    const res = await env.DB.batch(batchStmts);
+    if (!Array.isArray(res) || res.length < batchStmts.length || !res[0] || !res[0].meta) {
       console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', detail: 'malformed_batch_result' }));
       return { allowed: false, reason: 'refused_db_error' };
     }
     const allowed = Number(res[0].meta.changes) > 0;
-    const counts = await readSmsCounterTotals(env, { scopeKey, nowISO: iso });
+    const counts = await readSmsCounterTotals(env, { scopeKey, secondaryScopeKey, nowISO: iso });
 
     if (!allowed) {
       let cap = 'cap_exhausted';
