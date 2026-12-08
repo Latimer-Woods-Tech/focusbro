@@ -207,6 +207,66 @@ describe('#471(b) — per-request dynamic CORS without Access-Control-Allow-Orig
     );
     expect(keptPublicWildcard.headers.get('Access-Control-Allow-Origin')).toBe('*');
   });
+
+  it('always includes Origin in Vary on absent or denied Origin so cacheable /guides/ responses cannot poison later allowed CORS requests', async () => {
+    // 1. Direct navigation (absent Origin) on a cacheable page carrying Vary: User-Agent
+    const unprimedGuide = withCorsHeaders(
+      new Response('<html>guide</html>', {
+        headers: { 'Cache-Control': 'public, max-age=300', Vary: 'User-Agent' },
+      }),
+      new Request('https://focusbro.net/guides/')
+    );
+    expect(unprimedGuide.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(unprimedGuide.headers.get('Vary')).toBe('User-Agent, Origin');
+
+    // 2. Denied cross-origin request on the same cacheable page also varies on Origin
+    const deniedGuide = withCorsHeaders(
+      new Response('<html>guide</html>', {
+        headers: { 'Cache-Control': 'public, max-age=300', Vary: 'User-Agent' },
+      }),
+      new Request('https://focusbro.net/guides/', { headers: { Origin: 'https://evil.example' } })
+    );
+    expect(deniedGuide.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(deniedGuide.headers.get('Vary')).toBe('User-Agent, Origin');
+
+    // 3. Subsequent allowed www.focusbro.net CORS request gets ACAO + Vary: User-Agent, Origin
+    const allowedGuide = withCorsHeaders(
+      new Response('<html>guide</html>', {
+        headers: { 'Cache-Control': 'public, max-age=300', Vary: 'User-Agent' },
+      }),
+      new Request('https://focusbro.net/guides/', { headers: { Origin: 'https://www.focusbro.net' } })
+    );
+    expect(allowedGuide.headers.get('Access-Control-Allow-Origin')).toBe('https://www.focusbro.net');
+    expect(allowedGuide.headers.get('Vary')).toBe('User-Agent, Origin');
+
+    // 4. Denied OPTIONS preflight and absent-Origin JSON responses also include Vary: Origin
+    expect(getCorsHeaders(new Request('https://focusbro.net/health')).Vary).toBe('Origin');
+    expect(
+      handleCORS(
+        new Request('https://focusbro.net/api/commitments', {
+          method: 'OPTIONS',
+          headers: { Origin: 'https://evil.example' },
+        })
+      ).headers.get('Vary')
+    ).toBe('Origin');
+
+    // 5. End-to-end live Worker fetch on cacheable /guides/ without Origin, then with www.focusbro.net
+    const { default: worker } = await import('../index.js');
+    const navRes = await worker.fetch(new Request('https://focusbro.net/guides/'), { ENV: 'production' });
+    expect(navRes.status).toBe(200);
+    expect(navRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(navRes.headers.get('Vary')).toContain('User-Agent');
+    expect(navRes.headers.get('Vary')).toContain('Origin');
+
+    const corsRes = await worker.fetch(
+      new Request('https://focusbro.net/guides/', { headers: { Origin: 'https://www.focusbro.net' } }),
+      { ENV: 'production' }
+    );
+    expect(corsRes.status).toBe(200);
+    expect(corsRes.headers.get('Access-Control-Allow-Origin')).toBe('https://www.focusbro.net');
+    expect(corsRes.headers.get('Vary')).toContain('User-Agent');
+    expect(corsRes.headers.get('Vary')).toContain('Origin');
+  });
 });
 
 describe('#472(b) & #472(c) — link underlines and >=24px WCAG 2.5.8 target sizes', () => {

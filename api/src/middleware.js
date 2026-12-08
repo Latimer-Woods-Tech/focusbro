@@ -66,7 +66,9 @@ export function getCorsHeaders(request = null, env = null) {
     origin = request.headers.get("Origin");
   }
   if (!isAllowedCorsOrigin(origin, env)) {
-    return {};
+    return {
+      Vary: "Origin"
+    };
   }
   return {
     "Access-Control-Allow-Origin": origin,
@@ -108,18 +110,18 @@ export function withCorsHeaders(response, request = null, env = null) {
     headers.set("Access-Control-Allow-Methods", dynamicCors["Access-Control-Allow-Methods"]);
     headers.set("Access-Control-Allow-Headers", dynamicCors["Access-Control-Allow-Headers"]);
     headers.set("Access-Control-Max-Age", dynamicCors["Access-Control-Max-Age"]);
-    const existingVary = headers.get("Vary") || "";
-    const parts = existingVary.split(",").map((s) => s.trim()).filter(Boolean);
-    if (!parts.some((p) => p.toLowerCase() === "origin")) {
-      parts.push("Origin");
-    }
-    headers.set("Vary", parts.join(", "));
   } else {
     headers.delete("Access-Control-Allow-Origin");
     headers.delete("Access-Control-Allow-Methods");
     headers.delete("Access-Control-Allow-Headers");
     headers.delete("Access-Control-Max-Age");
   }
+  const existingVary = headers.get("Vary") || "";
+  const parts = existingVary.split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === "origin")) {
+    parts.push("Origin");
+  }
+  headers.set("Vary", parts.join(", "));
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
