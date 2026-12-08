@@ -599,6 +599,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
 
   var syncing = false, again = false;
   function sync() {
+    syncPushRegistration();
     if (!LN) return Promise.resolve({ skipped: 'no-plugin' });
     if (syncing) { again = true; return Promise.resolve({ skipped: 'in-flight' }); }
     syncing = true;
@@ -612,7 +613,6 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         // Signed out: nothing of theirs should still buzz on this phone.
         if (r.status === 401) { lastRegisteredToken = null; return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
-        syncPushRegistration();
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
           if (!list.length) return cancelOurs().then(function () { return { scheduled: 0 }; });
@@ -684,12 +684,24 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   function unregisterPushDevice() {
     var tok = currentPushToken || lastRegisteredToken;
     currentPushToken = null;
-    lastRegisteredToken = null;
-    if (!isMobilePushPlatform() || !origFetch) return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    if (!isMobilePushPlatform() || !origFetch) {
+      lastRegisteredToken = null;
+      return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    }
     return origFetch.call(w, '/api/push/device', {
       method: 'DELETE', credentials: 'same-origin', headers: pushHeaders(),
       body: JSON.stringify(tok ? { token: tok } : {})
-    }).then(function (r) { return { ok: Boolean(r && r.ok) }; }, function () { return { ok: false }; });
+    }).then(function (r) {
+      if (r && (r.ok || r.status === 401)) {
+        if (lastRegisteredToken === tok) lastRegisteredToken = null;
+        return { ok: true };
+      }
+      if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
+      return { ok: false, status: r ? r.status : 0 };
+    }, function () {
+      if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
+      return { ok: false };
+    });
   }
   function syncPushRegistration() {
     if (!PN || !isMobilePushPlatform() || typeof PN.checkPermissions !== 'function') return Promise.resolve();
