@@ -514,6 +514,26 @@ async function deliverText(env, row, message, opts = {}) {
       : { status: 'failed', detail: 'refused_db_error', permanent: false };
   }
 
+  const fresh = await env.DB.prepare(
+    `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
+            c.status AS consent_status, c.phone AS consent_phone
+       FROM users u
+       LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
+      WHERE u.id = ?`
+  ).bind(row.user_id).first();
+  const freshTo = fresh && typeof fresh.phone === 'string' ? fresh.phone.trim() : '';
+  const freshConsentedPhone = fresh && typeof fresh.consent_phone === 'string' ? fresh.consent_phone.trim() : '';
+  if (!fresh || freshTo !== to || !hasVerifiedTextChannel(fresh) || (expectedPhone && freshTo !== expectedPhone)) {
+    return { status: 'skipped', detail: 'phone_unverified', fallbackToPush: true };
+  }
+  if (fresh.consent_status !== 'granted' || (freshConsentedPhone && freshConsentedPhone !== freshTo)) {
+    return {
+      status: 'skipped',
+      detail: fresh.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
+      fallbackToPush: true,
+    };
+  }
+
   spendFetch(env);
   const res = await fetch('https://api.telnyx.com/v2/messages', {
     method: 'POST',

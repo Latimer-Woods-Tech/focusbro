@@ -58,6 +58,7 @@ async function accept(env, client, linkId) {
 }
 async function firstWord(env, client) {
   env.DB.sqlite.prepare('UPDATE users SET phone = ?, phone_verified_at = CURRENT_TIMESTAMP WHERE id = ?').run('+15557654321', client.userId);
+    env.DB.sqlite.prepare("INSERT OR REPLACE INTO contact_consent (id, user_id, channel, status, phone, granted_at) VALUES ('cc-direct', ?, 'text', 'granted', '+15557654321', CURRENT_TIMESTAMP)").run(client.userId);
   const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
   vi.stubGlobal('fetch', fetchSpy);
   const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' }, {

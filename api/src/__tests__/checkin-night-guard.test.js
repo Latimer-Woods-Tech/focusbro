@@ -54,6 +54,7 @@ function makeDB({ due = [], consent = CONSENT_NO_QUIET, phone = '+15557654321' }
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
           // Both the night-guard clock probe (SELECT timezone ...) and
           // evaluateContactGate read contact_consent — both want this row.
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && consent.phone) || null } : null;
           if (/FROM contact_consent/.test(sql)) return consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;

@@ -65,6 +65,7 @@ function makeDB(row) {
           if (/SELECT\s+timezone\s+FROM contact_consent/.test(sql)) {
             return { timezone: CONSENT_NO_QUIET.timezone };
           }
+          if (/LEFT JOIN contact_consent/.test(sql)) return { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00', consent_status: CONSENT_NO_QUIET.status, consent_phone: null };
           // evaluateContactGate's read.
           if (/FROM contact_consent/.test(sql)) return CONSENT_NO_QUIET;
           // deliverText's phone read.

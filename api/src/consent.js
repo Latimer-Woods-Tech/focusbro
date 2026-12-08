@@ -694,7 +694,7 @@ export function registerConsentRoutes(router, ctx) {
 
       // ── Compliance keywords first (STOP always wins; HELP is informational) ──
       if (isStopKeyword(text)) {
-        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms' });
+        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
         await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
         return finish({ ok: true, action: 'opted_out' });
       }
@@ -711,7 +711,7 @@ export function registerConsentRoutes(router, ctx) {
               SET status = 'granted', revoked_at = NULL, revoke_source = NULL, updated_at = datetime('now')
             WHERE user_id = ? AND channel = 'text' AND status = 'revoked'
               AND COALESCE(revoke_source, '') != 'phone_changed'
-              AND (phone IS NULL OR phone = ?)`
+              AND phone IS NOT NULL AND TRIM(phone) = ?`
         ).bind(user.id, phone).run();
         if (res && res.meta && res.meta.changes) {
           await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
@@ -1103,11 +1103,20 @@ export function registerConsentRoutes(router, ctx) {
   });
 
   /** Durably revoke a channel's consent. Only ever writes an existing row's status. */
-  async function revokeConsent(env, { userId, channel, source }) {
+  async function revokeConsent(env, { userId, channel, source, inboundPhone = null }) {
     await env.DB.prepare(
       `UPDATE contact_consent
-          SET status = 'revoked', revoked_at = datetime('now'), revoke_source = ?, updated_at = datetime('now')
-        WHERE user_id = ? AND channel = ?`
-    ).bind(source || 'user', userId, channel).run();
+          SET status = 'revoked',
+              revoked_at = datetime('now'),
+              revoke_source = CASE
+                WHEN revoke_source = 'phone_changed'
+                  OR phone IS NULL OR TRIM(phone) = ''
+                  OR (?2 IS NOT NULL AND TRIM(phone) != ?2)
+                THEN 'phone_changed'
+                ELSE ?1
+              END,
+              updated_at = datetime('now')
+        WHERE user_id = ?3 AND channel = ?4`
+    ).bind(source || 'user', inboundPhone, userId, channel).run();
   }
 }

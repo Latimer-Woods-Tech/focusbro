@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runDueCheckins, runEscalations, runReturnNudges } from '../checkins-cron.js';
-import { registerConsentRoutes, sendSms, sendOtpSms } from '../consent.js';
+import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms } from '../consent.js';
 import { deleteAccount } from '../account-delete.js';
 import { bytesToB64url, b64ToBytes } from '../webpush.js';
 import { hashSmsScopeKey, isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from '../sms-gate.js';
@@ -17,9 +17,9 @@ function makeInboundPoster() {
   const handlers = {};
   const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
   registerConsentRoutes(router, { getAuthToken: () => null, verifyToken: async () => null, jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }), generateUUID: () => crypto.randomUUID(), verifyInboundSignature: async () => true });
-  return (env, id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
+  return (env, id, text, fromPhone = '+15557650001') => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
     method: 'POST', headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
-    body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
+    body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: fromPhone }, text } } }),
   }), env);
 }
 
@@ -49,29 +49,37 @@ function parseTomlSections(toml) {
   return sections;
 }
 
+const SMS_ENABLED_ASSIGNMENT_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?:['"]1['"]|1\b|true\b)/i;
+const SMS_DISABLED_ASSIGNMENT_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*['"]0['"]/;
+
 function findEnabledSmsSections(toml) {
   const enabled = [];
   for (const [name, lines] of parseTomlSections(toml).entries()) {
-    if (/\bSMS_OUTBOUND_ENABLED\s*=\s*(?:"1"|'1'|1\b|true\b)/i.test(lines.join('\n'))) {
+    if (SMS_ENABLED_ASSIGNMENT_RE.test(lines.join('\n'))) {
       enabled.push(name);
     }
   }
   return enabled;
 }
 
+function isProductionOnlySmsToml(toml) {
+  const sections = parseTomlSections(toml);
+  const prodLines = [...(sections.get('env.production') || []), ...(sections.get('env.production.vars') || [])].join('\n');
+  if (!SMS_ENABLED_ASSIGNMENT_RE.test(prodLines) || SMS_DISABLED_ASSIGNMENT_RE.test(prodLines)) return false;
+  const enabled = findEnabledSmsSections(toml);
+  return enabled.length > 0 && enabled.every((s) => s === 'env.production' || s === 'env.production.vars');
+}
+
 describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 / #443 MNO_PROVISIONED)', () => {
-  it('pins SMS_OUTBOUND_ENABLED = "1" only in [env.production] and never in top-level [vars] or any other [env.*] section', () => {
+  it('pins SMS_OUTBOUND_ENABLED = "1" only in [env.production] and rejects bare or quoted enablement in any other section', () => {
     const toml = readFileSync(fileURLToPath(new URL('../../../wrangler.toml', import.meta.url)), 'utf8');
-    const sections = parseTomlSections(toml);
-    const prodLines = [...(sections.get('env.production') || []), ...(sections.get('env.production.vars') || [])].join('\n');
-    expect(prodLines).toMatch(/\bSMS_OUTBOUND_ENABLED\s*=\s*"1"/);
-    expect(prodLines).not.toMatch(/\bSMS_OUTBOUND_ENABLED\s*=\s*"0"/);
-    const enabled = findEnabledSmsSections(toml);
-    expect(enabled.length).toBeGreaterThan(0);
-    expect(enabled.every((s) => s === 'env.production' || s === 'env.production.vars')).toBe(true);
-    // Proof-of-rejection on the section scanner for top-level [vars] and non-prod [env.*]
+    expect(isProductionOnlySmsToml(toml)).toBe(true);
     expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production']);
-    expect(findEnabledSmsSections('[env.development]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['env.development']);
+    expect(findEnabledSmsSections('[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toEqual(['env.development']);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { \'SMS_OUTBOUND_ENABLED\' = \'1\' }')).toBe(false);
+    expect(isProductionOnlySmsToml('[vars]\n"SMS_OUTBOUND_ENABLED" = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "0" }')).toBe(false);
   });
 
   it('isSmsOutboundEnabled requires exact string "1"', () => {
@@ -475,5 +483,192 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const noPush = await runReturnNudges({ DB: db, KV_CACHE: makeKV(), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
     expect(telnyxCalls(spy)).toHaveLength(0);
     expect(noPush).toMatchObject({ scanned: 1, nudged: 0, skipped: 1 });
+  });
+
+  it('P1: A/B interleaving verify race cannot relabel phone B consent to phone A (SQL-inline DB.batch reset)', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    // Start with phone A unverified so /phone/code issues a pending verification code for A while A holds granted consent.
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = NULL WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001' WHERE user_id = 'u1' AND channel = 'text';`);
+
+    const handlers = {};
+    let lastOtp = null;
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+      sendVerificationSms: async (_env, _phone, msg) => {
+        const m = String(msg).match(/\b(\d{6})\b/);
+        lastOtp = m ? m[1] : null;
+        return true;
+      },
+    });
+    const baseEnv = { DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' };
+
+    const rCodeA = await handlers['POST /api/consent/phone/code'](new Request('https://focusbro.net/api/consent/phone/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: '+15557650001' }),
+    }), baseEnv);
+    expect(rCodeA.status).toBe(200);
+    const codeA = lastOtp;
+
+    // Intercept A's DB.batch: right before A's batch executes in SQLite, concurrent flow opts in & verifies phone B (+15557650002).
+    let intercepted = false;
+    const interleavingDb = {
+      prepare: (sql) => db.prepare(sql),
+      async batch(stmts) {
+        if (!intercepted) {
+          intercepted = true;
+          db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+            UPDATE contact_consent SET status = 'granted', phone = '+15557650002', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+        }
+        return db.batch(stmts);
+      },
+    };
+
+    const rVerA = await handlers['POST /api/consent/phone/verify'](new Request('https://focusbro.net/api/consent/phone/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: codeA }),
+    }), { ...baseEnv, DB: interleavingDb });
+    expect(rVerA.status).toBe(200);
+    expect(intercepted).toBe(true);
+
+    const consentAfter = db.sqlite.prepare(`SELECT status, phone, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(consentAfter).toEqual({ status: 'revoked', phone: null, revoke_source: 'phone_changed' });
+    expect(await evaluateContactGate(baseEnv, { userId: 'u1', channel: 'text', nowISO: DAYTIME })).toEqual({
+      skip: 'no_consent', fallbackToPush: true,
+    });
+
+    seedCm(db, { id: 'ci_ab_race' });
+    const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spy);
+    const s = await runDueCheckins(baseEnv, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(s.sent).toBe(1);
+  });
+
+  it('P1: STOP then START from un-consented phone B cannot bypass phone_changed, and evaluateContactGate rejects phone mismatch directly', async () => {
+    // Direct standalone Law 1 unit test on evaluateContactGate phone-mismatch guard
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001' WHERE user_id = 'u1' AND channel = 'text';`);
+    expect(await evaluateContactGate({ DB: db }, { userId: 'u1', channel: 'text', nowISO: DAYTIME })).toEqual({
+      skip: 'no_consent', fallbackToPush: true,
+    });
+
+    // Reset to verified + consented A (+15557650001), then verify B (+15557650002) WITHOUT web opt-in
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+
+    const handlers = {};
+    let lastOtp = null;
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+      verifyInboundSignature: async () => true,
+      sendVerificationSms: async (_env, _phone, msg) => {
+        const m = String(msg).match(/\b(\d{6})\b/);
+        lastOtp = m ? m[1] : null;
+        return true;
+      },
+    });
+    const envOn = { DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' };
+
+    await handlers['POST /api/consent/phone/code'](new Request('https://focusbro.net/api/consent/phone/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: '+15557650002' }),
+    }), envOn);
+    await handlers['POST /api/consent/phone/verify'](new Request('https://focusbro.net/api/consent/phone/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: lastOtp }),
+    }), envOn);
+
+    const postInbound = makeInboundPoster();
+    const stopSpy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', stopSpy);
+    const rStop = await postInbound(envOn, 'evt_b_stop', 'STOP', '+15557650002');
+    expect(rStop.status).toBe(200);
+    const rStart = await postInbound(envOn, 'evt_b_start', 'START', '+15557650002');
+    expect(rStart.status).toBe(200);
+    const startBody = await rStart.json();
+    expect(startBody.action).not.toBe('opted_in');
+
+    const consentRow = db.sqlite.prepare(`SELECT status, phone, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(consentRow).toEqual({ status: 'revoked', phone: null, revoke_source: 'phone_changed' });
+    expect(await evaluateContactGate(envOn, { userId: 'u1', channel: 'text', nowISO: DAYTIME })).toEqual({
+      skip: 'no_consent', fallbackToPush: true,
+    });
+
+    seedCm(db, { id: 'ci_stop_start_b' });
+    const cronSpy = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', cronSpy);
+    const s = await runDueCheckins(envOn, { now: DAYTIME });
+    expect(telnyxCalls(cronSpy)).toHaveLength(0);
+    expect(cronSpy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(s.sent).toBe(1);
+  });
+
+  it('P1: closes post-meter window when STOP or phone edit commits during reserveSmsSegments right before Telnyx fetch', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    seedCm(db, { id: 'ci_meter_stop' });
+
+    let mutationMode = 'stop';
+    const meterRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          if (mutationMode === 'stop') {
+            db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = CURRENT_TIMESTAMP WHERE user_id = 'u1' AND channel = 'text'`);
+          } else if (mutationMode === 'phone_edit') {
+            db.sqlite.exec(`UPDATE users SET phone = '+15557659999', phone_verified_at = NULL WHERE id = 'u1'`);
+          }
+        }
+        return res;
+      },
+    };
+
+    // Case A: STOP commits while reserveSmsSegments is executing -> 0 Telnyx calls, Push fallback on check-ins
+    const spyStop = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spyStop);
+    const sStop = await runDueCheckins({ DB: meterRaceDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyStop)).toHaveLength(0);
+    expect(spyStop.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(sStop.sent).toBe(1);
+
+    // Case B: users.phone changes to unverified while reserveSmsSegments is executing -> 0 Telnyx calls on both check-ins & escalations
+    mutationMode = 'phone_edit';
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ci_meter_phone', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    const spyPhone = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spyPhone);
+    const sPhone = await runDueCheckins({ DB: meterRaceDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyPhone)).toHaveLength(0);
+    expect(spyPhone.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(sPhone.sent).toBe(1);
+
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES ('ci_meter_esc', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const spyEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc);
+    const esc = await runEscalations({ DB: meterRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyEsc)).toHaveLength(0);
+    expect(esc.escalated).toBe(0);
+    expect(esc.skipped).toBe(1);
   });
 });

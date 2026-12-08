@@ -148,33 +148,45 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       const used = await env.DB.prepare(`DELETE FROM phone_verifications WHERE user_id = ? AND code_hash = ?`)
         .bind(auth.userId, row.code_hash).run();
       if (!(used && used.meta && used.meta.changes)) return jsonResponse({ error: copy.expired, code: 'expired' }, 400);
-      const prevUser = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(auth.userId).first();
-      const prevConsent = await env.DB.prepare(
-        `SELECT phone FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
-      ).bind(auth.userId).first();
-      const priorPhone = (prevConsent && typeof prevConsent.phone === 'string' && prevConsent.phone.trim())
-        || (prevUser && typeof prevUser.phone === 'string' && prevUser.phone.trim())
-        || '';
-      const phoneChanged = Boolean(priorPhone && priorPhone !== row.phone);
-      const updateUserStmt = env.DB.prepare(
-        `UPDATE users SET phone = ?, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
+      const revokeMismatchedConsentStmt = env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked', phone = NULL, revoked_at = datetime('now'),
+                revoke_source = 'phone_changed', updated_at = datetime('now')
+          WHERE user_id = ?2 AND channel IN ('text', 'voice')
+            AND (
+              (phone IS NOT NULL AND TRIM(phone) != '' AND TRIM(phone) != ?1)
+              OR (
+                (phone IS NULL OR TRIM(phone) = '')
+                AND EXISTS (
+                  SELECT 1 FROM users u
+                   WHERE u.id = ?2
+                     AND u.phone IS NOT NULL AND TRIM(u.phone) != ''
+                     AND TRIM(u.phone) != ?1
+                )
+              )
+            )`,
       ).bind(row.phone, auth.userId);
-      const syncConsentStmt = phoneChanged
-        ? env.DB.prepare(
-          `UPDATE contact_consent
-              SET status = 'revoked', phone = NULL, revoked_at = datetime('now'),
-                  revoke_source = 'phone_changed', updated_at = datetime('now')
-            WHERE user_id = ? AND channel IN ('text', 'voice')`,
-        ).bind(auth.userId)
-        : env.DB.prepare(
-          `UPDATE contact_consent SET phone = ? WHERE user_id = ? AND channel = 'text'`,
-        ).bind(row.phone, auth.userId);
+      const backfillSamePhoneStmt = env.DB.prepare(
+        `UPDATE contact_consent
+            SET phone = ?1
+          WHERE user_id = ?2 AND channel = 'text' AND status = 'granted'
+            AND (phone IS NULL OR TRIM(phone) = '')
+            AND EXISTS (
+              SELECT 1 FROM users u
+               WHERE u.id = ?2
+                 AND (u.phone IS NULL OR TRIM(u.phone) = '' OR TRIM(u.phone) = ?1)
+            )`,
+      ).bind(row.phone, auth.userId);
+      const updateUserStmt = env.DB.prepare(
+        `UPDATE users SET phone = ?1, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2`,
+      ).bind(row.phone, auth.userId);
       try {
         if (typeof env.DB.batch === 'function') {
-          await env.DB.batch([updateUserStmt, syncConsentStmt]);
+          await env.DB.batch([revokeMismatchedConsentStmt, backfillSamePhoneStmt, updateUserStmt]);
         } else {
+          await revokeMismatchedConsentStmt.run();
+          await backfillSamePhoneStmt.run();
           await updateUserStmt.run();
-          await syncConsentStmt.run();
         }
       } catch (err) {
         if (/UNIQUE/i.test((err && err.message) || '')) return jsonResponse({ error: copy.taken, code: 'phone_taken' }, 409);
