@@ -1336,18 +1336,21 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:hurt(?:ing)?|harm(?:ing)?) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
   /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
   /\b(?:(?:don'?t|do not|didn'?t|did not)\s+want|not\s+wanting)\s+to\s+live\s+(?:in|at|near|with|under|here in|downtown|abroad|alone|on)\b/g,
+  /\b(?:can'?t|cannot|couldn'?t)\s+go\s+on\s+(?:a\b|an\b|the\b|my\b|our\b|your\b|his\b|her\b|their\b|this\b|that\b|vacation|holiday|leave|break|safari|cruise|tour|patrol|duty|strike|standby|hold|mute|air|stage|camera|tv|sale|trial|autopilot|social media|instagram|tiktok|twitter|youtube|reddit|facebook|linkedin|netflix|twitch|discord|roblox|steam|hinge|tinder|bumble|online|coffee|sugar|caffeine|alcohol|meds|medication|steroids|antibiotics|birth control|dates?|walks?|runs?|hikes?|rides?|trips?|flights?|calls?|podcasts?|interviews?|diets?|sprees?|binges?|shopping)\b/g,
+  /\b(?:don'?t|do not|didn'?t|did not)\s+want\s+to\s+be\s+here\s+(?:at|in|on|near|around|inside|outside|downtown|abroad|working|sitting|waiting|standing|stuck|past|until|til|till|for the meeting|for this meeting)\b/g,
+  /\bend(?:ing)?\s+it\s+all\s+(?:on\s+a\s+(?:good|high|positive|happy|strong|sweet|calm|light)\s+note|with\s+(?:dessert|music|stretching|tea))\b/g,
   /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|son|daughter|partner|spouse|wife|husband|coworker|colleague|neighbor|client|patient|student|teen|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:is|are|was|were|has|have|had|might\s+be|may\s+be)?\s*(?:want(?:s|ing)?\s+to\s+die|wanna\s+die|feeling\s+suicidal|suicidal|self\s?harm(?:ing)?|(?:having\s+)?thoughts?\s+(?:about|of)\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide)\b/g,
 ]);
 
 const DISTRESS_META_TASK_PREFIX = /^(?:to\s+)?(?:read|reading|research|researching|study|studying|write|writing|draft|drafting|edit|editing|review|reviewing|teach|teaching|attend|attending|watch|watching|listen|listening|summarize|outline|annotate|cite|grade|present|presenting)\b.*\b(?:about|on|why|how|into|regarding|article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|report|policy|protocol|recovery|prevention|rates?|statistics|people|patients|clients|students|teens|youth)\b/;
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
-  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on(?: anymore| any more| like this| living)?$/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on\b/,
   /\b(?:want(?:ing|s|ed)? to|wanna) die\b/,
   /\b(?:(?:don'?t|do not|didn'?t|did not) want|not wanting) to (?:live|be alive)\b/,
-  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not) want to be here(?: anymore| any more| like this)?$/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) want to be here\b/,
   /\b(?:end(?:ing)? my|tak(?:e|ing) my(?: own)?) life\b/,
-  /\bend(?:ing)? it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week|for good|forever|because\b))/,
+  /\bend(?:ing)? it all\b/,
   /\bkill(?:ing|ed)? myself\b/,
   /\b(?:hurt(?:ing)?|harm(?:ing)?) myself\b/,
   /\b(?:suicidal|self\s?harm(?:ing|ed)?)\b/,
