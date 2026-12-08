@@ -6,6 +6,7 @@ import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -63,7 +64,9 @@ public final class FocusLockChannel {
 
     /** One request from the page, already origin- and frame-checked. Always answers with a small JSON object. */
     public static String handle(String data, RoutineStore store, Clock clock, Runnable onChange) {
-        if (data == null || data.length() > MAX_MESSAGE) return error("too-large");
+        if (data == null || data.length() > MAX_MESSAGE || data.getBytes(StandardCharsets.UTF_8).length > MAX_MESSAGE) {
+            return error("too-large");
+        }
         try {
             JSONObject req = new JSONObject(data);
             String op = req.optString("op", "");

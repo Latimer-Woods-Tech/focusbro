@@ -140,6 +140,7 @@ describe('Android APP-LOCK1 Mechanism A contract (FB-MR-07)', () => {
     expect(channelCode).toContain('WebViewCompat.addWebMessageListener');
     expect(channelCode).toContain('Collections.singleton(ORIGIN)');
     expect(channelCode).toMatch(/data\s*==\s*null\s*\|\|\s*data\.length\(\)\s*>\s*MAX_MESSAGE/);
+    expect(channelCode).toContain('getBytes(StandardCharsets.UTF_8).length > MAX_MESSAGE');
 
     // Only status, setRoutine, and ticked are exposed as web switch cases.
     const caseLabels = [...channelCode.matchAll(/\bcase\s+"([^"]+)"\s*:/g)].map((m) => m[1]).sort();

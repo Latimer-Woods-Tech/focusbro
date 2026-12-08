@@ -66,6 +66,11 @@ public class FocusLockChannelTest {
         while (big.length() < FocusLockChannel.MAX_MESSAGE + 1) big.append('x');
         big.append("\"}");
         assertEquals("too-large", new JSONObject(FocusLockChannel.handle(big.toString(), s, day, null)).getString("error"));
+        StringBuilder bigUtf8 = new StringBuilder("{\"op\":\"status\",\"pad\":\"");
+        for (int i = 0; i < 2000; i++) bigUtf8.append('\u6668'); // 2,000 CJK chars < 4096 UTF-16 units, > 6000 UTF-8 bytes
+        bigUtf8.append("\"}");
+        assertTrue(bigUtf8.length() < FocusLockChannel.MAX_MESSAGE);
+        assertEquals("too-large", new JSONObject(FocusLockChannel.handle(bigUtf8.toString(), s, day, null)).getString("error"));
         assertTrue("nothing was saved by any refused request", s.load() == null);
     }
 }
