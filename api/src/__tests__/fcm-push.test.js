@@ -819,7 +819,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
         fcmCalls += 1;
         if (returnUnregistered) {
           return new Response(
-            JSON.stringify({ error: { status: 'NOT_FOUND', errorCode: 'UNREGISTERED' } }),
+            JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } }),
             { status: 404 }
           );
         }
@@ -1145,7 +1145,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
         return new Response(JSON.stringify({ access_token: 'ya29.wm', expires_in: 3600 }), { status: 200 });
       }
       if (url.includes('/messages:send')) {
-        return new Response(JSON.stringify({ error: { errorCode: 'UNREGISTERED' } }), { status: 404 });
+        return new Response(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }] } }), { status: 404 });
       }
       // All 5 Web Push endpoints answer 410 Gone -> triggers 5 deactivation UPDATEs
       return new Response('', { status: 410 });
@@ -1165,5 +1165,190 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     const ranWorstCase = await runReturnNudges(env, { now: '2026-12-08T15:00:00.000Z', budget: fitBudget });
     expect(ranWorstCase.scanned).toBe(1);
     expect(fitBudget.used).toBeLessThanOrEqual(45);
+  });
+
+  it('P1: sequences FCM D1 lookup AFTER Web Push completes so revocation during Web Push fetch fires zero FCM sends in both runDueCheckins and runReturnNudges', async () => {
+    const { serviceAccount, jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-wp-race');
+    const wp = await makeWebPushFixtures();
+    const env = makeEnv({
+      FCM_SERVICE_ACCOUNT_JSON: fcmJson,
+      VAPID_PUBLIC_KEY: wp.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: wp.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: wp.VAPID_SUBJECT,
+    });
+
+    // Warm the OAuth cache first so even with warm OAuth, Web Push -> FCM sequencing is exercised!
+    resetFcmTokenCache();
+    await getFcmAccessToken(serviceAccount, {
+      fetch: async () => new Response(JSON.stringify({ access_token: 'ya29.warm', expires_in: 3600 }), { status: 200 }),
+    });
+
+    // 1. Due check-in with BOTH Web Push subscription and FCM device token
+    const userA = await registerEmailUser(env, 'wp-race-checkin@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userA.cookie,
+          body: { platform: 'android', token: 'fcm_wp_race_checkin_tok_11111111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
+         VALUES ('ps-wpr-a', ?, ?, ?, ?, 1)`
+      )
+      .run(userA.userId, wp.sub.endpoint, wp.sub.p256dh, wp.sub.auth);
+    const resetTokA = await createAuthActionToken(env, userA.userId, 'password_reset', 900);
+
+    const nowA = '2026-12-08T21:00:00.000Z';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, status)
+         VALUES ('c-wpr-a', ?, 'write summary', '2026-12-08T20:50:00.000Z', 'active')`
+      )
+      .run(userA.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES ('ck-wpr-a', 'c-wpr-a', ?, '2026-12-08T20:55:00.000Z', 'push', 'pending')`
+      )
+      .run(userA.userId);
+
+    let fcmHitsA = 0;
+    let wpHitsA = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === wp.sub.endpoint) {
+        wpHitsA += 1;
+        // User resets password while Web Push HTTP POST is in flight!
+        const r = await confirmPasswordReset(env, resetTokA, 'new-password-after-wp-1', hashPassword);
+        expect(r.ok).toBe(true);
+        return new Response('', { status: 201 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmHitsA += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const sumA = await runDueCheckins(env, { now: nowA });
+    expect(wpHitsA).toBe(1);
+    expect(fcmHitsA).toBe(0);
+    expect(sumA.sent).toBe(1);
+
+    // 2. Return nudge with BOTH Web Push subscription and FCM device token
+    vi.restoreAllMocks();
+    const userB = await registerEmailUser(env, 'wp-race-return@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userB.cookie,
+          body: { platform: 'ios', token: 'fcm_wp_race_return_tok_222222222222222' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    const epB = 'https://fcm.googleapis.com/fcm/send/browser-sub-wpr-b';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
+         VALUES ('ps-wpr-b', ?, ?, ?, ?, 1)`
+      )
+      .run(userB.userId, epB, wp.sub.p256dh, wp.sub.auth);
+    const resetTokB = await createAuthActionToken(env, userB.userId, 'password_reset', 900);
+
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+         VALUES ('c-wpr-b', ?, 'evening stretch', '2026-10-01T15:00:00.000Z', 'push', 'UTC', 'active')`
+      )
+      .run(userB.userId);
+    env.DB.sqlite.prepare('DELETE FROM analytics_events').run();
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, created_at)
+         VALUES (?, 'commitment_created', '2026-10-01 15:00:00')`
+      )
+      .run(userB.userId);
+
+    let fcmHitsB = 0;
+    let wpHitsB = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === epB) {
+        wpHitsB += 1;
+        const r = await confirmPasswordReset(env, resetTokB, 'new-password-after-wp-2', hashPassword);
+        expect(r.ok).toBe(true);
+        return new Response('', { status: 201 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmHitsB += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/2' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const sumB = await runReturnNudges(env, { now: '2026-12-08T15:00:00.000Z' });
+    expect(wpHitsB).toBe(1);
+    expect(fcmHitsB).toBe(0);
+    expect(sumB.nudged).toBe(1);
+  });
+
+  it('P1: preserves mobile_push_tokens in D1 on bare project-level HTTP 404/410 without FcmError UNREGISTERED', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('mistyped-project-id');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const { cookie, userId } = await createGuestSession(env);
+    const liveToken = 'fcm_project_404_must_survive_token_111111';
+
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie,
+          body: { platform: 'android', token: liveToken },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    const now = '2026-12-08T22:00:00.000Z';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, status)
+         VALUES ('c-proj404', ?, 'plan tomorrow', '2026-12-08T21:50:00.000Z', 'active')`
+      )
+      .run(userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES ('ck-proj404', 'c-proj404', ?, '2026-12-08T21:55:00.000Z', 'push', 'pending')`
+      )
+      .run(userId);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.proj404', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        // Project-level 404 (no FcmError UNREGISTERED detail)
+        return new Response(
+          JSON.stringify({ error: { code: 404, message: 'Project not found', status: 'NOT_FOUND' } }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await runDueCheckins(env, { now });
+    const countAfter = env.DB.sqlite
+      .prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ? AND token = ?')
+      .get(userId, liveToken).n;
+    expect(countAfter).toBe(1);
   });
 });
