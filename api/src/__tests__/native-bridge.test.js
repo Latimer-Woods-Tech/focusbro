@@ -386,6 +386,8 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     const App = { addListener: on('App') };
     const calls = [];
     const signals = [];
+    const pendingPosts = [];
+    let holdPostPush = false;
     let stallDeletePush = false;
     let failPostPush = false;
     let postPushStatus = initialPostStatus;
@@ -401,6 +403,11 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       });
       signals.push({ url, method, signal: (init && init.signal) || null });
       if (method === 'POST' && url === '/api/push/device') {
+        if (holdPostPush) {
+          return new Promise((resolve, reject) => {
+            pendingPosts.push({ resolve, reject, signal: (init && init.signal) || null });
+          });
+        }
         if (failPostPush) return Promise.reject(new Error('network_drop_after_commit'));
         return Promise.resolve({ ok: postPushStatus >= 200 && postPushStatus < 300, status: postPushStatus, json: () => Promise.resolve({}) });
       }
@@ -444,7 +451,9 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       fetch,
       calls,
       signals,
+      pendingPosts,
       listeners,
+      setHoldPostPush(v) { holdPostPush = v; },
       setStallDeletePush(v) { stallDeletePush = v; },
       setFailPostPush(v) { failPostPush = v; },
       setPostPushStatus(v) { postPushStatus = v; },
@@ -729,6 +738,59 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     noPlugin.win.dispatchWin('focusbro:push-token', { token: 'fcm_no_plugin_custom_token_3333333333333' });
     await new Promise((r) => setTimeout(r, 0));
     expect(noPlugin.calls.filter((c) => c.url === '/api/push/device')).toEqual([]);
+  });
+
+  it('P1: serializes overlapping POST /api/push/device and DELETE /api/push/device on permission revocation', async () => {
+    // Scenario A: POST is in-flight when OS permission flips to denied -> DELETE waits until POST settles!
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    b.setHoldPostPush(true);
+    const tok = 'fcm_overlap_inflight_post_token_1234567890';
+    b.listeners['PN:registration']({ value: tok });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    // User revokes OS push permission while POST is still committing on the server
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // In-flight POST signal is aborted, fb_push_reg stays '1', and DELETE has NOT fired before POST settles!
+    expect(b.pendingPosts[0].signal).toBeTruthy();
+    expect(b.pendingPosts[0].signal.aborted).toBe(true);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
+
+    // Server finishes D1 commit and returns 200 for the in-flight POST -> ONLY NOW does DELETE execute and clear fb_push_reg!
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const pushCalls = b.calls.filter((c) => c.url === '/api/push/device').map((c) => c.method);
+    expect(pushCalls).toEqual(['POST', 'DELETE']);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // Scenario B: In-flight POST ignores AbortSignal and WebView closes after timeout -> fb_push_reg stays '1' for cold reopen!
+    const hungPost = bootWithPush({ receive: 'granted', platform: 'android' });
+    hungPost.win.__FOCUSBRO_PUSH_TIMEOUT_MS = 25;
+    hungPost.setHoldPostPush(true);
+    hungPost.listeners['PN:registration']({ value: 'fcm_hung_post_before_close_token_1234567890' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hungPost.pendingPosts).toHaveLength(1);
+
+    hungPost.PN.setReceive('denied');
+    hungPost.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 45));
+    expect(hungPost.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    const coldReopen = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { ...hungPost.win.localStorage.s },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldReopen.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldReopen.win.localStorage.getItem('fb_push_reg')).toBeNull();
   });
 });
 

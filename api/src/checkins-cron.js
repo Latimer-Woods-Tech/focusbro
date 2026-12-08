@@ -300,7 +300,7 @@ export async function deliverCheckin(env, row) {
     const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO });
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
-      if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
+      if (pushOut.status === 'sent' || pushOut.status === 'failed' || pushOut.status === 'deferred') return pushOut;
       if (textOut.unconfiguredWithoutFlag && pushOut.detail === 'push_not_configured') {
         return { ...pushOut, status: 'skipped', detail: 'text_not_configured' };
       }
@@ -386,7 +386,7 @@ async function queryMobilePushTokens(env, userId, nowISO) {
   const refNow = nowISO || new Date().toISOString();
   try {
     const res = await env.DB.prepare(
-      `SELECT m.token, m.platform
+      `SELECT m.token, m.platform, s.expires_at AS session_expires_at
          FROM mobile_push_tokens m
          INNER JOIN sessions s
            ON s.user_id = m.user_id
@@ -471,24 +471,50 @@ function computeDaytimeFcmTtlSeconds(lookupNowISO, timezone) {
   return Math.min(MAX_FCM_TTL_SECONDS, remainingSec);
 }
 
+function parseD1UtcMs(ts) {
+  if (typeof ts !== 'string') return NaN;
+  const s = ts.trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+    return Date.parse(`${s.replace(' ', 'T')}Z`);
+  }
+  return Date.parse(s);
+}
+
+function filterUnexpiredMobileTokens(rows, refNowISO) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const refMs = parseD1UtcMs(refNowISO);
+  if (Number.isNaN(refMs)) return rows;
+  return rows.filter((r) => {
+    if (!r || r.session_expires_at === null || r.session_expires_at === undefined) return true;
+    const expMs = parseD1UtcMs(String(r.session_expires_at));
+    if (Number.isNaN(expMs)) return false;
+    return expMs > refMs;
+  });
+}
+
 async function prepareVerifiedMobilePushDelivery(env, userId, baseNowISO, startedAtMs, clockMs) {
-  const initialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
-  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null, lookupNowISO: initialNowISO };
-  const initial = await queryMobilePushTokens(env, userId, initialNowISO);
-  if (initial.length === 0) return { devices: [], accessToken: null, error: null, lookupNowISO: initialNowISO };
+  const preInitialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null, lookupNowISO: preInitialNowISO };
+  const initialRaw = await queryMobilePushTokens(env, userId, preInitialNowISO);
+  const postInitialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const initial = filterUnexpiredMobileTokens(initialRaw, postInitialNowISO);
+  if (initial.length === 0) return { devices: [], accessToken: null, error: null, lookupNowISO: postInitialNowISO };
 
   const cached = peekFcmAccessToken(env);
   if (cached) {
-    return { devices: initial, accessToken: cached, error: null, lookupNowISO: initialNowISO };
+    return { devices: initial, accessToken: cached, error: null, lookupNowISO: postInitialNowISO };
   }
 
   const auth = await ensureFcmAccessToken(env, { onSubrequest: () => spendFetch(env, 1) });
-  const postOauthNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const preVerifyNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
   if (!auth.ok) {
-    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error', lookupNowISO: postOauthNowISO };
+    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error', lookupNowISO: preVerifyNowISO };
   }
-  const verified = await queryMobilePushTokens(env, userId, postOauthNowISO);
-  return { devices: verified, accessToken: auth.accessToken, error: null, lookupNowISO: postOauthNowISO };
+  const verifiedRaw = await queryMobilePushTokens(env, userId, preVerifyNowISO);
+  const postVerifyNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const verified = filterUnexpiredMobileTokens(verifiedRaw, postVerifyNowISO);
+  return { devices: verified, accessToken: auth.accessToken, error: null, lookupNowISO: postVerifyNowISO };
 }
 
 /** Deliver over Web Push (aes128gcm E2EE) and/or generic privacy-safe FCM HTTP v1. */
@@ -557,7 +583,7 @@ async function deliverPush(env, row, message) {
     }
     return {
       status: 'deferred',
-      detail: 'night_cutoff',
+      detail: 'quiet_hours',
       until: nextInstantWhere(lookupNowISO, (iso) => withinUnscheduledDaytime(iso, row._guardTz || row.timezone || 'UTC')),
       deactivate,
       suspect,
@@ -912,6 +938,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
       }
       if (outcome && outcome.status === 'deferred') {
+        if (outcome.suspect && outcome.suspect.length) tickSuspects.push(...outcome.suspect);
+        if (outcome.deactivate && outcome.deactivate.length) {
+          for (const endpoint of outcome.deactivate) {
+            try {
+              await env.DB.prepare('UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?').bind(endpoint).run();
+            } catch { /* non-fatal */ }
+          }
+        }
         try {
           await env.DB.prepare(
             `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = ?
@@ -1576,7 +1610,7 @@ async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, cloc
     if (webAnySent) return { status: 'sent', detail: 'push' };
     return {
       status: 'deferred',
-      detail: 'night_cutoff',
+      detail: 'quiet_hours',
       until: nextInstantWhere(lookupNowISO, (iso) => withinReturnDaytime(iso, guardTimezone)),
     };
   }

@@ -2009,4 +2009,205 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       globalThis.fetch = origFetch;
     }
   });
+
+  it('P1 + P2: refreshes clock AFTER final queryMobilePushTokens D1 read (blocking post-21:00 FCM + mid-read expired sessions) and preserves deferred on SMS->Push fallback', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-postquery-clock');
+    const fcmEnv = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const { cookie, userId } = await createGuestSession(fcmEnv);
+
+    const regRes = await worker.fetch(
+      makeReq('POST', '/api/push/device', {
+        cookie,
+        body: { platform: 'android', token: 'fcm_postquery_clock_device_token_1234567890' },
+      }),
+      fcmEnv,
+      CTX
+    );
+    expect(regRes.status).toBe(200);
+
+    fcmEnv.DB.sqlite.prepare('DELETE FROM analytics_events WHERE user_id = ?').run(userId);
+    const oldActivityISO = '2026-06-01 14:00:00';
+    fcmEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, persona, start_at, local_time, channel, timezone, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'ally', '2026-06-01T14:00:00.000Z', '20:55', 'text', 'America/New_York', 'active', ?, ?)`
+      )
+      .run('cmt-postquery-1', userId, 'Evening reflection', oldActivityISO, oldActivityISO);
+    fcmEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, event_data, created_at)
+         VALUES (?, 'commitment_created', '{}', ?)`
+      )
+      .run(userId, oldActivityISO);
+
+    const origFetch = globalThis.fetch;
+    try {
+      // (a) runReturnNudges: OAuth finishes at 20:59:58 EDT, then final queryMobilePushTokens D1 read advances clock +5000ms (to 21:00:03 EDT)
+      resetFcmTokenCache();
+      let clockNowMs = Date.parse('2026-06-16T00:59:58.000Z');
+      let oauthDone = false;
+      let fcmCallsA = 0;
+
+      globalThis.fetch = vi.fn(async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://oauth2.googleapis.com/token') {
+          oauthDone = true; // OAuth finishes BEFORE 21:00:00 EDT!
+          return new Response(
+            JSON.stringify({ access_token: 'ya29.postquery-a', expires_in: 3600, token_type: 'Bearer' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('fcm.googleapis.com/v1/projects/') && url.endsWith('/messages:send')) {
+          fcmCallsA += 1;
+          return new Response(JSON.stringify({ name: 'projects/p/messages/1' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error('Unexpected fetch URL: ' + url);
+      });
+
+      const origPrepare = fcmEnv.DB.prepare.bind(fcmEnv.DB);
+      const makeSlowFinalReadEnv = (onFinalTokenSelect) => ({
+        ...fcmEnv,
+        DB: {
+          ...fcmEnv.DB,
+          prepare(sql) {
+            const stmt = origPrepare(sql);
+            if (sql.includes('FROM mobile_push_tokens m') && sql.includes('SELECT m.token')) {
+              return {
+                bind(...args) {
+                  const bound = stmt.bind(...args);
+                  return {
+                    ...bound,
+                    async all() {
+                      const out = await bound.all();
+                      onFinalTokenSelect();
+                      return out;
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          },
+        },
+      });
+
+      const envA = makeSlowFinalReadEnv(() => {
+        if (oauthDone) clockNowMs += 5000; // Crosses 21:00:00 -> 21:00:03 EDT inside the final D1 SELECT!
+      });
+      const summaryA = await runReturnNudges(envA, {
+        now: '2026-06-16T00:59:58.000Z',
+        clockMs: () => clockNowMs,
+      });
+      expect(oauthDone).toBe(true);
+      expect(fcmCallsA).toBe(0);
+      expect(summaryA.nudged).toBe(0);
+      expect(summaryA.deferred).toBe(1);
+
+      // (b) runDueCheckins SMS -> Push fallback: Pro user + verified phone + granted text consent, SMS outbound disabled -> falls back to deliverPush;
+      // clock crosses 21:00:00 EDT inside final queryMobilePushTokens D1 read -> 0 FCM calls AND row is deferred ('pending' + next_attempt_at), NOT skipped!
+      fcmEnv.DB.sqlite
+        .prepare("UPDATE users SET phone = '+15550109999', phone_verified_at = '2026-06-01T14:00:00.000Z' WHERE id = ?")
+        .run(userId);
+      const proCols = fcmEnv.DB.sqlite.prepare('PRAGMA table_info(pro_purchases)').all().map((c) => c.name);
+      if (proCols.includes('stripe_session_id')) {
+        fcmEnv.DB.sqlite
+          .prepare("INSERT INTO pro_purchases (id, user_id, stripe_session_id, status) VALUES ('pp-postq-1', ?, 'cs_test_postq_1', 'paid')")
+          .run(userId);
+      } else {
+        fcmEnv.DB.sqlite
+          .prepare("INSERT INTO pro_purchases (id, user_id, status) VALUES ('pp-postq-1', ?, 'paid')")
+          .run(userId);
+      }
+      fcmEnv.DB.sqlite
+        .prepare(
+          "INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES ('cc-postq-1', ?, 'text', 'granted', '+15550109999', 'America/New_York', '2026-06-01T14:00:00.000Z')"
+        )
+        .run(userId);
+      fcmEnv.DB.sqlite
+        .prepare(
+          "INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ck-postq-sms-1', 'cmt-postquery-1', ?, '2026-06-18T00:55:00.000Z', 'text', 'pending')"
+        )
+        .run(userId);
+
+      resetFcmTokenCache();
+      clockNowMs = Date.parse('2026-06-18T00:59:58.000Z');
+      let oauthDoneB = false;
+      let fcmCallsB = 0;
+      globalThis.fetch = vi.fn(async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://oauth2.googleapis.com/token') {
+          oauthDoneB = true;
+          return new Response(
+            JSON.stringify({ access_token: 'ya29.postquery-b', expires_in: 3600, token_type: 'Bearer' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('fcm.googleapis.com/v1/projects/') && url.endsWith('/messages:send')) {
+          fcmCallsB += 1;
+          return new Response(JSON.stringify({ name: 'projects/p/messages/2' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error('Unexpected fetch URL: ' + url);
+      });
+
+      const envB = makeSlowFinalReadEnv(() => {
+        if (oauthDoneB) clockNowMs += 5000; // Crosses 20:59:58 -> 21:00:03 EDT inside final D1 SELECT!
+      });
+      const summaryB = await runDueCheckins(envB, {
+        now: '2026-06-18T00:59:58.000Z',
+        clockMs: () => clockNowMs,
+      });
+      expect(oauthDoneB).toBe(true);
+      expect(fcmCallsB).toBe(0);
+      expect(summaryB.deferred).toBe(1);
+      expect(summaryB.skipped).toBe(0);
+      const ckRow = fcmEnv.DB.sqlite
+        .prepare('SELECT status, lease_until, next_attempt_at FROM commitment_checkins WHERE id = ?')
+        .get('ck-postq-sms-1');
+      expect(ckRow.status).toBe('pending');
+      expect(ckRow.lease_until).toBeNull();
+      expect(ckRow.next_attempt_at).toBe('2026-06-18T12:00:00.000Z');
+
+      // (c) Daytime check-in where session s.expires_at passes INSIDE the final queryMobilePushTokens D1 read -> 0 FCM sends!
+      fcmEnv.DB.sqlite
+        .prepare("UPDATE sessions SET expires_at = '2026-06-18T18:00:01.000Z' WHERE user_id = ?")
+        .run(userId);
+      fcmEnv.DB.sqlite
+        .prepare(
+          "INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ck-postq-exp-1', 'cmt-postquery-1', ?, '2026-06-18T17:55:00.000Z', 'push', 'pending')"
+        )
+        .run(userId);
+
+      clockNowMs = Date.parse('2026-06-18T18:00:00.000Z'); // 14:00:00 EDT (session valid at SELECT bind time!)
+      let fcmCallsC = 0;
+      globalThis.fetch = vi.fn(async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url.includes('fcm.googleapis.com/v1/projects/') && url.endsWith('/messages:send')) {
+          fcmCallsC += 1;
+          return new Response(JSON.stringify({ name: 'projects/p/messages/3' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error('Unexpected fetch URL: ' + url);
+      });
+      const envC = makeSlowFinalReadEnv(() => {
+        clockNowMs += 3000; // Advances to 18:00:03.000Z (past s.expires_at = 18:00:01.000Z) inside D1 SELECT!
+      });
+      const summaryC = await runDueCheckins(envC, {
+        now: '2026-06-18T18:00:00.000Z',
+        clockMs: () => clockNowMs,
+      });
+      expect(fcmCallsC).toBe(0);
+      expect(summaryC.sent).toBe(0);
+      expect(summaryC.skipped).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
