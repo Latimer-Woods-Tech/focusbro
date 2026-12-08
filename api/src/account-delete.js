@@ -71,6 +71,7 @@ export const ACCOUNT_DELETION_PLAN = Object.freeze([
   { table: 'sync_logs', action: 'delete', where: 'user_id = ?1', what: 'sync history' },
   { table: 'devices', action: 'delete', where: 'user_id = ?1', what: 'device names' },
   { table: 'push_subscriptions', action: 'delete', where: 'user_id = ?1', what: 'browser push addresses' },
+  { table: 'mobile_push_tokens', action: 'delete', where: 'user_id = ?1', what: 'mobile app push tokens' },
   { table: 'notification_prefs', action: 'delete', where: 'user_id = ?1', what: 'notification settings' },
   { table: 'focus_events', action: 'delete', where: 'user_id = ?1', what: 'synced focus sessions' },
   { table: 'user_streaks', action: 'delete', where: 'user_id = ?1', what: 'focus streak' },
