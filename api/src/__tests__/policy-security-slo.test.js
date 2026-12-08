@@ -248,7 +248,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
         { JWT_SECRET: 'test-secret', ...(dsn ? { SENTRY_DSN: dsn } : {}) },
         {
           get(target, prop) {
-            if (prop === 'CORS_ORIGIN' && !threw) {
+            if (prop === 'ENV' && !threw) {
               threw = true;
               throw new Error('Uncaught crash for eve@focusbro.net 4155550100 private_fetch_detail');
             }
