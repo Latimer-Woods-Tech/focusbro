@@ -440,6 +440,7 @@ function makeDB({ streak = null, existingPending = null } = {}) {
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -542,6 +543,7 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -581,7 +583,7 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
 }
 
 const TELNYX_ENV = {
-  TELNYX_API_KEY: 'k',
+  TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1',
   TELNYX_FROM_NUMBER: '+15550001111',
   TELNYX_PUBLIC_KEY: 'test-public-key',
 };
@@ -1811,6 +1813,7 @@ function makeWindowDB({ open, user = { id: 'u1' } } = {}) {
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -1899,7 +1902,8 @@ describe('a reply inside a "help me start" / snooze wait window is honored (R-28
     const seen = [];
     const db = {
       runs: [],
-      prepare(sql) {
+      async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
+    prepare(sql) {
         seen.push(sql);
         const stmt = {
           bind() { return stmt; },
@@ -1944,6 +1948,7 @@ function makeGuardFaithfulDB(open) {
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {

@@ -2905,9 +2905,9 @@ function fbSyncThemeIcon() {
     <!-- BINAURAL BEATS + BREATHING -->
     <div class="card" data-views="home,rest">
       <div class="card-header">
-        <div class="card-title"><span class="icon"><svg class="ic" aria-hidden="true"><use href="#i-audio-waveform"/></svg></span> Brainwave Tuning</div>
+        <div class="card-title"><span class="icon"><svg class="ic" aria-hidden="true"><use href="#i-audio-waveform"/></svg></span> Binaural Tones</div>
       </div>
-      <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">Pick a beat to shift your focus state.</div>
+      <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">Steady binaural tones to pair with a work block or break.</div>
       
       <div style="margin-bottom: 12px;">
         <div style="font-size: 11px; font-weight: 600; margin-bottom: 6px; color: var(--text);">Binaural Frequency</div>
@@ -6156,16 +6156,16 @@ function closeMovementModal() {
 let sleepLog = safeJSONParse('fb_sleep', []);
 
 const sleepTips = [
-  "<strong>ADHD brains need more sleep.</strong> Aim for 8-9 hours. The executive function deficit from sleep loss is compounded with ADHD.",
-  "<strong>Blue light blocks melatonin.</strong> Use night mode or stop screens 90 min before bed. Try an audiobook instead.",
-  "<strong>Cool room = better sleep.</strong> Set thermostat to 65-68°F (18-20°C). Your body needs to cool down to sleep deeply.",
-  "<strong>Morning sunlight sets your clock.</strong> Get 10-30 min of bright light within 1 hour of waking. This is the #1 sleep hack.",
-  "<strong>Consistent timing beats everything.</strong> Same bedtime ± 30 min, even weekends. Your circadian rhythm craves predictability.",
-  "<strong>Brain dump before bed.</strong> Write tomorrow's tasks and worries on paper. Externalizing them reduces racing thoughts.",
-  "<strong>4-7-8 breathing in bed.</strong> Inhale 4s, hold 7s, exhale 8s. This activates your parasympathetic nervous system.",
-  "<strong>Watch late caffeine.</strong> ADHD meds + afternoon coffee = insomnia. Cut caffeine by 2 PM (it has a 6-hour half-life).",
-  "<strong>Pink noise for ADHD sleep.</strong> Studies show pink noise (deeper than white) improves slow-wave sleep quality.",
-  "<strong>Bed = sleep only.</strong> Don't work, scroll, or eat in bed. Train your brain: bed means sleep, nothing else."
+  "<strong>Give yourself enough rest.</strong> Many people feel steadier with 7–9 hours. Protecting your wind-down window makes tomorrow gentler to start.",
+  "<strong>Dim bright screens early.</strong> Warmer lighting or an audiobook 60–90 minutes before bed can make it easier to wind down.",
+  "<strong>Try a cooler room.</strong> Many sleepers rest more comfortably around 65–68°F (18–20°C) as the body cools down for the night.",
+  "<strong>Step into morning daylight.</strong> Getting 10–30 minutes of natural light within an hour of waking helps anchor your daily rhythm.",
+  "<strong>Keep a steady bedtime window.</strong> Heading to bed within a roughly 30-minute window most nights helps your body know when to rest.",
+  "<strong>Park tomorrow on paper.</strong> Writing down lingering tasks and open loops before bed helps get racing thoughts out of your head.",
+  "<strong>Slow 4-7-8 breathing in bed.</strong> Inhale for 4 seconds, hold for 7, exhale slowly for 8 — a gentle cue to settle down.",
+  "<strong>Notice late-day caffeine.</strong> Afternoon coffee or tea can linger into the evening, so switching to decaf or water after 2 PM often helps.",
+  "<strong>Try soft pink noise.</strong> A steady, deeper background hum like gentle rain or pink noise can mask sudden household sounds overnight.",
+  "<strong>Save the bed for rest.</strong> Keeping work and scrolling out of bed helps your mind connect that space with winding down."
 ];
 
 function logSleep() {
@@ -7011,7 +7011,7 @@ if (document.head) document.head.appendChild(confettiStyle);
       <div class="onboarding-title">Privacy Policy</div>
       <!-- Same sections as /privacy.html (api/src/privacy.js); account-delete.test.js keeps them in step. -->
       <div style="font-size:13px; line-height:1.8; color:var(--text); margin-top:16px;">
-        <p><strong>Last Updated: October 5, 2026</strong></p>
+        <p><strong>Last Updated: December 8, 2026</strong></p>
 
         <h3 style="margin-top:16px; font-weight:600; color:var(--primary);">Data stored in your browser</h3>
         <p>By default, the content you create in FocusBro &mdash; timer history, notes, gratitude entries, and preferences &mdash; is stored locally in your browser using <em>localStorage</em>. This data stays on your device, is not transmitted to us, and is cleared when you clear your browser storage.</p>
@@ -7042,6 +7042,8 @@ if (document.head) document.head.appendChild(confettiStyle);
 
         <h3 style="margin-top:16px; font-weight:600; color:var(--primary);">Hosting, analytics, and logs</h3>
         <p>FocusBro runs on <strong>Cloudflare</strong>, which hosts the app and the database. Visit counts come from Cloudflare Web Analytics, which does not use cookies or identify you. Like most websites, requests may be logged briefly with IP address and browser type for security and reliability, and sign-in attempts are counted against your IP address for a short time to stop password guessing; those counters expire on their own.</p>
+        <p>The web app loads typefaces from <strong>Google Fonts</strong> (<code>fonts.googleapis.com</code> and <code>fonts.gstatic.com</code>). When your browser fetches those font files, Google receives standard request metadata such as your IP address and request headers to serve them. FocusBro sets no tracking cookies through Google Fonts.</p>
+        <p>When server error reporting is enabled, unhandled server errors send a scrubbed diagnostic report (error type, message, truncated stack trace, request method and path, and build release &mdash; with session tokens, email addresses, and phone numbers redacted before send) to <strong>Sentry</strong> so we can fix outages.</p>
 
         <h3 style="margin-top:16px; font-weight:600; color:var(--primary);">Cookies and ads</h3>
         <p>FocusBro shows no ads and uses no advertising or tracking cookies. The only cookie is the essential session cookie that keeps you signed in; it is not used for anything else.</p>

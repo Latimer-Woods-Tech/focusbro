@@ -29,6 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
+import { hashSmsScopeKey } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -89,6 +90,8 @@ export const ACCOUNT_DELETION_PLAN = Object.freeze([
   { table: 'subscriptions', action: 'delete', where: 'user_id = ?1', what: 'dormant subscription record (never sold)' },
   { table: 'pro_purchases', action: 'anonymise', where: 'user_id = ?1', what: 'Pro purchase: amount, currency, Stripe session id, paid date kept for tax records; user link replaced by a tombstone' },
   // ── the account itself, last ──
+  { table: 'sms_send_counters', action: 'delete', where: null, smsScoped: true, what: 'per-account and per-phone text counters (global totals stay)' },
+  { table: 'sms_reply_guard', action: 'delete', where: null, smsScoped: true, what: 'inbound reply loop-guard slots for their phone and check-ins' },
   { table: 'users', action: 'delete', where: 'id = ?1', what: 'email, password hash, name, phone number' },
   // ── nothing personal ──
   { table: 'focus_presence', action: 'none', why: 'anonymous focus-room heartbeat (random client id, no account link), pruned on write' },
@@ -116,16 +119,18 @@ async function existingTables(env) {
 async function phonesFor(env, userId, tables) {
   const phones = new Set();
   const add = (v) => { if (typeof v === 'string' && v.trim()) phones.add(v.trim()); };
-  try {
-    if (tables.has('users')) add((await env.DB.prepare('SELECT phone FROM users WHERE id = ?').bind(userId).first() || {}).phone);
-    if (tables.has('contact_consent')) {
-      const rows = await env.DB.prepare('SELECT phone FROM contact_consent WHERE user_id = ?').bind(userId).all();
-      for (const r of (rows && rows.results) || []) add(r.phone);
-    }
-  } catch (err) {
-    console.warn('[account-delete] phone lookup failed:', err && err.message);
+  if (tables.has('users')) add((await env.DB.prepare('SELECT phone FROM users WHERE id = ?').bind(userId).first() || {}).phone);
+  if (tables.has('contact_consent')) {
+    const rows = await env.DB.prepare('SELECT phone FROM contact_consent WHERE user_id = ?').bind(userId).all();
+    for (const r of (rows && rows.results) || []) add(r.phone);
   }
   return [...phones];
+}
+
+async function checkinIdsFor(env, userId, tables) {
+  if (!tables.has('commitment_checkins')) return [];
+  const sql = tables.has('commitments') ? 'SELECT id FROM commitment_checkins WHERE user_id = ?1 OR commitment_id IN (SELECT id FROM commitments WHERE user_id = ?1)' : 'SELECT id FROM commitment_checkins WHERE user_id = ?1';
+  return (((await env.DB.prepare(sql).bind(userId).all()) || {}).results || []).map((r) => r.id).filter(Boolean);
 }
 
 /**
@@ -133,7 +138,7 @@ async function phonesFor(env, userId, tables) {
  * Pure apart from the prepared statements; exported for the tests.
  * @returns {{ statements: object[], tombstone: string, plan: Array<{table:string, action:string}> }}
  */
-export function buildDeletionStatements(env, userId, tables, phones = []) {
+export function buildDeletionStatements(env, userId, tables, phones = [], smsKeys = null) {
   const tombstone = `${DELETED_USER_TOMBSTONE_PREFIX}${randomToken()}`;
   const statements = [];
   const plan = [];
@@ -141,7 +146,19 @@ export function buildDeletionStatements(env, userId, tables, phones = []) {
     if (step.action === 'none') continue;
     if (!tables.has(step.table)) continue;
     if ((step.needs || []).some((t) => !tables.has(t))) continue;
-    if (step.phoneMatched) {
+    if (step.smsScoped) {
+      if (!smsKeys) continue;
+      if (step.table === 'sms_send_counters') {
+        if (!smsKeys.scopeKeys.length) continue;
+        statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})`).bind(...smsKeys.scopeKeys));
+      } else {
+        const conds = []; const args = [];
+        for (const pk of smsKeys.phoneKeys) { conds.push(`(guard_key >= ?${args.length + 1} AND guard_key < ?${args.length + 2})`); args.push(`phone:${pk}:`, `phone:${pk};`); }
+        for (const uk of smsKeys.unclearKeys) { conds.push(`guard_key = ?${args.length + 1}`); args.push(`unclear:${uk}`); }
+        if (!conds.length) continue;
+        statements.push(env.DB.prepare(`DELETE FROM sms_reply_guard WHERE ${conds.join(' OR ')}`).bind(...args));
+      }
+    } else if (step.phoneMatched) {
       if (!phones.length) continue;
       // A Telnyx inbound payload is the person's number + their message text.
       // Match the stored number as a whole JSON string value ("+1555…"), so a
@@ -149,7 +166,7 @@ export function buildDeletionStatements(env, userId, tables, phones = []) {
       const clauses = phones.map((_, i) => `instr(raw_payload, '"' || ?${i + 1} || '"') > 0`).join(' OR ');
       statements.push(env.DB.prepare(`DELETE FROM webhook_inbox WHERE provider = 'telnyx' AND (${clauses})`).bind(...phones));
     } else if (step.action === 'anonymise') {
-      statements.push(env.DB.prepare(`UPDATE ${step.table} SET user_id = ?2 WHERE ${step.where}`).bind(userId, tombstone));
+      statements.push(env.DB.prepare(step.table === 'pro_purchases' ? `UPDATE pro_purchases SET user_id = ?2, receipt_email = NULL WHERE ${step.where}` : `UPDATE ${step.table} SET user_id = ?2 WHERE ${step.where}`).bind(userId, tombstone));
     } else {
       statements.push(env.DB.prepare(`DELETE FROM ${step.table} WHERE ${step.where}`).bind(userId));
     }
@@ -168,7 +185,13 @@ export async function deleteAccount(env, userId) {
   if (!userId) throw new Error('userId required');
   const tables = await existingTables(env);
   const phones = await phonesFor(env, userId, tables);
-  const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones);
+  const checkinIds = await checkinIdsFor(env, userId, tables);
+  const smsKeys = {
+    scopeKeys: [...new Set(await Promise.all([userId, ...phones].map((v) => hashSmsScopeKey(v, env))))],
+    phoneKeys: await Promise.all(phones.map((v) => hashSmsScopeKey(v, env))),
+    unclearKeys: checkinIds,
+  };
+  const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
   await env.DB.batch(statements);
   const kv = env.KV_CACHE;
   if (kv && typeof kv.delete === 'function') {

@@ -52,9 +52,10 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
   h1 { margin-bottom: 4px; color: var(--text); }
   h2 { font-size: 18px; margin: 0 0 8px; color: var(--text); }
   .pagenav { font-size: 14px; color: var(--text-muted); margin-bottom: 10px; }
-  .pagenav a { color: var(--primary-light); }
-  /* 44px tap targets (FBQ-22 R6). */
-  .pagenav a { display: inline-block; padding: 11px 0; }
+  /* 44px height / >=28px width tap targets (FBQ-22 R6, WCAG 2.2 SC 2.5.8 #472c). */
+  .pagenav a { color: var(--primary-light); display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 28px; padding: 8px 6px; }
+  .footnote a, footer a { display: inline-flex; align-items: center; min-height: 28px; min-width: 28px; padding: 4px 4px; }
+  .actions a, a.pro-buy, .rhythm-toggle { display: inline-flex; align-items: center; min-height: 28px; min-width: 28px; padding: 4px 6px; }
   input, select, button:not(.small) { min-height: 44px; }
   .intro { color: var(--text-muted); margin-top: 0; }
   .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin: 12px 0; box-shadow: var(--shadow); }
@@ -132,7 +133,7 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
   .firstrun h2 { margin-bottom: 6px; }
   .firstrun .muted { color: var(--text-muted); }
   .seedrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
-  .seed { background: var(--bg-card-hover); color: var(--primary-light); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 14px; cursor: pointer; }
+  .seed { display: inline-flex; align-items: center; min-height: 32px; min-width: 28px; background: var(--bg-card-hover); color: var(--primary-light); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 14px; cursor: pointer; }
   /* momentum sparkline */
   .momentum-intro, .momentum-self-intro { color: var(--text-dim); font-size: 13px; margin: 0 0 8px; }
   .momentum { margin-bottom: 10px; }
@@ -160,6 +161,13 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
   .rhythm-next { color: var(--text-dim); font-size: 13px; margin: 0 0 6px; }
   .rhythm-toggle { font-size: 13px; }
   .next-step { background: var(--primary-dim); border: 1px solid var(--border-light); border-radius: 10px; padding: 12px 14px; color: var(--text); margin-top: 12px; }
+  @media print {
+    :root { color-scheme: light; }
+    body { background: #fff !important; color: #000 !important; max-width: none; padding: 0; min-height: 0; }
+    .pagenav, nav, .actions, form, button, .pro-buy, .pro-framing, #signin { display: none !important; }
+    .card, .next-step, .streakbest, .streakmilestone, .streaklandmark, .streakrecord, .powerhours { background: #fff !important; color: #000 !important; border-color: #ccc !important; box-shadow: none !important; break-inside: avoid; }
+    a, h1, h2, p, small, span, div, .headline, .name, .line, .muted, .intro, .footnote, .rhythm-title, .rhythm-cadence, .rhythm-next, .momentum-summary, .latest-note, .latest-note-label, .showed-up, .stat b, .stat small { color: #000 !important; }
+  }
   ${PRO_BUY_HIDE_CSS}
 </style>`;
 }

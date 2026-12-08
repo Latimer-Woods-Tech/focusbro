@@ -37,7 +37,7 @@ export function phoneVerifyCopy() {
     expired: 'That code has run out. Ask for a fresh one whenever you are ready.',
     taken: 'That number is already confirmed on another account, so I cannot text it here.',
     slowDown: 'Plenty of tries for now. Give it a little while, then ask for a fresh code.',
-    sendFailed: 'I could not send a code just now. Try again in a moment.',
+    sendFailed: 'I could not send a code just now. Try again later.',
   };
 }
 
@@ -107,7 +107,7 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
            expires_at = excluded.expires_at, attempts = 0, created_at = CURRENT_TIMESTAMP`,
       ).bind(auth.userId, phone, await hashCode(secretOf(env), auth.userId, phone, code), nowS() + CODE_TTL_SECONDS).run();
 
-      const sent = await sendSms(env, phone, verifyCodeSms(code), env.TELNYX_VERIFY_FROM_NUMBER);
+      const sent = await sendSms(env, phone, verifyCodeSms(code), env.TELNYX_VERIFY_FROM_NUMBER, { scopeKey: auth.userId });
       if (!sent) {
         await env.DB.prepare(`DELETE FROM phone_verifications WHERE user_id = ?`).bind(auth.userId).run();
         return jsonResponse({ error: copy.sendFailed }, 503);

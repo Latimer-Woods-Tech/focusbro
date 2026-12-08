@@ -38,8 +38,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { runEscalations, runReturnNudges } from '../checkins-cron.js';
 import { returnNudgeCopy } from '../accountability.js';
+import { normalizeTypographicGsm7 } from '../sms-gate.js';
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 const GRANTED = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' };
 
 // Standard-copy markers (from accountability.js returnNudgeCopy). The return
@@ -84,6 +85,7 @@ function coachedSetup({ voice_persona = 'calm_ally', script = COACH_LINE, client
 function makeReturnDB({ candidates = [], pref = { persona: 'ally', timezone: 'UTC' }, phone = '+15550002222', textConsent = GRANTED, coach = {} } = {}) {
   const resolveCoach = makeResolveCoach(coach);
   return {
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -114,6 +116,7 @@ function makeReturnDB({ candidates = [], pref = { persona: 'ally', timezone: 'UT
 function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach = {} } = {}) {
   const resolveCoach = makeResolveCoach(coach);
   return {
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -164,7 +167,7 @@ describe('the coach’s authored line greets a returning client', () => {
     const db = makeReturnDB({ candidates: [cand()], pref: { persona: 'ally', timezone: 'UTC' }, coach: coachedSetup({ voice_persona: 'calm_ally' }) });
     const { summary, body } = await sentBody(runReturnNudges, { DB: db, ...TELNYX_ENV }, { now: NOW_RET });
     expect(summary.nudged).toBe(1);
-    expect(body.startsWith(COACH_LINE)).toBe(true); // the AUTHORED greeting leads
+    expect(body.startsWith(normalizeTypographicGsm7(COACH_LINE))).toBe(true); // the AUTHORED greeting leads
     expect(body).toMatch(RET_ALLY);                 // the standard return copy still follows
   });
 
@@ -179,7 +182,7 @@ describe('the coach’s authored line greets a returning client', () => {
   it('a self-directed user is byte-for-byte the standard return copy — no opener', async () => {
     const db = makeReturnDB({ candidates: [cand()], pref: { persona: 'ally', timezone: 'UTC' }, coach: {} });
     const { body } = await sentBody(runReturnNudges, { DB: db, ...TELNYX_ENV }, { now: NOW_RET });
-    expect(body).toBe(returnNudgeCopy({ persona: 'ally', seed: RET_SEED })); // nothing added, nothing led with
+    expect(body).toBe(normalizeTypographicGsm7(returnNudgeCopy({ persona: 'ally', seed: RET_SEED }))); // nothing added, nothing led with
   });
 
   it('a PENDING coach link lends neither voice nor opener (consent by construction)', async () => {
@@ -187,7 +190,7 @@ describe('the coach’s authored line greets a returning client', () => {
     setup.links[0].status = 'pending';
     const db = makeReturnDB({ candidates: [cand()], pref: { persona: 'ally', timezone: 'UTC' }, coach: setup });
     const { body } = await sentBody(runReturnNudges, { DB: db, ...TELNYX_ENV }, { now: NOW_RET });
-    expect(body).toBe(returnNudgeCopy({ persona: 'ally', seed: RET_SEED })); // falls fully back — no line, own tone
+    expect(body).toBe(normalizeTypographicGsm7(returnNudgeCopy({ persona: 'ally', seed: RET_SEED }))); // falls fully back — no line, own tone
     expect(body).not.toContain(COACH_LINE);
   });
 
@@ -198,7 +201,7 @@ describe('the coach’s authored line greets a returning client', () => {
       coach: coachedSetup({ voice_persona: 'calm_ally', script: 'You failed again — get it together.' }),
     });
     const { body } = await sentBody(runReturnNudges, { DB: db, ...TELNYX_ENV }, { now: NOW_RET });
-    expect(body).toBe(returnNudgeCopy({ persona: 'ally', seed: RET_SEED })); // opener dropped at read, warm nudge stands
+    expect(body).toBe(normalizeTypographicGsm7(returnNudgeCopy({ persona: 'ally', seed: RET_SEED }))); // opener dropped at read, warm nudge stands
     expect(body).not.toMatch(/\bfail/i);
   });
 
@@ -216,7 +219,7 @@ describe('the coach’s authored line greets a returning client', () => {
     };
     const db = makeReturnDB({ candidates: [cand()], pref: { persona: 'ally', timezone: 'UTC' }, coach });
     const { body } = await sentBody(runReturnNudges, { DB: db, ...TELNYX_ENV }, { now: NOW_RET });
-    expect(body.startsWith('Amara here — welcome back.')).toBe(true); // earliest link wins
+    expect(body.startsWith(normalizeTypographicGsm7('Amara here — welcome back.'))).toBe(true); // earliest link wins
     expect(body).not.toContain('Bex');
   });
 });

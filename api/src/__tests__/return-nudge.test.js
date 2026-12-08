@@ -32,6 +32,7 @@ function makeDB({ candidates = [], pref = { persona: 'ally', timezone: 'UTC' }, 
     prepared,
     inserts,
     latch,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       prepared.push(sql);
       let params = [];
@@ -77,7 +78,7 @@ function makeKV(seed = {}) {
 }
 
 const VAPID_ENV = { VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv' };
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 const GRANTED = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' };
 
 const NOW = '2026-07-14T15:00:00.000Z'; // 15:00 UTC — inside the daytime window

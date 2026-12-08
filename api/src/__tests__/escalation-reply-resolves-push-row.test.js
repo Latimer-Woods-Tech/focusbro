@@ -30,7 +30,7 @@ function makeEnv() {
                     ('u2', 'b@x.test', '${OTHER_PHONE}', datetime('now'), 'x');
                   INSERT INTO contact_consent (id, user_id, channel, status, phone) VALUES
                     ('cc1', 'u1', 'text', 'granted', '${PHONE}'), ('cc2', 'u2', 'text', 'granted', '${OTHER_PHONE}')`);
-  return { DB, TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test' };
+  return { DB, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test' };
 }
 function word(env, { id = 'cm1', userId = 'u1', recurrence = 'none' } = {}) {
   env.DB.sqlite.prepare(

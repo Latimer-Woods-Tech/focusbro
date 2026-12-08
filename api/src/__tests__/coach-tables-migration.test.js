@@ -149,12 +149,12 @@ suite('FBQ-10: coach onboarding → roster → cron voice on the real tables', (
     env.DB.sqlite.prepare('UPDATE users SET phone = ? WHERE id = ?').run('+15557654321', client.userId);
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', fetchSpy);
-    const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' }, {
+    const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' }, {
       checkin_id: 'ci1', commitment_id: 'cm1', user_id: client.userId, channel: 'text',
       attempts: 0, title: 'start the taxes', persona: 'hype',
     });
     expect(out.status).toBe('sent');
     const body = JSON.parse(fetchSpy.mock.calls[0][1].body).text;
-    expect(body.startsWith('Hey, it’s Sam')).toBe(true);
+    expect(body.startsWith("Hey, it's Sam")).toBe(true);
   });
 });

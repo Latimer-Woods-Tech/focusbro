@@ -46,6 +46,8 @@ export const RECONCILE_LIMIT = 5;
 export const REFUND_RECHECK_MS = 24 * 60 * 60 * 1000;
 /** After a failed read, retry sooner than a day but not on every request. */
 export const REFUND_RETRY_MS = 60 * 60 * 1000;
+/** Max paid Pro rows re-checked for refunds per cron tick (#466). */
+export const CRON_REFUND_RECHECK_LIMIT = 2;
 /** The native app's user-agent marker (mobile/capacitor.config.json appendUserAgent). */
 export const NATIVE_APP_UA = /\bFocusBroApp\//;
 
@@ -53,24 +55,28 @@ export const NATIVE_APP_UA = /\bFocusBroApp\//;
 
 export function proFeatureList() {
   return [
-    { title: 'Check-ins by text', desc: 'Get check-ins as a text, and if a nudge goes quiet, one warm text follow-up — only with your OK to texts, and never more than one.' },
-    { title: 'Your full weekly report', desc: 'The shape of your week, your rhythms and what’s next, your own notes read back, and a copy you can share with a coach.' },
+    {
+      title: 'Check-ins by text (not available yet)',
+      desc: 'We\u2019re waiting on carrier approval and don\u2019t have a date yet. When it\u2019s live, Pro will include your scheduled check-ins by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you turn them on, with a limit of 5 a day and 60 in any 30 days.',
+    },
+    { title: 'Your full weekly report', desc: 'The shape of your week, your rhythms and what\u2019s next, your own notes read back, and a copy you can share with a coach.' },
     { title: 'Saved mixes', desc: 'Name the soundscapes that work for you and bring them back in one tap.' },
   ];
 }
-export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it’s yours to keep.`; }
+export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it\u2019s yours to keep.`; }
 export function proFreeStaysCopy() { return 'Everything you use for free today stays free.'; }
 export function proUnavailableCopy() { return 'Pro is not available right now. Everything you already use keeps working — check back soon.'; }
-export function proActiveCopy() { return 'You’re Pro. Text follow-ups, the full weekly report, and saved mixes are on.'; }
+export function proActiveCopy() { return 'You\u2019re Pro. Your full weekly report and saved mixes are on now; text check-ins and follow-ups are waiting on carrier approval.'; }
 export function proActiveNativeCopy() { return 'Pro is active on this account.'; }
-export function proInactiveNativeCopy() { return 'Pro isn’t active on this account.'; }
+export function proInactiveNativeCopy() { return 'Pro isn\u2019t active on this account.'; }
 export function proSignedOutCopy() { return 'Pro lives on your account, so it follows you to every device. Start one in a second — no email needed.'; }
 export function proConfirmingCopy() { return 'Thanks — confirming your payment now. This page updates on its own.'; }
 export function proClaimCopy() { return 'Add an email and a password so Pro stays with you on every device, even if this browser forgets you.'; }
+export function proRecoveryCopy() { return 'Already bought Pro and cleared your browser or switched devices? Reply to your Stripe receipt or email support@focusbro.net to re-link your Pro purchase.'; }
 export function proCheckoutErrorCopy() { return 'Checkout could not start just now — nothing was charged. Try again in a moment.'; }
 export function proReportPreviewCopy() { return 'The full weekly report is part of Pro: the shape of your week, your rhythms and what’s next, your own notes read back, and a copy you can share with a coach.'; }
-export function proCeilingNoteCopy() { return 'Text follow-ups are part of Pro. Your choice is saved, and it starts working the moment Pro is on.'; }
-export function proChannelNoteCopy() { return 'Text check-ins are part of Pro. Until then this check-in arrives as a push notification.'; }
+export function proCeilingNoteCopy() { return 'Text follow-ups are part of Pro and are waiting on carrier approval. Your choice is saved for when texts go live.'; }
+export function proChannelNoteCopy() { return 'Text check-ins are part of Pro and are waiting on carrier approval. Until texts go live, this check-in arrives as a push notification.'; }
 
 /** Every user-facing Pro string — scanned by the design-law test. */
 export function proCopySurface() {
@@ -78,7 +84,7 @@ export function proCopySurface() {
     ...proFeatureList().flatMap((f) => [f.title, f.desc]),
     proPriceCopy(), proFreeStaysCopy(), proUnavailableCopy(), proActiveCopy(),
     proActiveNativeCopy(), proInactiveNativeCopy(), proSignedOutCopy(),
-    proConfirmingCopy(), proClaimCopy(), proCheckoutErrorCopy(),
+    proConfirmingCopy(), proClaimCopy(), proRecoveryCopy(), proCheckoutErrorCopy(),
     proReportPreviewCopy(), proCeilingNoteCopy(), proChannelNoteCopy(),
   ];
 }
@@ -209,10 +215,21 @@ export async function reconcileProPurchases(env, userId, { nowISO } = {}) {
       if (ours && (s.payment_status === 'paid' || s.payment_status === 'no_payment_required')) {
         const amount = Number.isFinite(Number(s.amount_total)) ? Number(s.amount_total) : null;
         const currency = typeof s.currency === 'string' ? s.currency : null;
-        await env.DB.prepare(
-          `UPDATE pro_purchases SET status = 'paid', paid_at = ?, amount_total = ?, currency = ?
-            WHERE id = ? AND status = 'pending'`
-        ).bind(now, amount, currency, row.id).run();
+        const receiptEmail = (s.customer_details && typeof s.customer_details.email === 'string' && s.customer_details.email.trim())
+          || (typeof s.customer_email === 'string' && s.customer_email.trim())
+          || null;
+        try {
+          await env.DB.prepare(
+            `UPDATE pro_purchases SET status = 'paid', paid_at = ?, amount_total = ?, currency = ?, receipt_email = COALESCE(?, receipt_email)
+              WHERE id = ? AND status = 'pending'`
+          ).bind(now, amount, currency, receiptEmail, row.id).run();
+        } catch (colErr) {
+          if (!/receipt_email/.test(String(colErr && colErr.message))) throw colErr;
+          await env.DB.prepare(
+            `UPDATE pro_purchases SET status = 'paid', paid_at = ?, amount_total = ?, currency = ?
+              WHERE id = ? AND status = 'pending'`
+          ).bind(now, amount, currency, row.id).run();
+        }
         summary.granted++;
       } else if (s.status === 'expired') {
         await env.DB.prepare(
@@ -267,6 +284,36 @@ export function chargeWasReturned(session) {
  * unrecognisable read changes nothing about Pro (it only schedules an earlier retry).
  * @returns {Promise<{checked:number, revoked:number}>}
  */
+async function sessionChargeReturned(env, session, spendFetch) {
+  if (chargeWasReturned(session)) return true;
+  const c = session && session.payment_intent && typeof session.payment_intent === 'object' ? session.payment_intent.latest_charge : null;
+  if (!c || typeof c !== 'object' || (c.disputed !== true && typeof c.dispute !== 'string')) return false;
+  if (typeof spendFetch === 'function') spendFetch(1);
+  const r = await stripeRequest(env, typeof c.dispute === 'string' ? `/disputes/${encodeURIComponent(c.dispute)}` : `/disputes?charge=${encodeURIComponent(c.id)}&limit=1`);
+  const d = r.ok && r.data ? (Array.isArray(r.data.data) ? r.data.data[0] : r.data) : null;
+  return Boolean(d && (d.status === 'lost' || d.status === 'charge_refunded'));
+}
+async function syncPendingRow(env, row, s, now) {
+  const ours = s.id === row.stripe_session_id && s.client_reference_id === row.user_id && s.metadata && s.metadata.app === PRO_METADATA_APP;
+  const email = (s.customer_details && typeof s.customer_details.email === 'string' && s.customer_details.email.trim()) || (typeof s.customer_email === 'string' && s.customer_email.trim()) || null;
+  if (ours && (s.payment_status === 'paid' || s.payment_status === 'no_payment_required')) {
+    const amt = Number.isFinite(Number(s.amount_total)) ? Number(s.amount_total) : null;
+    const cur = typeof s.currency === 'string' ? s.currency : null;
+    try { await env.DB.prepare(`UPDATE pro_purchases SET status = 'paid', paid_at = ?, amount_total = ?, currency = ?, receipt_email = COALESCE(?, receipt_email) WHERE id = ? AND status = 'pending'`).bind(now, amt, cur, email, row.id).run(); }
+    catch (e) { if (!/receipt_email/.test(String(e && e.message))) throw e; await env.DB.prepare(`UPDATE pro_purchases SET status = 'paid', paid_at = ?, amount_total = ?, currency = ? WHERE id = ? AND status = 'pending'`).bind(now, amt, cur, row.id).run(); }
+    return 'granted';
+  }
+  if (s.status === 'expired') { await env.DB.prepare(`UPDATE pro_purchases SET status = 'expired' WHERE id = ? AND status = 'pending'`).bind(row.id).run(); return 'expired'; }
+  if (ours && email) { try { await env.DB.prepare(`UPDATE pro_purchases SET receipt_email = COALESCE(?, receipt_email) WHERE id = ? AND status = 'pending'`).bind(email, row.id).run(); } catch { /* pre-0020 */ } }
+  return 'open';
+}
+async function reconcilePendingSessionById(env, sessionId, nowISO) {
+  if (!sessionId || !/^cs_[A-Za-z0-9_]{4,120}$/.test(sessionId) || !env || !env.DB || !env.STRIPE_SECRET_KEY) return;
+  const row = await env.DB.prepare(`SELECT id, user_id, stripe_session_id FROM pro_purchases WHERE stripe_session_id = ? AND status = 'pending' LIMIT 1`).bind(sessionId).first();
+  if (!row) return;
+  const res = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(row.stripe_session_id)}`);
+  if (res.ok) await syncPendingRow(env, row, res.data || {}, nowISO || new Date().toISOString());
+}
 export async function recheckPaidPurchases(env, userId, { nowISO } = {}) {
   const summary = { checked: 0, revoked: 0 };
   if (!userId || !env || !env.DB || !env.STRIPE_SECRET_KEY) return summary;
@@ -286,12 +333,12 @@ export async function recheckPaidPurchases(env, userId, { nowISO } = {}) {
     return summary;
   }
   for (const row of rows) {
-    const res = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(row.stripe_session_id)}?expand[]=payment_intent.latest_charge.dispute`);
+    const res = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(row.stripe_session_id)}?expand[]=payment_intent.latest_charge`);
     const s = res.data || {};
     const ours = res.ok && s.id === row.stripe_session_id && s.client_reference_id === userId
       && s.metadata && s.metadata.app === PRO_METADATA_APP;
     try {
-      if (ours && chargeWasReturned(s)) {
+      if (ours && (await sessionChargeReturned(env, s))) {
         await env.DB.prepare(`UPDATE pro_purchases SET refunded_at = ?, refund_checked_at = ? WHERE id = ? AND refunded_at IS NULL`).bind(now, now, row.id).run();
         summary.revoked++;
       } else {
@@ -303,6 +350,58 @@ export async function recheckPaidPurchases(env, userId, { nowISO } = {}) {
     } catch (err) {
       console.error('[pro] refund write failed:', err && err.message);
     }
+  }
+  return summary;
+}
+
+/** Bounded cron Pro sync (#466, #467): reconciles <=2 due pending sessions + rechecks <=2 due paid rows/tick. */
+export async function recheckDueProRefunds(env, { nowISO, limit = CRON_REFUND_RECHECK_LIMIT, spendFetch } = {}) {
+  const summary = { checked: 0, revoked: 0, reconciled: 0 };
+  if (!env || !env.DB || !env.STRIPE_SECRET_KEY) return summary;
+  const nowMs = nowISO ? Date.parse(nowISO) : Date.now();
+  const baseMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+  const now = new Date(baseMs).toISOString();
+  const cutoff = new Date(baseMs - REFUND_RECHECK_MS).toISOString();
+  const pCutoff = new Date(baseMs - 15 * 60 * 1000).toISOString();
+  const cap = Math.min(CRON_REFUND_RECHECK_LIMIT, Math.max(1, Number(limit) || CRON_REFUND_RECHECK_LIMIT));
+  try {
+    const pRes = await env.DB.prepare(`SELECT id, user_id, stripe_session_id FROM pro_purchases WHERE status = 'pending' AND (refund_checked_at IS NULL OR refund_checked_at < ?) ORDER BY COALESCE(refund_checked_at, '1970-01-01T00:00:00.000Z') ASC, created_at ASC LIMIT ?`).bind(pCutoff, cap).all();
+    for (const pRow of (pRes && pRes.results) || []) {
+      if (typeof spendFetch === 'function') spendFetch(1);
+      const r = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(pRow.stripe_session_id)}`);
+      if (!r.ok) continue;
+      if ((await syncPendingRow(env, pRow, r.data || {}, now)) === 'granted') summary.reconciled++;
+      else await env.DB.prepare(`UPDATE pro_purchases SET refund_checked_at = ? WHERE id = ? AND status = 'pending'`).bind(now, pRow.id).run();
+    }
+  } catch (err) { console.warn('[pro] cron pending sync unavailable:', err && err.message); }
+  let rows = [];
+  try {
+    const res = await env.DB.prepare(
+      `SELECT pp.id, pp.user_id, pp.stripe_session_id FROM pro_purchases pp
+        WHERE pp.status = 'paid' AND pp.refunded_at IS NULL AND (pp.refund_checked_at IS NULL OR pp.refund_checked_at < ?)
+          AND (EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = pp.user_id AND cc.channel = 'text' AND cc.status = 'granted')
+               OR EXISTS (SELECT 1 FROM commitment_checkins ck JOIN commitments m ON m.id = ck.commitment_id
+                           WHERE ck.user_id = pp.user_id AND m.status = 'active' AND ck.responded_at IS NULL
+                             AND (ck.status IN ('pending', 'sending') OR (ck.status = 'sent' AND ck.escalated_at IS NULL))))
+        ORDER BY COALESCE(pp.refund_checked_at, '1970-01-01T00:00:00.000Z') ASC, pp.paid_at ASC LIMIT ?`
+    ).bind(cutoff, cap).all();
+    rows = (res && res.results) || [];
+  } catch (err) { console.warn('[pro] cron refund scan unavailable:', err && err.message); return summary; }
+  for (const row of rows) {
+    if (typeof spendFetch === 'function') spendFetch(1);
+    const res = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(row.stripe_session_id)}?expand[]=payment_intent.latest_charge`);
+    const s = res.data || {};
+    const ours = res.ok && s.id === row.stripe_session_id && s.client_reference_id === row.user_id && s.metadata && s.metadata.app === PRO_METADATA_APP;
+    try {
+      if (ours && (await sessionChargeReturned(env, s, spendFetch))) {
+        await env.DB.prepare(`UPDATE pro_purchases SET refunded_at = ?, refund_checked_at = ? WHERE id = ? AND refunded_at IS NULL`).bind(now, now, row.id).run();
+        summary.revoked++;
+      } else {
+        const stamp = ours ? now : new Date(baseMs - REFUND_RECHECK_MS + REFUND_RETRY_MS).toISOString();
+        await env.DB.prepare(`UPDATE pro_purchases SET refund_checked_at = ? WHERE id = ?`).bind(stamp, row.id).run();
+      }
+      if (ours) summary.checked++;
+    } catch (err) { console.error('[pro] cron refund write failed:', err && err.message); }
   }
   return summary;
 }
@@ -339,7 +438,10 @@ export async function startProCheckout(env, { userId, generateUUID, nowISO } = {
     cancel_url: PRO_CANCEL_URL,
     allow_promotion_codes: 'true',
   };
-  if (realEmail) form.customer_email = realEmail;
+  if (realEmail) {
+    form.customer_email = realEmail;
+    form['payment_intent_data[receipt_email]'] = realEmail;
+  }
 
   const res = await stripeRequest(env, '/checkout/sessions', { method: 'POST', form });
   const session = res.data || {};
@@ -348,10 +450,14 @@ export async function startProCheckout(env, { userId, generateUUID, nowISO } = {
     return { status: 502, body: { error: proCheckoutErrorCopy() } };
   }
   try {
-    await env.DB.prepare(
-      `INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, created_at)
-       VALUES (?, ?, ?, 'pending', ?)`
-    ).bind(generateUUID(), userId, session.id, nowISO || new Date().toISOString()).run();
+    const createdAt = nowISO || new Date().toISOString();
+    const id = generateUUID();
+    try {
+      await env.DB.prepare(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, created_at, receipt_email) VALUES (?, ?, ?, 'pending', ?, ?)`).bind(id, userId, session.id, createdAt, realEmail).run();
+    } catch (colErr) {
+      if (!/receipt_email/.test(String(colErr && colErr.message))) throw colErr;
+      await env.DB.prepare(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)`).bind(id, userId, session.id, createdAt).run();
+    }
   } catch (err) {
     // Without the pending row we could not reconcile this payment — do not send them to pay.
     console.error('[pro] pending row write failed:', err && err.message);
@@ -412,10 +518,12 @@ export function renderProPage(state = {}) {
       if (returning) body += `<p class="ok" id="proConfirming">${esc(proConfirmingCopy())}</p>`;
       if (signedIn) {
         body += `<div class="actions"><button type="button" id="proBuy" class="pro-buy">Get Pro — ${esc(PRO_PRICE_LABEL)} once</button></div>`;
+        if (guest) body += `<p class="muted" id="proRecovery">${esc(proRecoveryCopy())}</p>`;
       } else {
         body += `<p class="muted">${esc(proSignedOutCopy())}</p>
   <div class="actions"><button type="button" id="proStart">Start my account</button></div>
-  <p class="muted"><a href="/me/">Have an account? Sign in</a>, then come back here.</p>`;
+  <p class="muted"><a href="/me/">Have an account? Sign in</a>, then come back here.</p>
+  <p class="muted" id="proRecovery">${esc(proRecoveryCopy())}</p>`;
       }
       body += `<p class="err hidden" id="proErr"></p></div>`;
     }
@@ -570,6 +678,7 @@ export function registerProRoutes(router, ctx) {
     const native = isNativeAppRequest(request);
     let signedIn = false; let guest = false; let pro = false; let since = null;
     try {
+      const sid = url.searchParams.get('session_id');
       const userId = await currentUserId(request, env);
       if (userId) {
         signedIn = true;
@@ -577,6 +686,7 @@ export function registerProRoutes(router, ctx) {
         ({ pro, since } = await readProStatus(env, userId));
         guest = await isGuest(env, userId);
       }
+      if (sid && !pro) { try { await reconcilePendingSessionById(env, sid); } catch (err) { console.error('[pro] session reconcile error:', err && err.message); } }
     } catch (err) {
       console.error('[pro] page state error:', err && err.message);
     }

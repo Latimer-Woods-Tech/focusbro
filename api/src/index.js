@@ -14,7 +14,7 @@ import { NATIVE_BRIDGE_SCRIPT } from './native-bridge.js';
 import { assetLinksResponse } from './assetlinks.js';
 import { FOLLOW_THROUGH, followThroughFigures, renderFollowThroughPage } from './guides/follow-through.js';
 import { registerAccountabilityRoutes, nextOccurrenceISO } from './accountability.js';
-import { registerCoachRoutes } from './coach.js';
+import { registerCoachRoutes, renderCoachPage } from './coach.js';
 import { registerCoachOnboardingRoutes } from './coach-onboarding.js';
 import { registerCoachOperatorRosterRoutes } from './coach-operator-roster.js';
 import { registerConsentRoutes } from './consent.js';
@@ -33,9 +33,8 @@ import {
   registerAccountRecoveryRoutes
 } from './account-recovery.js';
 import { spendLimits, refundLimit, clearLimits, retryAfterSeconds } from './rate-limit.js';
-import { pageHead, pageNav } from './page-shell.js';
 import { runRetentionPurge } from './retention-purge.js';
-import { runDueCheckins, runEscalations, runReturnNudges, recordCronHealth, readCronHealth, makeTickBudget } from './checkins-cron.js';
+import { runDueCheckins, runEscalations, runReturnNudges, recordCronHealth, readCronHealth, makeTickBudget, safeErrorCategory } from './checkins-cron.js';
 import { computeLoopMetrics, clampSinceDays, recordAcquisitionVisit, recordWordOffered, recordGuideView, recordEvent, EVENTS } from './events.js';
 import config, { D1_SCHEMA_VERSION, GUEST_EMAIL_DOMAIN } from './config.js';
 import { isFeatureEnabled } from './features.js';
@@ -45,7 +44,9 @@ import { brandAssetResponse, BRAND } from './brand-assets.js';
 import {
   errorResponse,
   successResponse,
-  generateUUID
+  generateUUID,
+  getCorsHeaders,
+  withCorsHeaders
 } from './middleware.js';
 
 const router = Router();
@@ -129,8 +130,9 @@ export function cspModeFor(url) {
 // One response boundary keeps pages, APIs, redirects, and fallbacks on the same
 // browser-security baseline. The CSP is the SAME string on every response; only
 // whether the browser enforces it or reports it depends on the surface.
-export function withSecurityHeaders(response, request) {
-  const headers = new Headers(response.headers);
+export function withSecurityHeaders(response, request, env = null) {
+  const corsWrapped = withCorsHeaders(response, request, env);
+  const headers = new Headers(corsWrapped.headers);
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
@@ -140,9 +142,9 @@ export function withSecurityHeaders(response, request) {
   headers.delete('Content-Security-Policy-Report-Only');
   const mode = cspModeFor(request && request.url);
   headers.set(mode === 'enforce' ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only', CONTENT_SECURITY_POLICY);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
+  return new Response(corsWrapped.body, {
+    status: corsWrapped.status,
+    statusText: corsWrapped.statusText,
     headers,
   });
 }
@@ -193,7 +195,7 @@ async function checkRateLimit(request, env, endpoint) {
       message: 'Too many attempts. Please try again in a few minutes.',
     };
   } catch (e) {
-    console.warn('Rate limit check failed (allowing request):', e.message);
+    console.warn('Rate limit check failed (allowing request):', safeErrorCategory(e));
     return { limited: false };
   }
 }
@@ -228,7 +230,7 @@ async function spendLoginAttempt(env, keys) {
     await refundLimit(env, [keys.accountNetwork, keys.account, keys.network]);
     return retryAfterSeconds(over);
   } catch (error) {
-    console.warn('[AUTH] Login limit unavailable (allowing request):', error.message);
+    console.warn('[AUTH] Login limit unavailable (allowing request):', safeErrorCategory(error));
     return 0;
   }
 }
@@ -238,7 +240,7 @@ async function settleSuccessfulLogin(env, keys) {
     await clearLimits(env, keys.account);
     await refundLimit(env, [keys.network]);
   } catch (error) {
-    console.warn('[AUTH] Login limit reset unavailable:', error.message);
+    console.warn('[AUTH] Login limit reset unavailable:', safeErrorCategory(error));
   }
 }
 
@@ -636,29 +638,8 @@ async function initializeDatabase(env) {
   }
 }
 
-// ── CORS HEADERS ──
-// Restrict to specific origins to prevent CSRF and unauthorized API access
-function getCorsHeaders(request) {
-  const origin = request.headers.get('Origin');
-  const allowedOrigins = [
-    'https://focusbro.net',
-    'https://www.focusbro.net',
-    'http://localhost:3000',
-    'http://localhost:8787',
-  ];
-  
-  // ⚠️  SECURITY: Return 'null' for untrusted origins (not a default safe origin)
-  const corsOrigin = allowedOrigins.includes(origin) ? origin : 'null';
-  
-  return {
-    'Access-Control-Allow-Origin': corsOrigin,
-    'Access-Control-Allow-Methods': corsOrigin === 'null' ? '' : 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': corsOrigin === 'null' ? '' : 'Content-Type, Authorization',
-    'Access-Control-Max-Age': corsOrigin === 'null' ? '' : '86400',
-  };
-}
-
-const corsHeaders = getCorsHeaders({ headers: new Headers() });
+// ── CORS HEADERS (#471b: computed per-request via middleware.js in withSecurityHeaders) ──
+const corsHeaders = {};
 
 // ── JSON RESPONSES ARE NEVER CACHED ──
 // jsonResponse answers per-person API calls (words, streak, kept log, consent,
@@ -742,7 +723,7 @@ function rejectCrossSiteCookieMutation(request) {
 }
 
 // ── UTILITY: Handle CORS ──
-router.options('*', (request) => new Response(null, { headers: getCorsHeaders(request) }));
+router.options('*', (request, env) => new Response(null, { status: 204, headers: getCorsHeaders(request, env) }));
 
 // ── UTILITY: Secure Password Hashing (Web Crypto API) ──
 const PASSWORD_HASH_SCHEME = 'pbkdf2-sha256';
@@ -1106,7 +1087,7 @@ async function verifyToken(token, jwtSecret, env = null) {
     const session = await findActiveSession(env, token, payload);
     return session ? payload : null;
   } catch (error) {
-    console.error('[AUTH] Session validation failed:', error.message);
+    console.error('[AUTH] Session validation failed:', safeErrorCategory(error));
     return null;
   }
 }
@@ -1216,7 +1197,7 @@ router.post('/auth/register', async (request, env) => {
         console.warn(`[AUTH] Registration verification email not delivered: ${delivery.reason}`);
       }
     } catch (deliveryError) {
-      console.error('[AUTH] Registration verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Registration verification setup failed:', safeErrorCategory(deliveryError));
     }
     
     return responseWithCookie(new Response(JSON.stringify({
@@ -1230,7 +1211,7 @@ router.post('/auth/register', async (request, env) => {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
     }), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Registration error:', error.message);
+    console.error('[AUTH] Registration error:', safeErrorCategory(error));
     return new Response(JSON.stringify({ error: 'Registration failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1278,7 +1259,7 @@ router.post('/auth/guest', async (request, env) => {
       session_id: sessionId
     }, 201), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Guest start error:', error.message);
+    console.error('[AUTH] Guest start error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Could not start' }, 500);
   }
 });
@@ -1320,11 +1301,11 @@ router.post('/auth/claim', async (request, env) => {
       const delivery = await deliverEmailVerification(env, user.id, email);
       if (!delivery.delivered) console.warn(`[AUTH] Claim verification email not delivered: ${delivery.reason}`);
     } catch (deliveryError) {
-      console.error('[AUTH] Claim verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Claim verification setup failed:', safeErrorCategory(deliveryError));
     }
     return jsonResponse({ success: true, user_id: user.id, email, email_verified: false, guest: false }, 200);
   } catch (error) {
-    console.error('[AUTH] Claim error:', error.message);
+    console.error('[AUTH] Claim error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Could not save the account' }, 500);
   }
 });
@@ -1398,7 +1379,7 @@ router.post('/auth/login', async (request, env) => {
       session_id: sessionId
     }, 200), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Login error:', error.message);
+    console.error('[AUTH] Login error:', safeErrorCategory(error));
     return new Response(JSON.stringify({ error: 'Login failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1485,7 +1466,7 @@ router.post('/auth/refresh', async (request, env) => {
       session_id: session.session_id
     }, 200), sessionCookie(newToken));
   } catch (error) {
-    console.error('[AUTH] Refresh endpoint error:', error.message);
+    console.error('[AUTH] Refresh endpoint error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Refresh failed' }, 500);
   }
 });
@@ -1532,7 +1513,7 @@ router.post('/auth/logout', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout error:', error.message);
+    console.error('[AUTH] Logout error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
@@ -1564,26 +1545,34 @@ router.post('/auth/logout-all', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout-all error:', error.message);
+    console.error('[AUTH] Logout-all error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
 
 // One-time bridge from a JavaScript-readable legacy bearer to a rotated
 // HttpOnly cookie. Cookie credentials cannot call this endpoint.
+// `?probe=1` mirrors GET /auth/session?probe=1: answers a stale/expired legacy
+// token with 200 {success:false, authenticated:false} so signed-out visitors
+// carrying an old localStorage token never trigger a browser 401 console error.
 router.post('/auth/exchange', async (request, env) => {
+  const probe = new URL(request.url).searchParams.get('probe') === '1';
+  const invalid = () => jsonResponse(
+    probe ? { success: false, authenticated: false } : { error: 'Invalid token' },
+    probe ? 200 : 401
+  );
   try {
     const token = getBearerToken(request);
     if (!token) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const payload = await verifySignedToken(token, env.JWT_SECRET);
     if (!payload) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const session = await findActiveSession(env, token, payload);
     if (!session) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     const oldTokenHash = await hashSessionCredential(token);
@@ -1608,7 +1597,7 @@ router.post('/auth/exchange', async (request, env) => {
       token
     ).run();
     if (!rotation.success || rotation.meta?.changes !== 1) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     return responseWithCookie(
@@ -1616,7 +1605,7 @@ router.post('/auth/exchange', async (request, env) => {
       sessionCookie(newToken)
     );
   } catch (error) {
-    console.error('[AUTH] Bearer exchange error:', error.message);
+    console.error('[AUTH] Bearer exchange error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Exchange failed' }, 500);
   }
 });
@@ -1655,8 +1644,8 @@ router.get('/auth/session', async (request, env) => {
       founder: !guest && (await authorizeMetricsRequest(request, env).catch(() => null))?.authorized === true
     }, 200);
   } catch (error) {
-    console.error('[AUTH] Session status error:', error.message);
-    return anonymous();
+    console.error('[AUTH] Session status error:', safeErrorCategory(error));
+    return jsonResponse({ error: 'Session check temporarily unavailable' }, 503);
   }
 });
 
@@ -2531,6 +2520,24 @@ registerAccountDeleteRoutes(router, { getAuthToken, verifyToken, jsonResponse, r
 // ── ANDROID APP LINKS (Digital Asset Links for net.focusbro.app) ──
 router.get('/.well-known/assetlinks.json', () => assetLinksResponse());
 
+// ── RFC 9116 SECURITY CONTACT (/.well-known/security.txt, #459) ──
+const SECURITY_TXT = [
+  'Contact: mailto:security@focusbro.net',
+  'Contact: mailto:security@latwoodtech.com',
+  'Expires: 2027-12-31T00:00:00.000Z',
+  'Preferred-Languages: en',
+  'Canonical: https://focusbro.net/.well-known/security.txt',
+  '',
+].join('\n');
+
+router.get('/.well-known/security.txt', () => new Response(SECURITY_TXT, {
+  status: 200,
+  headers: {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  },
+}));
+
 // ── GUIDE VIEW (content ledger §7: "content live ≠ content read") ──
 // The same guards as the landing visit: JSON only, small, same-origin. The slug
 // is validated against the guides that actually exist, so the ledger can never
@@ -2873,11 +2880,11 @@ router.get('/terms.html', async () => {
 <title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro." /></head>
 <body style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111827;">
 <nav><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a></nav>
-<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: October 7, 2026</p>
+<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: December 8, 2026</p>
 <h2>Use of the service</h2><p>FocusBro is provided for lawful productivity and wellness support. You are responsible for how you use the app, your focus sessions, and any optional accountability check-ins you turn on.</p>
 <h2>No medical advice</h2><p>FocusBro is informational only. It is not medical, psychiatric, or crisis-care advice, and it does not diagnose or treat any condition. If you are in crisis, contact a local emergency service.</p>
 <h2>Optional text check-ins</h2><p>If you choose text check-ins and confirm your number, FocusBro sends a verification code, check-in reminders at the times you choose, and replies to your responses. Message frequency depends on the check-ins you set. Message and data rates may apply. Reply STOP to stop texts or HELP for help. You can also stop texts in your account. Text consent is optional and is not a condition of purchasing FocusBro Pro. For help, contact <a href="mailto:support@focusbro.net">support@focusbro.net</a>. See our <a href="/privacy.html">Privacy Policy</a>.</p>
-<h2>Advertising</h2><p>FocusBro may display third-party ads on its guide and content pages. Advertisers are responsible for their own products and claims.</p>
+<h2>Advertising</h2><p>FocusBro shows no ads and uses no advertising or tracking cookies.</p>
 <h2>Availability and warranties</h2><p>FocusBro is provided on an &quot;as is&quot; and &quot;as available&quot; basis without warranties of any kind.</p>
 <h2>Limitation of liability</h2><p>To the extent permitted by law, FocusBro and its operators are not liable for indirect or consequential damages resulting from use of the service.</p>
 <h2>Contact</h2><p>Questions about these terms: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
@@ -2979,425 +2986,7 @@ router.get('/me/report/', async () => slashRedirect('/me/report'));
 
 router.get('/coach/', async (request) => {
   if (new URL(request.url).pathname !== '/coach/') return slashRedirect('/coach/');
-  const page = `${pageHead({ title: "Coach dashboard — FocusBro", description: "A read-only view of the people you support and the words they're keeping.", maxWidth: 880 })}
-<body>
-${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, { href: '/about.html', label: 'About' }])}
-<main>
-<h1>Coach dashboard</h1>
-<p class="intro" id="intro">The people you show up for, and the words they&rsquo;re keeping.</p>
-<style>
-  .between-note { margin: 12px 0; padding: 12px 14px; background: var(--bg-card-hover); border: 1px solid var(--border); border-radius: 10px; }
-  .between-note .note-title { margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
-  .between-note .note-body { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 14px; line-height: 1.5; margin: 0 0 10px; }
-  .between-note .note-copy { padding: 6px 12px; font-size: 14px; }
-  .between-note .note-share { padding: 6px 12px; font-size: 14px; }
-  .between-note .note-status { margin-left: 8px; }
-  .digest-voice { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--border); background: var(--bg-card-hover); border-radius: 0 8px 8px 0; }
-  .digest-voice .digest-voice-who { display: block; font-weight: 600; font-size: 13px; }
-  .digest-voice .digest-voice-words { display: block; font-size: 14px; line-height: 1.5; word-break: break-word; }
-</style>
-
-<div id="signin" class="card hidden">
-  <p class="muted">Sign in to see your roster.</p>
-  <form id="signinForm">
-    <input id="email" type="email" placeholder="you@example.com" autocomplete="username" required />
-    <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
-    <button type="submit">Sign in</button>
-  </form>
-  <p class="err hidden" id="signinErr"></p>
-</div>
-
-<div id="app" class="hidden">
-  <div class="card">
-    <strong>Invite someone you support</strong>
-    <p class="muted">They accept before you see anything &mdash; consent comes first.</p>
-    <form id="inviteForm">
-      <input id="inviteEmail" type="email" placeholder="their@email.com" required />
-      <input id="inviteLabel" type="text" placeholder="a name for you (optional)" />
-      <button type="submit">Send invitation</button>
-    </form>
-    <p class="err hidden" id="inviteMsg"></p>
-  </div>
-  <div id="digest"></div>
-  <div id="roster"></div>
-  <p class="muted"><a href="#" id="signout">Sign out</a></p>
-</div>
-
-<p class="footnote">
-  This is the early skeleton of the coach view. Voice check-ins and the full
-  white-label workspace (cadence, scripts, billing) are on the way. What you see
-  here is kept-word momentum only &mdash; we count the words people keep, never
-  the ones they don&rsquo;t, for you or for them.
-</p>
-
-</main>
-<script>
-(function () {
-  var TOKEN_KEY = 'focusbro_token';
-  var el = function (id) { return document.getElementById(id); };
-  var show = function (n) { n.classList.remove('hidden'); };
-  var hide = function (n) { n.classList.add('hidden'); };
-  var esc = function (s) {
-    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
-    });
-  };
-  var token = function () { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } };
-  var authHeaders = function () {
-    var headers = { 'Content-Type': 'application/json' };
-    var legacyToken = token();
-    if (legacyToken) headers.Authorization = 'Bearer ' + legacyToken;
-    return headers;
-  };
-
-  // The weekly homecoming digest — the batched, between-session twin of the
-  // per-client reach-out / back-and-moving cues. It celebrates who came HOME this
-  // week and, on a quiet week, reads as a clean page. Shown whenever the app is
-  // loaded so a coach always knows where to look; it never names an absence.
-  function renderDigest(dg) {
-    var host = el('digest');
-    if (!host) { return; }
-    if (!dg || !dg.summary) { host.innerHTML = ''; return; }
-    // A returning client's OWN WORDS, carried into the digest ONLY when that
-    // client chose to share them (R-267 consent; the server sets own_words_line
-    // only once the opt-in is on). Strictly additive: a returner without shared
-    // words simply has no voice line — never an empty quote, never framed as
-    // withholding. The words are escaped and read back verbatim (they own them).
-    var voices = '';
-    var clients = (dg && dg.clients) || [];
-    for (var i = 0; i < clients.length; i++) {
-      var c = clients[i];
-      if (c && c.own_words_line) {
-        voices += '<blockquote class="digest-voice">'
-          + '<span class="digest-voice-who">' + esc(c.label || 'Someone you support') + '</span>'
-          + '<span class="digest-voice-words">' + esc(c.own_words_line) + '</span>'
-          + '</blockquote>';
-      }
-    }
-    host.innerHTML = '<div class="card digest">'
-      + '<strong>' + esc(dg.intro || 'Homecomings this week') + '</strong>'
-      + '<p class="digest-summary">' + esc(dg.summary) + '</p>'
-      + voices
-      + '</div>';
-  }
-
-  function render(data) {
-    if (data && data.intro) { el('intro').textContent = data.intro; }
-    renderDigest(data && data.homecoming_digest);
-    var roster = (data && data.roster) || [];
-    var host = el('roster');
-    if (!roster.length) {
-      host.innerHTML = '<div class="card muted">' + esc((data && data.empty_message) || 'No one on your roster yet.') + '</div>';
-      return;
-    }
-    var html = '';
-    for (var i = 0; i < roster.length; i++) {
-      var c = roster[i];
-      var name = c.label || c.email || 'A client';
-      if (c.status === 'active' && c.streak) {
-        // The soonest concrete moment the bro next shows up for this client,
-        // right on the roster card (not only inside "View rhythm"). A moment
-        // that's passed but still open reads amber + warm, never as "late".
-        var nextLine = '';
-        if (c.next_checkin_line) {
-          var nt = c.next_checkin ? new Date(c.next_checkin).getTime() : NaN;
-          var waitCls = (!isNaN(nt) && nt <= Date.now()) ? ' waiting' : '';
-          nextLine = '<div class="roster-next' + waitCls + '">' + esc(c.next_checkin_line) + '</div>';
-        }
-        // The re-engagement cue: shown only when the server marks this client as
-        // having gone quiet across the app — the coach-side twin of the return
-        // nudge. A warm invitation to reach out, never a delinquency flag.
-        var reachLine = c.reach_out_line
-          ? '<div class="roster-reach">' + esc(c.reach_out_line) + '</div>'
-          : '';
-        // The positive twin of the reach-out cue: shown only when the server
-        // marks this client as back-and-moving after the bro reached out during a
-        // quiet stretch — the coach-side mirror of the nudged-back welcome. A
-        // celebration, never a flag; it and the reach-out cue are complements and
-        // never appear together.
-        var backLine = c.back_line
-          ? '<div class="roster-back">' + esc(c.back_line) + '</div>'
-          : '';
-        // The coach twin of the person-side kept-word milestone badge (R-255):
-        // shown only when the server marks this client's current run as exactly
-        // at a milestone count — a celebration and an invitation to send a word,
-        // never a flag. Independent of the reach-out / back cues; may sit beside
-        // them.
-        var milestoneLine = c.milestone_line
-          ? '<div class="roster-milestone">' + esc(c.milestone_line) + '</div>'
-          : '';
-        // The client's OWN CHOICE to share their words with the coach (R-267
-        // consent, default OFF): shown only when the server marks this client as
-        // having opted in — a warm cue that they've opened their voice, so the
-        // coach knows to look for it in this week's note. Absent for a client who
-        // has not shared (the neutral default, never framed as withholding).
-        var sharesLine = c.shares_reflections_line
-          ? '<div class="roster-shares">' + esc(c.shares_reflections_line) + '</div>'
-          : '';
-        // The at-a-glance "leaning in" cue: shown only when the server marks this
-        // client as having answered "I'm on it" (a snooze / lean-in) inside the
-        // trailing week — the roster twin of the detail view's exact lean-in count
-        // (R-279). It lets a coach tell an engaged-but-unresolved client from a
-        // truly-quiet one before deciding who to reach out to. A celebration of
-        // staying with the word, never a flag; absent for a client who hasn't
-        // leaned in (a clean card, never framed as a shortfall).
-        var engagedLine = c.engaged_line
-          ? '<div class="roster-engaged">' + esc(c.engaged_line) + '</div>'
-          : '';
-        html += '<div class="card">'
-          + '<div class="client">'
-          +   '<div><div class="name">' + esc(name) + '</div>'
-          +     '<div class="line">' + esc(c.status_line || '') + '</div>'
-          +     '<div class="muted">' + esc(c.active_commitments || 0) + ' active commitment' + ((c.active_commitments === 1) ? '' : 's')
-          +       ' &middot; <a href="#" class="rhythm-toggle" data-id="' + esc(c.client_id) + '">View rhythm</a></div>'
-          +     nextLine + reachLine + backLine + milestoneLine + sharesLine + engagedLine + '</div>'
-          +   '<div class="streak">' + esc(c.streak.total_kept || 0) + '<small>words kept</small></div>'
-          + '</div>'
-          + '<div class="rhythm hidden" id="rhythm-' + esc(c.client_id) + '"></div>'
-          + '</div>';
-      } else {
-        html += '<div class="card client pending">'
-          + '<div><div class="name">' + esc(name) + '</div>'
-          + '<div class="line">' + esc(c.status_line || 'Invited.') + '</div></div>'
-          + '<div class="muted">pending</div></div>';
-      }
-    }
-    host.innerHTML = html;
-  }
-
-  // Kept-word momentum sparkline — bars scaled to the busiest day. A quiet day
-  // is a short grey bar (the absence of a win), never a surfaced miss.
-  function momentumHtml(m) {
-    if (!m || !m.buckets || !m.buckets.length) return '';
-    var max = 0, i;
-    for (i = 0; i < m.buckets.length; i++) { if (m.buckets[i].count > max) max = m.buckets[i].count; }
-    var label = (m.sparkline ? m.sparkline + ' — ' : '') + (m.summary || '');
-    var bars = '';
-    for (i = 0; i < m.buckets.length; i++) {
-      var b = m.buckets[i];
-      var pct = max > 0 ? Math.max(7, Math.round((b.count / max) * 100)) : 7;
-      var cls = b.count > 0 ? 'spark-bar' : 'spark-bar zero';
-      var title = esc(b.date) + ': ' + esc(b.count) + ' kept';
-      bars += '<div class="' + cls + '" style="height:' + pct + '%" title="' + title + '"></div>';
-    }
-    return '<div class="momentum">'
-      + '<div class="muted momentum-intro">' + esc(m.intro || '') + '</div>'
-      + '<div class="spark" role="img" aria-label="' + esc(label) + '">' + bars + '</div>'
-      + '<div class="momentum-summary">' + esc(m.summary || '') + '</div>'
-      + '</div>';
-  }
-
-  // The coach-visible weekly snapshot — the seven-day kept-word summary the
-  // person sees on their own /me/report, re-voiced for the coach. Kept-word only,
-  // never a miss; the "showed up" line is present only when the bro rang at least
-  // once this week. Always shown (even with no active rhythms) so a coach opening
-  // a client always sees where their week stands.
-  function weekHtml(w) {
-    if (!w) return '';
-    var html = '<div class="week-snapshot"><div class="muted week-title">This week</div>'
-      + '<div class="week-summary">' + esc(w.summary_line || '') + '</div>';
-    if (w.showed_up_line) {
-      html += '<div class="muted week-showed-up">' + esc(w.showed_up_line) + '</div>';
-    }
-    return html + '</div>';
-  }
-
-  // The ready-to-send between-session note the coach can copy into a text or
-  // email. The body is set as textContent (never innerHTML) so its newlines
-  // survive and nothing in it can inject markup.
-  function noteHtml(noteText) {
-    if (!noteText) return '';
-    return '<div class="between-note">'
-      + '<div class="muted note-title">Between-session note</div>'
-      + '<pre class="note-body"></pre>'
-      + '<button type="button" class="note-copy">Copy this note</button> '
-      + '<button type="button" class="note-share">Share note</button> '
-      + '<span class="muted note-status" aria-live="polite"></span>'
-      + '</div>';
-  }
-
-  function wireNote(panel, noteText) {
-    if (!noteText) return;
-    var body = panel.querySelector('.note-body');
-    if (body) body.textContent = noteText;
-    var btn = panel.querySelector('.note-copy');
-    var status = panel.querySelector('.note-status');
-    if (btn) {
-      btn.addEventListener('click', function () {
-        var done = function () { if (status) status.textContent = 'Copied — paste it into a text or email.'; };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(noteText).then(done, function () {
-            if (status) status.textContent = 'Select the note above and copy it manually.';
-          });
-        } else if (status) {
-          status.textContent = 'Select the note above and copy it manually.';
-        }
-      });
-    }
-    // Sending the note. On a phone the native share sheet (navigator.share) is
-    // the right home for this — it reaches text, WhatsApp, or email, which is
-    // exactly how a coach does a between-session touch. Where Web Share isn't
-    // available (most desktop browsers) it degrades to a pre-filled mailto: with
-    // the note as the body — the coach twin of /me/report's "Share with coach".
-    // No recipient is set either way (the coach fills in their client), so the
-    // client's contact never enters the payload.
-    var share = panel.querySelector('.note-share');
-    if (share) {
-      var subjectText = 'A quick note between our sessions';
-      var sendByEmail = function () {
-        var subject = encodeURIComponent(subjectText);
-        var body = encodeURIComponent(noteText);
-        window.location.href = 'mailto:?subject=' + subject + '&body=' + body;
-        if (status) status.textContent = 'Opening your email — the note is ready to send.';
-      };
-      share.addEventListener('click', function () {
-        var data = { title: subjectText, text: noteText };
-        if (navigator.share && (!navigator.canShare || navigator.canShare(data))) {
-          navigator.share(data).then(function () {
-            if (status) status.textContent = 'Shared — the note is on its way.';
-          }, function (err) {
-            // A cancelled share sheet is not a failure — say nothing and leave the
-            // note in place. Only a genuine Web Share error degrades to email.
-            if (err && err.name === 'AbortError') { if (status) status.textContent = ''; return; }
-            sendByEmail();
-          });
-        } else {
-          sendByEmail();
-        }
-      });
-    }
-  }
-
-  function renderRhythm(panel, d) {
-    var week = weekHtml(d && d.week);
-    var note = noteHtml(d && d.note_text);
-    var momentum = momentumHtml(d && d.momentum);
-    var items = (d && d.active_commitments) || [];
-    if (!items.length) {
-      panel.innerHTML = week + note + momentum + '<div class="muted">' + esc((d && d.rhythm_empty) || 'Nothing on the books right now.') + '</div>';
-      wireNote(panel, d && d.note_text);
-      return;
-    }
-    var out = week + note + momentum + '<div class="muted rhythm-intro">' + esc((d && d.rhythm_intro) || '') + '</div>';
-    for (var i = 0; i < items.length; i++) {
-      var it = items[i];
-      var tzRaw = (it.timezone && it.timezone !== 'UTC') ? ' (' + it.timezone + ')' : '';
-      out += '<div class="rhythm-row"><span class="rhythm-title">' + esc(it.title) + '</span>'
-        + '<span class="rhythm-cadence">' + esc((it.cadence || 'One-time') + tzRaw) + '</span></div>';
-      if (it.next_checkin_label) {
-        out += '<div class="rhythm-next">' + esc(it.next_checkin_label) + '</div>';
-      }
-    }
-    panel.innerHTML = out;
-    wireNote(panel, d && d.note_text);
-  }
-
-  // The roster host is a stable node; delegate rhythm toggles so it survives
-  // re-renders. A toggle fetches the client's read-only cadence on demand.
-  el('roster').addEventListener('click', function (ev) {
-    var a = ev.target && ev.target.closest ? ev.target.closest('.rhythm-toggle') : null;
-    if (!a) return;
-    ev.preventDefault();
-    var id = a.getAttribute('data-id');
-    var panel = document.getElementById('rhythm-' + id);
-    if (!panel) return;
-    if (!panel.classList.contains('hidden')) { hide(panel); a.textContent = 'View rhythm'; return; }
-    a.textContent = 'Loading…';
-    fetch('/api/coach/clients/' + encodeURIComponent(id), { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { return r.json(); })
-      .then(function (data) { renderRhythm(panel, data); show(panel); a.textContent = 'Hide rhythm'; })
-      .catch(function () { panel.innerHTML = '<div class="muted">Could not load their rhythm just now.</div>'; show(panel); a.textContent = 'View rhythm'; });
-  });
-
-  function loadRoster() {
-    fetch('/api/coach/clients', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) {
-        if (r.status === 401) { throw new Error('unauthorized'); }
-        return r.json();
-      })
-      .then(function (data) { hide(el('signin')); show(el('app')); render(data); })
-      .catch(function () { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} show(el('signin')); hide(el('app')); });
-  }
-
-  el('signinForm').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    hide(el('signinErr'));
-    fetch('/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: el('email').value.trim(), password: el('password').value })
-    })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
-      .then(function (res) {
-        if (!res.ok) { throw new Error(res.b.error || 'Sign in failed'); }
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        loadRoster();
-      })
-      .catch(function (e) { var n = el('signinErr'); n.textContent = e.message || 'Sign in failed'; show(n); });
-  });
-
-  el('inviteForm').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var n = el('inviteMsg');
-    hide(n);
-    fetch('/api/coach/clients', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ email: el('inviteEmail').value.trim(), label: el('inviteLabel').value.trim() })
-    })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
-      .then(function (res) {
-        n.textContent = res.b.message || res.b.error || 'Invitation sent.';
-        n.className = res.ok ? 'muted' : 'err';
-        show(n);
-        el('inviteEmail').value = ''; el('inviteLabel').value = '';
-        if (res.ok) { loadRoster(); }
-      })
-      .catch(function () { n.textContent = 'Could not send that invitation.'; n.className = 'err'; show(n); });
-  });
-
-  el('signout').addEventListener('click', function (ev) {
-    ev.preventDefault();
-    var legacyToken = token();
-    var headers = {};
-    if (legacyToken) headers.Authorization = 'Bearer ' + legacyToken;
-    (window.FocusBroSW ? window.FocusBroSW.forget(headers) : Promise.resolve()).then(function () {
-      return fetch('/auth/logout', { method: 'POST', headers: headers });
-    }).catch(function () {
-      // Local sign-out remains available if the network is temporarily down.
-    }).then(function () {
-      try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-      show(el('signin')); hide(el('app'));
-    });
-  });
-
-  function restoreCoachSession() {
-    var legacyToken = token();
-    if (legacyToken) {
-      fetch('/auth/exchange', {
-        method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + legacyToken }
-      }).then(function (response) {
-        if (!response.ok) throw new Error('Legacy exchange rejected');
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        loadRoster();
-      }).catch(function () {
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        show(el('signin'));
-      });
-      return;
-    }
-    fetch('/auth/session', { cache: 'no-store' }).then(function (response) {
-      if (response.ok) loadRoster(); else show(el('signin'));
-    }).catch(function () { show(el('signin')); });
-  }
-
-  restoreCoachSession();
-})();
-</script>
-<script src="/sw-client.js" data-forget-only defer></script>
-</body></html>`;
-  return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(renderCoachPage(), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
 });
 router.get('/coach', async () => slashRedirect('/coach/'));
 
@@ -3455,9 +3044,9 @@ router.get('/favicon.ico', () => brandAssetResponse('mark.svg'));
 // ── MANIFEST.JSON (PWA Support) ──
 router.get('/manifest.json', async (_request, _env) => {
   const manifest = {
-    "name": "FocusBro - ADHD-Friendly Focus & Wellness",
+    "name": "FocusBro - Focus & Wellness",
     "short_name": "FocusBro",
-    "description": "Professional focus management with breathing, grounding, and mental wellness tools for ADHD.",
+    "description": "Focus timers, gentle check-ins, breathing paces, and ambient sound tools for steady follow-through.",
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
@@ -3711,29 +3300,148 @@ async function stampNativeApp(response, request) {
   }
 }
 
+// ── MINIMAL PII-SCRUBBED SENTRY ERROR REPORTER (FB-MR-05) ──
+// Fails open silently as a no-op when env.SENTRY_DSN is unset, invalid, or
+// unreachable. Redacts emails, phones, JWTs, and Bearer tokens, and never
+// attaches request bodies, query strings, cookies, or user commitment text.
+const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|\b0\d{1,4}[\s.-]\d{3,7}(?:[\s.-]\d{3,6})?\b|(?:\+1|\b1)[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b|(?:\(\d{3}\)|\b\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b|\b\d{10,12}\b)/g;
+
+const SENTRY_STATIC_PATH_SEGMENTS = new Set([
+  '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',
+  'report', 'health', 'commitments', 'checkins', 'consent', 'webhooks', 'telnyx',
+  'stripe', 'sync', 'push', 'public', 'events', 'edit', 'pause', 'resume', 'release',
+  'session', 'exchange', 'claim', 'signin', 'signup', 'signout', 'invite', 'accept',
+  'verify', 'reset', 'recover', '.well-known', 'security.txt', 'privacy.html',
+  'terms.html', 'about.html', 'contact.html', 'index.html', 'manifest.json', 'sw.js',
+]);
+
+export function templateSentryPathname(rawUrlOrPath) {
+  if (typeof rawUrlOrPath !== 'string' || !rawUrlOrPath.trim()) return undefined;
+  let pathname = rawUrlOrPath.trim();
+  if (/^https?:\/\//i.test(pathname)) {
+    try { pathname = new URL(pathname).pathname; } catch { return undefined; }
+  } else {
+    pathname = pathname.split('?')[0].split('#')[0];
+  }
+  if (!pathname.startsWith('/')) return undefined;
+  const parts = pathname.split('/');
+  const templated = parts.map((seg, idx) => {
+    if (idx === 0) return '';
+    if (idx === parts.length - 1 && seg === '') return '';
+    return SENTRY_STATIC_PATH_SEGMENTS.has(seg) ? seg : ':id';
+  });
+  return templated.join('/').slice(0, 160) || '/';
+}
+
+export function scrubSentryPii(input) {
+  if (input === null || input === undefined) return '';
+  return String(input)
+    .replace(SENTRY_BEARER_RE, 'Bearer [REDACTED_TOKEN]')
+    .replace(SENTRY_JWT_RE, '[REDACTED_JWT]')
+    .replace(SENTRY_EMAIL_RE, '[REDACTED_EMAIL]')
+    .replace(SENTRY_PHONE_RE, '[REDACTED_PHONE]');
+}
+
+export function parseSentryDsn(dsn) {
+  if (typeof dsn !== 'string' || !dsn.trim()) return null;
+  let parsed;
+  try { parsed = new URL(dsn.trim()); } catch { return null; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const publicKey = decodeURIComponent(parsed.username || '').trim();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const projectId = segments.pop() || '';
+  if (!publicKey || !projectId || !/^[A-Za-z0-9_-]+$/.test(projectId)) return null;
+  const basePath = segments.length ? `/${segments.join('/')}` : '';
+  const endpoint = `${parsed.protocol}//${parsed.host}${basePath}/api/${projectId}/envelope/?sentry_key=${encodeURIComponent(publicKey)}&sentry_version=7`;
+  return {
+    endpoint,
+    publicKey,
+    projectId,
+    dsn: `${parsed.protocol}//${publicKey}@${parsed.host}${basePath}/${projectId}`,
+  };
+}
+
+export function reportErrorToSentry(err, env, ctx, meta = {}) {
+  const parsed = parseSentryDsn(env && env.SENTRY_DSN);
+  if (!parsed) return Promise.resolve(false);
+  try {
+    const eventId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().replace(/-/g, '')
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const sentAt = new Date().toISOString();
+    const type = safeErrorCategory(err);
+    const value = scrubSentryPii((err && err.message) || String(err || 'Unhandled error')).slice(0, 500);
+    const stack = (err && typeof err.stack === 'string') ? scrubSentryPii(err.stack).slice(0, 2000) : undefined;
+    let pathname;
+    if (meta && meta.request && meta.request.url) {
+      pathname = templateSentryPathname(meta.request.url);
+    }
+    const eventPayload = {
+      event_id: eventId,
+      timestamp: sentAt,
+      platform: 'javascript',
+      level: 'error',
+      release: String((env && env.BUILD_SHA) || 'development'),
+      tags: {
+        source: String((meta && meta.source) || 'worker'),
+        ...(pathname ? { pathname } : {}),
+        ...(meta && meta.request && meta.request.method ? { method: String(meta.request.method) } : {}),
+      },
+      exception: {
+        values: [{
+          type,
+          value,
+          ...(stack ? { stacktrace: { frames: [{ filename: 'worker', function: stack }] } } : {}),
+        }],
+      },
+    };
+    const envelope = `${JSON.stringify({ event_id: eventId, sent_at: sentAt, dsn: parsed.dsn })}\n${JSON.stringify({ type: 'event' })}\n${JSON.stringify(eventPayload)}`;
+    const work = fetch(parsed.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-sentry-envelope' },
+      body: envelope,
+    }).then((r) => Boolean(r && r.ok)).catch(() => false);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(work); } catch { /* ignore invalid ctx */ }
+    }
+    return work;
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
 export default {
-  async fetch(request, env, _ctx) {
+  async fetch(request, env, ctx) {
     const runtimeEnv = withJwtSecretFallback(env);
-    const httpsRedirect = redirectHttpToHttps(request);
-    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request);
+    try {
+      const httpsRedirect = redirectHttpToHttps(request);
+      if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
 
-    const csrfRejection = rejectCrossSiteCookieMutation(request);
-    if (csrfRejection) return withSecurityHeaders(csrfRejection, request);
+      const csrfRejection = rejectCrossSiteCookieMutation(request);
+      if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
 
-    // ✅ BEST PRACTICE: Single unified router with all endpoints
-    // Call the router's fetch method which handles request routing
-    const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
-    const response = await router.fetch(routeRequest, runtimeEnv);
-    const stamped = await stampNativeApp(response, request);
-    const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
-    return withSecurityHeaders(finalResponse, request);
+      // ✅ BEST PRACTICE: Single unified router with all endpoints
+      // Call the router's fetch method which handles request routing
+      const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
+      const response = await router.fetch(routeRequest, runtimeEnv);
+      const stamped = await stampNativeApp(response, request);
+      const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
+      return withSecurityHeaders(finalResponse, request, runtimeEnv);
+    } catch (err) {
+      console.error('[worker] unhandled fetch error:', safeErrorCategory(err));
+      await reportErrorToSentry(err, runtimeEnv, ctx, { source: 'fetch', request });
+      return withSecurityHeaders(jsonResponse({ error: 'Internal server error' }, 500), request, runtimeEnv);
+    }
   },
 
   // ── SCHEDULED: accountability check-in delivery (Contender #10 · R-205) ──
   // Runs on the wrangler cron trigger. Finds pending check-ins whose time has
   // come and delivers the warm, anti-shame nudge (push/text). Fully guarded:
   // an error here never affects the fetch path or the timer product.
-  async scheduled(event, env, _ctx) {
+  async scheduled(_event, env, ctx) {
     const nowISO = new Date().toISOString();
     try {
       const runtimeEnv = withJwtSecretFallback(env);
@@ -3752,8 +3460,9 @@ export default {
       // throws is no longer invisible (FBQ-09): it lands in stage_errors.
       const stageErrors = [];
       const stageFailed = (stage, err) => {
-        console.error(`[cron] ${stage} failed:`, err && err.message);
-        stageErrors.push({ stage, error: (err && err.name) || 'Error' });
+        const category = safeErrorCategory(err);
+        console.error(`[cron] ${stage} failed:`, category);
+        stageErrors.push({ stage, error: category });
       };
       let escalation = { scanned: 0, escalated: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };
       try {
@@ -3793,7 +3502,8 @@ export default {
     } catch (err) {
       // Delivery itself broke (DB down, etc.) — no heartbeat is stamped, so
       // /health correctly goes stale and the external monitor fires.
-      console.error('[cron] check-in delivery failed:', err && err.message);
+      console.error('[cron] check-in delivery failed:', safeErrorCategory(err));
+      await reportErrorToSentry(err, env, ctx, { source: 'scheduled' });
     }
   }
 };

@@ -81,7 +81,7 @@ suite('FBQ-03: authenticated mutable reads send Cache-Control: no-store', () => 
     // A plain GET of a mutable read (no `method:` in its options) must opt out
     // of the HTTP cache on the client too — defence in depth beside the header.
     const READ = /fetch\('(\/api\/commitments|\/api\/commitments\/' \+ encodeURIComponent\(id\) \+ '\/detail|\/api\/accountability\/(?:streak|kept|homecoming)|\/api\/consent|\/api\/coach\/note-consent|\/api\/coach\/clients|\/api\/escalation|\/api\/me\/report|\/api\/pro\/status|\/auth\/session(?:\?probe=1)?)'(\)|, \{[^}]*\})/g;
-    const sources = ['../me.js', '../native-bridge.js', '../report.js', '../index.js', '../pro.js', '../account-delete.js', '../../../public/index.html'];
+    const sources = ['../me.js', '../native-bridge.js', '../report.js', '../coach.js', '../index.js', '../pro.js', '../account-delete.js', '../../../public/index.html'];
     let seen = 0;
     for (const rel of sources) {
       const src = readFileSync(new URL(rel, import.meta.url), 'utf8');

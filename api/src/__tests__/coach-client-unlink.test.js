@@ -60,7 +60,7 @@ async function firstWord(env, client) {
   env.DB.sqlite.prepare('UPDATE users SET phone = ? WHERE id = ?').run('+15557654321', client.userId);
   const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
   vi.stubGlobal('fetch', fetchSpy);
-  const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' }, {
+  const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' }, {
     checkin_id: 'ci1', commitment_id: 'cm1', user_id: client.userId, channel: 'text',
     attempts: 0, title: 'start the taxes', persona: 'hype',
   });
@@ -79,7 +79,7 @@ suite('FBQ-10 R4: the client ends their own coach link', () => {
     // Before: the coach sees the client, the roster seats them, the coach's voice leads.
     expect((await call(req('GET', `/api/coach/clients/${client.userId}`, { cookie: coach.cookie }), env)).status).toBe(200);
     expect((await (await call(req('GET', '/api/coach/operator/clients', { cookie: coach.cookie }), env)).json()).roster).toHaveLength(1);
-    expect((await firstWord(env, client)).startsWith('Hey, it’s Sam')).toBe(true);
+    expect((await firstWord(env, client)).startsWith("Hey, it's Sam")).toBe(true);
 
     const list = await call(req('GET', '/api/coach/links', { cookie: client.cookie }), env);
     expect(list.status).toBe(200);

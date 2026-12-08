@@ -34,6 +34,7 @@
 // ════════════════════════════════════════════════════════════
 
 import { isProUser } from './pro.js';
+import { isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from './sms-gate.js';
 
 /** How long after the escalation SMS went out a reply still answers its push check-in (FBQ-11c). */
 const ESCALATION_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -395,23 +396,39 @@ export async function verifyTelnyxSignature(publicKeyB64, rawBody, timestamp, si
  * inbound reply so a text check-in is a real two-way conversation.
  * @returns {Promise<boolean>} true if the carrier accepted the message
  */
-export async function sendSms(env, to, text, fromOverride) {
+export async function sendSms(env, to, text, fromOverride, opts = {}) {
   try {
     if (!env || !env.TELNYX_API_KEY || !(fromOverride || env.TELNYX_FROM_NUMBER)) return false;
     if (!to || !text) return false;
+
+    const isOtp = opts && opts.bypassOutboundGate === 'otp';
+    if (!isOtp && !(opts && opts.allowWhenOutboundOff === true) && !isSmsOutboundEnabled(env)) return false;
+    const outboundText = isOtp ? String(text) : fitSingleSegmentSms(text, (opts && typeof opts.suffix === 'string') ? opts.suffix : '', { normalizeTypographyIfNeeded: true });
+    if (!isOtp && opts && opts.inboundLoopGuard) {
+      const loop = await checkAndRecordReplyLoopGuard(env, { phone: to, checkinId: opts.checkinId || null, isUnclear: Boolean(opts.isUnclear), nowISO: opts.nowISO });
+      if (!loop.allowed) return false;
+    }
+    const cap = await reserveSmsSegments(env, { scopeKey: (opts && opts.scopeKey) || to, secondaryScopeKey: to, segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1, nowISO: opts && opts.nowISO });
+    if (!cap.allowed) return false;
+
     const res = await fetch('https://api.telnyx.com/v2/messages', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text }),
+      body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text: outboundText }),
     }).catch(() => ({ ok: false }));
     return !!(res && res.ok);
   } catch (err) {
     console.error('[consent] sendSms error:', err && err.message);
     return false;
   }
+}
+
+/** Verification OTP sender used by phone-verify.js so OTP stays independent of campaign SMS gate. */
+export async function sendOtpSms(env, to, text, fromOverride, opts = {}) {
+  return sendSms(env, to, text, fromOverride, { ...opts, bypassOutboundGate: 'otp' });
 }
 
 // ── ROUTES ───────────────────────────────────────────────────
@@ -429,7 +446,7 @@ export function registerConsentRoutes(router, ctx) {
     jsonResponse,
     generateUUID,
     verifyInboundSignature = verifyTelnyxSignature,
-    sendVerificationSms = sendSms, // FBQ-12: injectable so tests/local runs never reach the carrier
+    sendVerificationSms = sendOtpSms, // FBQ-12: injectable so tests/local runs never reach the carrier
   } = ctx;
 
   async function requireUser(request, env) {
@@ -658,19 +675,22 @@ export function registerConsentRoutes(router, ctx) {
       ).bind(phone).all();
       if (!((holders && holders.results) || []).length) return finish({ ok: true, ignored: 'unknown_number' });
 
-      // ── Compliance keywords first (STOP always wins; HELP is informational) ──
-      if (isStopKeyword(text)) {
-        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms' });
-        await sendSms(env, phone, optOutConfirmCopy());
-        return finish({ ok: true, action: 'opted_out' });
-      }
-      if (isHelpKeyword(text)) {
-        await sendSms(env, phone, helpReplyCopy());
-        return finish({ ok: true, action: 'help' });
-      }
       const user = await env.DB.prepare(
         `SELECT id FROM users WHERE phone = ? AND phone_verified_at IS NOT NULL`,
       ).bind(phone).first();
+      const inboundNowISO = new Date().toISOString();
+      const complianceScopeKey = (user && user.id) || phone;
+
+      // ── Compliance keywords first (STOP always wins; HELP is informational) ──
+      if (isStopKeyword(text)) {
+        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms' });
+        await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
+        return finish({ ok: true, action: 'opted_out' });
+      }
+      if (isHelpKeyword(text)) {
+        await sendSms(env, phone, helpReplyCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
+        return finish({ ok: true, action: 'help' });
+      }
       if (!user) return finish({ ok: true, ignored: 'unverified_number' });
       // START/YES only means "resume" when the person is actually opted out.
       // Otherwise a bare "yes" is an answer to a check-in, not a re-subscribe.
@@ -681,7 +701,7 @@ export function registerConsentRoutes(router, ctx) {
             WHERE user_id = ? AND channel = 'text' AND status = 'revoked'`
         ).bind(user.id).run();
         if (res && res.meta && res.meta.changes) {
-          await sendSms(env, phone, optInConfirmCopy());
+          await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
           return finish({ ok: true, action: 'opted_in' });
         }
         // not opted out → fall through and treat as a check-in reply
@@ -796,7 +816,7 @@ export function registerConsentRoutes(router, ctx) {
           type: EVENTS.CHECKIN_START_HELP,
           data: { commitment_id: open.commitment_id },
         });
-        await sendSms(env, phone, smsStartHelpCopy({ persona }));
+        await sendSms(env, phone, smsStartHelpCopy({ persona }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({
           ok: true, action: 'start_help', scheduled_for: checkBackAt,
         });
@@ -813,7 +833,7 @@ export function registerConsentRoutes(router, ctx) {
           // inbound body in scope at both call sites.
           commitment, outcome: 'kept', note: keptNoteFromReply(text),
         });
-        await sendSms(env, phone, isDistress ? 'Checked in.' : smsKeptReplyCopy({ persona, streak: result.streak.current_streak }));
+        await sendSms(env, phone, isDistress ? 'Checked in.' : smsKeptReplyCopy({ persona, streak: result.streak.current_streak }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'checkin_kept' });
       };
 
@@ -851,14 +871,14 @@ export function registerConsentRoutes(router, ctx) {
               channel: 'text',
             },
           });
-          await sendSms(env, phone, snoozeConfirmCopy({ persona, minutes, progress: isProgressReply(text) }));
+          await sendSms(env, phone, snoozeConfirmCopy({ persona, minutes, progress: isProgressReply(text) }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
           return finish({ ok: true, action: 'snoozed', scheduled_for: snoozedUntil });
         }
         const whenISO = parseWhenReply(text, {
           nowISO, timezone: open.timezone, defaultTime: open.local_time,
         });
         if (!whenISO) {
-          await sendSms(env, phone, smsWhenUnclearCopy({ persona }));
+          await sendSms(env, phone, smsWhenUnclearCopy({ persona }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, isUnclear: true, scopeKey: user.id, nowISO });
           return finish({ ok: true, action: 'reschedule_when_unclear' });
         }
         // Re-pend this check-in at the chosen time. The streak is NEVER touched —
@@ -877,7 +897,7 @@ export function registerConsentRoutes(router, ctx) {
         // If they reported movement in the same breath as the new time ("made good
         // progress, tomorrow 9am"), meet it by name — parity with the snooze path,
         // which already acknowledges progress. Still a reschedule: streak untouched.
-        await sendSms(env, phone, smsRescheduledCopy({ persona, when: whenISO, timezone: open.timezone, nowISO, progress: isProgressReply(text), seed: open.checkin_id }));
+        await sendSms(env, phone, smsRescheduledCopy({ persona, when: whenISO, timezone: open.timezone, nowISO, progress: isProgressReply(text), seed: open.checkin_id }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'rescheduled', scheduled_for: whenISO });
       }
 
@@ -931,7 +951,7 @@ export function registerConsentRoutes(router, ctx) {
               channel: 'text',
             },
           });
-          await sendSms(env, phone, snoozeConfirmCopy({ persona, minutes, progress: isProgressReply(text) }));
+          await sendSms(env, phone, snoozeConfirmCopy({ persona, minutes, progress: isProgressReply(text) }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
           return finish({ ok: true, action: 'snoozed', scheduled_for: snoozedUntil });
         }
         // else: an "on it, at 3pm"-style engaged reply that named a concrete return
@@ -969,14 +989,14 @@ export function registerConsentRoutes(router, ctx) {
         });
         // Same as the awaiting-time branch: a time given with reported progress
         // ("chipping away, make it 3pm") is met by name. Still a reschedule.
-        await sendSms(env, phone, smsRescheduledCopy({ persona, when: directWhenISO, timezone: open.timezone, nowISO, progress: isProgressReply(text), seed: open.checkin_id }));
+        await sendSms(env, phone, smsRescheduledCopy({ persona, when: directWhenISO, timezone: open.timezone, nowISO, progress: isProgressReply(text), seed: open.checkin_id }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'rescheduled', scheduled_for: directWhenISO });
       }
 
       if (reply === null) {
         // Not DONE, not LATER, and no concrete time — ask, warmly. NEVER assume a
         // miss from a message we didn't understand; leave the check-in open.
-        await sendSms(env, phone, smsAmbiguousReplyCopy({ persona }));
+        await sendSms(env, phone, smsAmbiguousReplyCopy({ persona }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, isUnclear: true, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'checkin_unclear' });
       }
 
@@ -1005,7 +1025,7 @@ export function registerConsentRoutes(router, ctx) {
         `UPDATE commitment_checkins SET status = 'awaiting_time'
           WHERE id = ? AND user_id = ? AND responded_at IS NULL`
       ).bind(open.checkin_id, user.id).run();
-      await sendSms(env, phone, smsAskWhenCopy({ persona }));
+      await sendSms(env, phone, smsAskWhenCopy({ persona }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
       return finish({ ok: true, action: 'reschedule_ask_when' });
     } catch (err) {
       console.error('[consent] inbound webhook error:', err && err.message);

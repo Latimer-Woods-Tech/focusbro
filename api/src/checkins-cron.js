@@ -26,9 +26,37 @@ import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
 import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
-import { isProUser } from './pro.js';
+import { isProUser, recheckDueProRefunds } from './pro.js';
+import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
+const SMS_METER = Symbol('tickSmsMeter');
 import { generateUUID } from './middleware.js';
 import { recordEvent, EVENTS } from './events.js';
+
+export const SAFE_ERROR_CATEGORIES = Object.freeze(new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+  'URIError', 'EvalError', 'AggregateError', 'DOMException',
+]));
+
+export function safeErrorCategory(err) {
+  const raw = err && typeof err.name === 'string' ? err.name : '';
+  return SAFE_ERROR_CATEGORIES.has(raw) ? raw : 'Error';
+}
+
+const SAFE_CRON_STAGE_LABELS = Object.freeze(new Set([
+  'delivery', 'escalation', 'return_nudge', 'retention_purge',
+]));
+
+export function sanitizeStageErrors(stageErrors) {
+  if (!Array.isArray(stageErrors)) return [];
+  return stageErrors.map((e) => {
+    const rawStage = e && typeof e.stage === 'string' ? e.stage : '';
+    const rawErr = e && typeof e.error === 'string' ? e.error : '';
+    return {
+      stage: SAFE_CRON_STAGE_LABELS.has(rawStage) ? rawStage : 'unknown',
+      error: SAFE_ERROR_CATEGORIES.has(rawErr) ? rawErr : 'Error',
+    };
+  });
+}
 
 // ════════════════════════════════════════════════════════════
 // PER-TICK SUBREQUEST BUDGET  (FBQ-09)
@@ -51,6 +79,7 @@ const STAGE_RESERVE = 0.15;
 /** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 pushes, writes). */
 const ROW_MARGIN = 12;
 const BUDGET = Symbol('tickBudget');
+const REFUND_CHECKED = Symbol('tickRefundChecked');
 
 /** A fresh tick budget. `hasRoom(stage)`: may that stage still START another row? */
 export function makeTickBudget(limit = TICK_BUDGET) {
@@ -201,7 +230,7 @@ async function holdUntil(env, checkinId, until) {
       `UPDATE commitment_checkins SET next_attempt_at = ? WHERE id = ? AND status = 'pending'`
     ).bind(until, checkinId).run();
   } catch (err) {
-    console.error('[checkins-cron] hold failed:', err && err.message);
+    console.error('[checkins-cron] hold failed:', safeErrorCategory(err));
   }
 }
 
@@ -251,7 +280,20 @@ export async function deliverCheckin(env, row) {
   // Text has no action buttons, so the nudge itself invites the reply — that's
   // what makes the two-way loop (DONE / LATER / HELP ME START) discoverable over
   // SMS. Push carries its own in-app actions, so it stays clean.
-  if (channel === 'text') return deliverText(env, row, `${message}\n\n${checkinReplyHint(persona, { title: row.title })}`);
+  if (channel === 'text') {
+    const smsPrefix = buildSmsCheckinPrefix({ opener, title: row.title, persona, seed: row.checkin_id ?? row.commitment_id });
+    const smsSuffix = smsReplyStopHint(smsPrefix, checkinReplyHint(persona, { title: row.title }));
+    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO });
+    if (textOut.fallbackToPush) {
+      const pushOut = await deliverPush(env, row, message);
+      if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
+      if (textOut.unconfiguredWithoutFlag && pushOut.detail === 'push_not_configured') {
+        return { ...pushOut, status: 'skipped', detail: 'text_not_configured' };
+      }
+      return { ...pushOut, status: 'skipped', detail: `${textOut.detail}_${pushOut.detail}` };
+    }
+    return textOut;
+  }
   return deliverPush(env, row, message);
 }
 
@@ -409,15 +451,61 @@ async function settleSuspects(env, suspects, anyPushOk) {
   }
 }
 
-/** Deliver over SMS via Telnyx, if a number and credentials are present. */
-async function deliverText(env, row, message) {
-  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) {
-    return { status: 'skipped', detail: 'text_not_configured' };
+function smsReplyStopHint(prefix, fullHint) {
+  const full = String(fullHint || '');
+  if (!full) return '';
+  if (measureSmsSegments(`${prefix}\n${full}`).segments <= 1) return full;
+  const normPrefix = normalizeTypographicGsm7(prefix);
+  const normFull = normalizeTypographicGsm7(full);
+  if (measureSmsSegments(normPrefix).encoding === 'gsm7' && measureSmsSegments(normFull).encoding === 'gsm7') {
+    return (measureSmsSegments(normPrefix).units + 1 + measureSmsSegments(normFull).units <= 160)
+      ? normFull : 'Reply DONE, LATER to try again, or HELP ME START. STOP=end';
   }
+  return 'Reply DONE or LATER. STOP=end';
+}
 
+function truncateTitleForSms(title, maxLen) {
+  const raw = String(title || 'the thing');
+  if (raw.length <= maxLen) return raw;
+  let out = ''; let used = 0;
+  for (const ch of raw) { if (used + ch.length > maxLen - 3) break; out += ch; used += ch.length; }
+  return out.trimEnd() + '...';
+}
+
+function buildSmsCheckinPrefix({ opener, title, persona, seed, isEscalation = false }) {
+  const copyFn = isEscalation ? escalationCopy : checkinPromptCopy;
+  if (isDistressSignalingWord(title)) return copyFn({ title, persona, seed });
+  const fullNudge = copyFn({ title, persona, seed });
+  const full = opener ? `${opener}\n\n${fullNudge}` : fullNudge;
+  if (measureSmsSegments(full).segments <= 1 && String(title || '').length <= 36) return full;
+  const shortNudge = copyFn({ title: truncateTitleForSms(title, opener ? 22 : 36), persona, seed });
+  return opener ? `${opener}\n\n${shortNudge}` : shortNudge;
+}
+
+async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
+  if (!env || !env.STRIPE_SECRET_KEY || (budget && budget[REFUND_CHECKED])) return;
+  if (budget) budget[REFUND_CHECKED] = true;
+  await recheckDueProRefunds(env, { nowISO, spendFetch: (n) => spendFetch(env, n) });
+}
+
+async function deliverText(env, row, message, opts = {}) {
+  if (!isSmsOutboundEnabled(env)) {
+    const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER)) && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
+    return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
+  }
+  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) return { status: 'skipped', detail: 'text_not_configured' };
   const user = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(row.user_id).first();
   const to = user && typeof user.phone === 'string' ? user.phone.trim() : '';
   if (!to) return { status: 'skipped', detail: 'no_phone' };
+  const suffix = typeof opts.suffix === 'string' ? opts.suffix : '';
+  const outboundText = fitSingleSegmentSms(message, suffix, { separator: suffix ? '\n' : '', normalizeTypographyIfNeeded: true });
+  const cap = await reserveSmsSegments(env, { scopeKey: row.user_id || to, secondaryScopeKey: to, segments: 1, nowISO: opts.nowISO });
+  if (env && env[BUDGET] && cap.counts) env[BUDGET][SMS_METER] = cap.counts;
+  if (!cap.allowed) {
+    return cap.reason === 'cap_exhausted'
+      ? { status: 'skipped', detail: 'sms_cap_exhausted', fallbackToPush: true }
+      : { status: 'failed', detail: 'refused_db_error', permanent: false };
+  }
 
   spendFetch(env);
   const res = await fetch('https://api.telnyx.com/v2/messages', {
@@ -426,7 +514,7 @@ async function deliverText(env, row, message) {
       'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: message }),
+    body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: outboundText }),
   }).catch((e) => ({ ok: false, status: 0, _netErr: e && e.message }));
 
   if (res.ok) return { status: 'sent', detail: 'text' };
@@ -460,6 +548,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : DEFAULT_LIMIT;
   const summary = { scanned: 0, sent: 0, skipped: 0, failed: 0, retry: 0, deferred: 0, stale: 0, materialized: 0, reclaimed: 0, contended: 0, superseded: 0, skipped_for_budget: 0 };
   const leaseUntil = new Date((Number.isNaN(nowMs) ? Date.now() : nowMs) + SEND_LEASE_MIN * 60 * 1000).toISOString();
+  await maybeRecheckDueRefundsOncePerTick(env, budget, now);
 
   // FBQ-05 R3: a claim whose lease has passed belongs to an invocation that died
   // mid-send. Return it to the queue so it is not stranded (it may have gone out
@@ -472,7 +561,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     ).bind(now).run();
     summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
   } catch (err) {
-    console.error('[checkins-cron] lease sweep failed:', err && err.message);
+    console.error('[checkins-cron] lease sweep failed:', safeErrorCategory(err));
   }
 
   // FBQ-06: a held row (next_attempt_at in the future) is outside the scan, and
@@ -487,7 +576,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             c.scheduled_for, COALESCE(c.attempts, 0) AS attempts, m.title, m.persona,
             m.recurrence, m.timezone, m.local_time, m.status AS commitment_status,
             EXISTS (SELECT 1 FROM pro_purchases pp
-                     WHERE pp.user_id = c.user_id AND pp.status = 'paid') AS is_pro,
+                     WHERE pp.user_id = c.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AS is_pro,
             EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id
                      AND u.phone_verified_at IS NOT NULL AND TRIM(COALESCE(u.phone, '')) != '') AS phone_ok
        FROM commitment_checkins c
@@ -618,7 +707,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             WHERE id = ? AND status = 'pending' AND scheduled_for <= ?`
         ).bind(leaseUntil, row.checkin_id, now).run();
       } catch (err) {
-        console.error('[checkins-cron] claim failed:', err && err.message);
+        console.error('[checkins-cron] claim failed:', safeErrorCategory(err));
         summary.retry++;
         continue;
       }
@@ -627,7 +716,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, row);
+        outcome = await deliverCheckin(env, { ...row, _nowISO: now });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
       }
@@ -667,7 +756,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       // row says afterwards. Non-fatal; never aborts the batch.
       await recordEvent(env, {
         userId: row.user_id, type: EVENTS.CHECKIN_DELIVERED,
-        data: { commitment_id: row.commitment_id, channel: row.channel === 'text' ? 'text' : 'push' },
+        data: { commitment_id: row.commitment_id, channel: outcome.detail === 'push' ? 'push' : (row.channel === 'text' ? 'text' : 'push') },
       });
     }
 
@@ -695,7 +784,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             })]);
             batchedNext = true;
           } catch (err) {
-            console.error('[checkins-cron] finish batch failed, writing alone:', err && err.message);
+            console.error('[checkins-cron] finish batch failed, writing alone:', safeErrorCategory(err));
           }
         }
         if (!res) res = await upd.run();
@@ -731,7 +820,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
-      console.error('[checkins-cron] status update failed:', err && err.message);
+      console.error('[checkins-cron] status update failed:', safeErrorCategory(err));
     }
 
     // Once this occurrence is off the pending queue, keep a recurring
@@ -741,12 +830,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       try {
         if (await materializeNextOccurrence(env, row, now)) summary.materialized++;
       } catch (err) {
-        console.error('[checkins-cron] materialize failed:', err && err.message);
+        console.error('[checkins-cron] materialize failed:', safeErrorCategory(err));
       }
     }
   }
 
   await settleSuspects(env, tickSuspects, tickPushOk);
+  const meterCounts = (budget && budget[SMS_METER]) || null;
+  console.log(JSON.stringify({ event: 'sms_meter', outbound_enabled: isSmsOutboundEnabled(rawEnv), ...(meterCounts ? { global_day: meterCounts.global_day, global_month: meterCounts.global_month } : {}), sent: summary.sent, skipped: summary.skipped }));
   return summary;
 }
 
@@ -797,7 +888,7 @@ async function holdEscalation(env, checkinId, until) {
       `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND escalated_at IS NULL`
     ).bind(until, checkinId).run();
   } catch (err) {
-    console.error('[checkins-cron] escalation hold failed:', err && err.message);
+    console.error('[checkins-cron] escalation hold failed:', safeErrorCategory(err));
   }
 }
 
@@ -820,6 +911,7 @@ export async function runEscalations(rawEnv, opts = {}) {
   const now = opts.now || new Date().toISOString();
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : ESCALATION_LIMIT;
   const summary = { scanned: 0, escalated: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };
+  await maybeRecheckDueRefundsOncePerTick(env, budget, now);
 
   const cutoff = new Date(new Date(now).getTime() - ESCALATION_DELAY_MIN * 60 * 1000).toISOString();
   // The far edge of the window: a push that has been quiet longer than this has
@@ -835,7 +927,7 @@ export async function runEscalations(rawEnv, opts = {}) {
             m.title, m.persona, m.timezone AS commitment_timezone,
             COALESCE(ep.ceiling, 'text') AS ceiling,
             EXISTS (SELECT 1 FROM pro_purchases pp
-                     WHERE pp.user_id = c.user_id AND pp.status = 'paid') AS is_pro
+                     WHERE pp.user_id = c.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AS is_pro
        FROM commitment_checkins c
        JOIN commitments m ON m.id = c.commitment_id
        LEFT JOIN escalation_prefs ep ON ep.user_id = c.user_id
@@ -918,8 +1010,9 @@ export async function runEscalations(rawEnv, opts = {}) {
           // the same wallpaper knock twice running), while this occurrence always
           // reads identically. Falls back to the commitment id if a check-in id is
           // somehow absent — mirrors deliverCheckin's nudge seeding.
-          const message = `${escalationCopy({ title: row.title, persona, seed: row.checkin_id ?? row.commitment_id })}\n\n${checkinReplyHint(persona, { title: row.title })}`;
-          outcome = await deliverText(env, row, message);
+          const escPrefix = buildSmsCheckinPrefix({ opener: '', title: row.title, persona, seed: row.checkin_id ?? row.commitment_id, isEscalation: true });
+          const escSuffix = smsReplyStopHint(escPrefix, checkinReplyHint(persona, { title: row.title }));
+          outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
         }
@@ -936,7 +1029,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ?`
       ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
     } catch (err) {
-      console.error('[checkins-cron] escalation latch failed:', err && err.message);
+      console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
     }
 
     if (outcome.status === 'sent') {
@@ -1024,8 +1117,9 @@ export async function recordCronHealth(env, { nowISO, delivery = {}, escalation 
   try {
     // FBQ-09: what the tick did NOT do is part of the summary (budget, per-stage
     // skipped_for_budget inside each stage object, stage_errors), so /health shows it.
+    const safeStageErrors = sanitizeStageErrors(stageErrors);
     await kv.put(CRON_HEALTH_KEYS.lastSummary, JSON.stringify({
-      at: now, delivery, escalation, return_nudges: returnNudges, budget, stage_errors: stageErrors,
+      at: now, delivery, escalation, return_nudges: returnNudges, budget, stage_errors: safeStageErrors,
     }));
   } catch { /* best-effort */ }
   // STAGE ERRORS get their OWN streak. fail_streak means "deliveries are failing"
@@ -1059,7 +1153,17 @@ export async function readCronHealth(env, { nowMs, staleSeconds } = {}) {
   try { stageErrorStreak = kv ? (Number(await kv.get(CRON_HEALTH_KEYS.stageErrorStreak)) || 0) : 0; } catch { /* best-effort */ }
   try {
     const raw = kv ? await kv.get(CRON_HEALTH_KEYS.lastSummary) : null;
-    lastSummary = raw ? JSON.parse(raw) : null;
+    const parsedSummary = raw ? JSON.parse(raw) : null;
+    if (parsedSummary && typeof parsedSummary === 'object') {
+      lastSummary = {
+        ...parsedSummary,
+        ...(Object.prototype.hasOwnProperty.call(parsedSummary, 'stage_errors')
+          ? { stage_errors: sanitizeStageErrors(parsedSummary.stage_errors) }
+          : {}),
+      };
+    } else {
+      lastSummary = null;
+    }
   } catch { lastSummary = null; }
   const parsed = lastTick ? Date.parse(lastTick) : NaN;
   const ageSeconds = Number.isNaN(parsed) ? null : Math.round((at - parsed) / 1000);
@@ -1402,7 +1506,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
         outcome = { status: 'skipped', detail: gate.skip };
       } else {
         try {
-          outcome = await deliverText(env, { user_id: userId }, message);
+          outcome = await deliverText(env, { user_id: userId }, message, { suffix: '', nowISO: now });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'return_text_error' };
         }

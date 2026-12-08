@@ -608,7 +608,7 @@ describe('checkins-cron real SMS & escalation delivery — fully neutral without
 
       expect(outboundTexts).toHaveLength(2);
       const expectedNeutralSms =
-        'Your check-in is ready.\n\nReply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.';
+        'Your check-in is ready.\nReply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.';
       expect(outboundTexts[0]).toBe(expectedNeutralSms);
       expect(outboundTexts[1]).toBe(expectedNeutralSms);
       for (const sms of outboundTexts) {

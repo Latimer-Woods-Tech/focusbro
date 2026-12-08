@@ -24,7 +24,7 @@ import {
 // nothing they chose), and that a night push is untouched (push is silent app UX,
 // not a ring) — so the guard bites exactly where the harm is and nowhere else.
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 
 // A text-consented user in America/New_York who NEVER set quiet hours
 // (quiet_start === quiet_end → the TCPA gate is a no-op — the whole point).
@@ -40,6 +40,7 @@ function makeDB({ due = [], consent = CONSENT_NO_QUIET, phone = '+15557654321' }
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
