@@ -19,10 +19,20 @@ function makeInboundPoster() {
   const handlers = {};
   const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
   registerConsentRoutes(router, { getAuthToken: () => null, verifyToken: async () => null, jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }), generateUUID: () => crypto.randomUUID(), verifyInboundSignature: async () => true });
-  return (env, id, text, fromPhone = '+15557650001') => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
-    method: 'POST', headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
-    body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: fromPhone }, text } } }),
-  }), env);
+  let seqOffsetMs = 0;
+  return (env, id, text, fromPhone = '+15557650001', opts = {}) => {
+    const nowFn = (env && typeof env.__smsClockMs === 'function') ? env.__smsClockMs : () => Date.now();
+    seqOffsetMs += 10;
+    const defaultOccurredAt = new Date(nowFn() + seqOffsetMs).toISOString();
+    const occurredAt = Object.prototype.hasOwnProperty.call(opts, 'occurredAt') ? opts.occurredAt : defaultOccurredAt;
+    const payload = { from: { phone_number: fromPhone }, text, ...(opts.payloadExtra || {}) };
+    const data = { id, event_type: 'message.received', payload };
+    if (occurredAt !== undefined) data.occurred_at = occurredAt;
+    return handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
+      method: 'POST', headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
+      body: JSON.stringify({ data }),
+    }), env);
+  };
 }
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -103,11 +113,15 @@ function parseTomlSections(toml) {
     }
     const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
-    const hdr = line.match(/^\[\[?([^\]]+?)\]\]?$/);
-    if (hdr) {
-      current = hdr[1].trim();
-      if (!sections.has(current)) sections.set(current, []);
-      continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const innerHdr = (line.startsWith('[[') && line.endsWith(']]') && line.length >= 4)
+        ? line.slice(2, -2).trim()
+        : line.slice(1, -1).trim();
+      if (innerHdr) {
+        current = innerHdr;
+        if (!sections.has(current)) sections.set(current, []);
+        continue;
+      }
     }
     sections.get(current).push(line);
   }
@@ -228,6 +242,21 @@ function parseAssignmentPair(expr) {
   return null;
 }
 
+function formatTomlTableSegs(segs) {
+  if (!segs.length) return '<root>';
+  return segs
+    .map((s) => (/^[A-Za-z0-9_-]+$/.test(s) ? s : JSON.stringify(s)))
+    .join('.');
+}
+
+function tomlPathEquals(segs, target) {
+  return Array.isArray(segs) && segs.length === target.length && segs.every((s, idx) => s === target[idx]);
+}
+
+function tomlPathStartsWith(segs, prefix) {
+  return Array.isArray(segs) && segs.length >= prefix.length && prefix.every((s, idx) => s === segs[idx]);
+}
+
 function collectBindingsFromExpr(baseSegments, expr, bindings) {
   const pair = parseAssignmentPair(expr);
   if (!pair) return;
@@ -240,11 +269,12 @@ function collectBindingsFromExpr(baseSegments, expr, bindings) {
       collectBindingsFromExpr(nextBase, item, bindings);
     }
   } else if (leaf === 'SMS_OUTBOUND_ENABLED') {
-    const fullTable = tableSegs.join('.') || '<root>';
+    const fullTable = formatTomlTableSegs(tableSegs);
     bindings.push({
+      tableSegs,
       section: fullTable,
       fullTable,
-      inVarsTable: fullTable === 'vars' || fullTable.endsWith('.vars'),
+      inVarsTable: tableSegs.length > 0 && tableSegs[tableSegs.length - 1] === 'vars',
       ...decodeTomlToken(pair.rhs),
     });
   }
@@ -273,10 +303,10 @@ function findEnabledSmsSections(toml) {
 
 function isProductionOnlySmsToml(toml) {
   const bindings = extractSmsOutboundBindings(toml);
-  const prodBindings = bindings.filter((b) => b.fullTable === 'env.production' || b.fullTable.startsWith('env.production.'));
+  const prodBindings = bindings.filter((b) => tomlPathStartsWith(b.tableSegs, ['env', 'production']));
   if (prodBindings.length === 0) return false;
-  if (!prodBindings.every((b) => b.fullTable === 'env.production.vars' && b.isString && b.value === '1')) return false;
-  const nonProdBindings = bindings.filter((b) => b.fullTable !== 'env.production' && !b.fullTable.startsWith('env.production.'));
+  if (!prodBindings.every((b) => tomlPathEquals(b.tableSegs, ['env', 'production', 'vars']) && b.isString && b.value === '1')) return false;
+  const nonProdBindings = bindings.filter((b) => !tomlPathStartsWith(b.tableSegs, ['env', 'production']));
   return nonProdBindings.every((b) => !/^(?:1|true)$/i.test(String(b.value).trim()));
 }
 
@@ -319,6 +349,11 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
     // Accepts [env.production.vars] table form as well as [env.production] vars = { ... }
     expect(isProductionOnlySmsToml('[env.production.vars]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(true);
+    // Rejects quoted ["env.production".vars] / [env."production.vars"] table headers (TOML treats quoted dotted string as one segment!)
+    expect(isProductionOnlySmsToml('[env.production]\nname = "focusbro"\n["env.production".vars]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n["env.production".vars]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env."production.vars"]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('"env.production".vars.SMS_OUTBOUND_ENABLED = "1"\n[env.production]\nname = "focusbro"')).toBe(false);
     // Rejects non-string 1 or true in [env.production] (isSmsOutboundEnabled requires === "1")
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = true }')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = 1 }')).toBe(false);
@@ -6485,5 +6520,110 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       escalation_sent_at: '2026-07-06T16:02:10.000Z',
       last_error: null,
     });
+  });
+
+  it('P1: delayed inbound START webhook never undoes a newer STOP or web opt-out (and fails closed on equal-ms, missing, or invalid event time), while a genuinely later START re-grants', async () => {
+    const secret = 's'.repeat(40);
+    const postInbound = makeInboundPoster();
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    let simClockMs = Date.parse('2026-07-06T15:00:01.000Z');
+    const envWithClock = {
+      DB: db,
+      ...TELNYX_BASE,
+      JWT_SECRET: secret,
+      SMS_OUTBOUND_ENABLED: '1',
+      __smsClockMs: () => simClockMs,
+    };
+
+    // 1) Initial opt-out at t = 15:00:01.000Z; user texts START at t = 15:00:02.000Z (webhook delayed in transit!),
+    //    then texts a newer STOP at t = 15:00:03.000Z which commits first!
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+    await postInbound(envWithClock, 'evt_stop_init_1', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:01.000Z' });
+
+    const delayedStartOccurredAt = '2026-07-06T15:00:02.000Z';
+
+    simClockMs = Date.parse('2026-07-06T15:00:03.000Z');
+    const newerStopRes = await postInbound(envWithClock, 'evt_newer_stop_2', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:03.000Z' });
+    expect(newerStopRes.status).toBe(200);
+    const revAfterStop = db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(revAfterStop.status).toBe('revoked');
+
+    // 2) Delayed START webhook (occurred_at = 15:00:02.000Z < 15:00:03.000Z) arrives AFTER newer STOP:
+    //    MUST NOT re-grant and MUST send 0 confirmation SMS!
+    const spyDelayedStart = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyDelayedStart);
+    const delayedStartRes = await postInbound(envWithClock, 'evt_delayed_start_3', 'START', '+15557650001', {
+      occurredAt: delayedStartOccurredAt,
+    });
+    expect(delayedStartRes.status).toBe(200);
+    expect(await delayedStartRes.json()).toEqual({ ok: true, ignored: 'start_before_revocation' });
+    expect(telnyxCalls(spyDelayedStart)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual(revAfterStop);
+
+    // 3) Newer web opt-out at t = 15:00:04.500Z; verify delayed START (15:00:04.499Z), equal-ms START (15:00:04.500Z / 15:00:04.500999Z),
+    //    missing event time, and invalid event time ALL fail closed with 0 SMS!
+    simClockMs = Date.parse('2026-07-06T15:00:04.500Z');
+    const webOptOutRes = await handlers['POST /api/consent/opt-out'](
+      new Request('https://focusbro.net/api/consent/opt-out', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'text' }),
+      }),
+      envWithClock,
+    );
+    expect(webOptOutRes.status).toBe(200);
+
+    for (const [caseId, opts] of [
+      ['evt_start_before_web_optout', { occurredAt: '2026-07-06T15:00:04.499Z' }],
+      ['evt_start_equal_ms', { occurredAt: '2026-07-06T15:00:04.500Z' }],
+      ['evt_start_equal_ms_subns', { occurredAt: '2026-07-06T15:00:04.500999Z' }],
+      ['evt_start_missing_ts', { occurredAt: undefined }],
+      ['evt_start_invalid_ts', { occurredAt: 'not-a-timestamp' }],
+    ]) {
+      const r = await postInbound(envWithClock, caseId, 'START', '+15557650001', opts);
+      expect(r.status).toBe(200);
+      expect(await r.json(), caseId).toEqual({ ok: true, ignored: 'start_before_revocation' });
+    }
+    expect(telnyxCalls(spyDelayedStart)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_delayed_start_blocked', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    await runDueCheckins({ ...envWithClock, ...keys.env }, { now: DAYTIME });
+    expect(telnyxCalls(spyDelayedStart)).toHaveLength(0);
+
+    // 4) Genuinely later START (15:00:04.501Z via event.occurred_at, and 15:00:06.000Z via payload.received_at) re-grants consent!
+    const spyLaterStart = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyLaterStart);
+    const laterStartRes = await postInbound(envWithClock, 'evt_genuinely_later_start_1', 'START', '+15557650001', {
+      occurredAt: '2026-07-06T15:00:04.501Z',
+    });
+    expect(laterStartRes.status).toBe(200);
+    expect(await laterStartRes.json()).toEqual({ ok: true, action: 'opted_in' });
+    expect(telnyxCalls(spyLaterStart)).toHaveLength(1);
+    expect(db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'granted',
+      revoked_at: null,
+    });
+
+    // Also verify payload.received_at fallback when event.occurred_at is omitted
+    simClockMs = Date.parse('2026-07-06T15:00:05.000Z');
+    await postInbound(envWithClock, 'evt_stop_before_received_at', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:05.000Z' });
+    const receivedAtStartRes = await postInbound(envWithClock, 'evt_start_via_received_at', 'START', '+15557650001', {
+      occurredAt: undefined,
+      payloadExtra: { received_at: '2026-07-06T15:00:05.001Z' },
+    });
+    expect(await receivedAtStartRes.json()).toEqual({ ok: true, action: 'opted_in' });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('granted');
   });
 });

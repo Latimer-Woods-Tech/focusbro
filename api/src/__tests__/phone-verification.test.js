@@ -50,11 +50,13 @@ async function call(env, path, body, user = 'a', router = app()) {
 const requestCode = (env, phone, user = 'a') => call(env, '/api/consent/phone/code', { phone }, user);
 const confirm = (env, code, user = 'a') => call(env, '/api/consent/phone/verify', { code }, user);
 const lastCode = () => /(\d{6})/.exec(sent[sent.length - 1].text)[1];
-async function inbound(env, text, from) {
+async function inbound(env, text, from, extraData = {}) {
+  const stepIdx = ++evt;
+  const occurredAt = new Date(Date.now() + stepIdx * 10).toISOString();
   const res = await app().handle(new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'telnyx-timestamp': '1', 'telnyx-signature-ed25519': 's' },
-    body: JSON.stringify({ data: { id: `evt-${++evt}`, event_type: 'message.received', payload: { from: { phone_number: from }, text } } }),
+    body: JSON.stringify({ data: { id: `evt-${stepIdx}`, event_type: 'message.received', occurred_at: occurredAt, payload: { from: { phone_number: from }, text }, ...extraData } }),
   }), env);
   return res.json();
 }

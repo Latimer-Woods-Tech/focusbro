@@ -306,6 +306,21 @@ export function isHelpKeyword(t) {
  * Normalize a phone to a loose E.164 form, or null if it can't be one.
  * We don't validate the carrier — just that it's plausibly dialable.
  */
+function parseInboundEventTimeISO(event, payload) {
+  const rawCandidate = (event && event.occurred_at !== undefined && event.occurred_at !== null)
+    ? event.occurred_at
+    : (payload && payload.received_at);
+  if (typeof rawCandidate !== 'string') return null;
+  const trimmed = rawCandidate.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) {
+    return null;
+  }
+  const msTruncated = trimmed.replace(/(\.\d{3})\d+(Z|[+-]\d{2}:\d{2})$/i, '$1$2');
+  const epochMs = Date.parse(msTruncated);
+  if (!Number.isFinite(epochMs)) return null;
+  return new Date(epochMs).toISOString();
+}
+
 export function normalizePhone(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -1254,28 +1269,60 @@ export function registerConsentRoutes(router, ctx) {
         return finish({ ok: true, action: 'help' });
       }
       if (!user) return finish({ ok: true, ignored: 'unverified_number' });
-      // START/YES only means "resume" when the person is actually opted out.
-      // Otherwise a bare "yes" is an answer to a check-in, not a re-subscribe.
+      // START only means "resume" when the person is actually opted out AND the
+      // Telnyx event timestamp is strictly later (at millisecond resolution) than
+      // the row's current `revoked_at` token — preventing a delayed START webhook
+      // from silently undoing a newer STOP or web opt-out.
       if (isStartKeyword(text)) {
+        const startEventISO = parseInboundEventTimeISO(event, payload);
+        if (!startEventISO) {
+          return finish({ ok: true, ignored: 'start_before_revocation' });
+        }
         const startLockISO = new Date(resolveSmsDispatchClock(env)()).toISOString();
         const res = await env.DB.prepare(
           `UPDATE contact_consent
               SET status = 'granted', revoked_at = NULL, revoke_source = NULL, updated_at = datetime('now')
-            WHERE user_id = ? AND channel = 'text' AND status = 'revoked'
+            WHERE user_id = ?1 AND channel = 'text' AND status = 'revoked'
               AND COALESCE(revoke_source, '') != 'phone_changed'
-              AND phone IS NOT NULL AND TRIM(phone) = ?
+              AND phone IS NOT NULL AND TRIM(phone) = ?2
+              AND revoked_at IS NOT NULL
+              AND (
+                CASE
+                  WHEN TRIM(revoked_at) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]*Z'
+                    AND strftime('%Y-%m-%dT%H:%M:%fZ', SUBSTR(TRIM(revoked_at), 1, 23) || 'Z') = (SUBSTR(TRIM(revoked_at), 1, 23) || 'Z')
+                  THEN SUBSTR(TRIM(revoked_at), 1, 23) || 'Z'
+                  ELSE strftime('%Y-%m-%dT%H:%M:%fZ', TRIM(revoked_at))
+                END
+              ) < ?3
               AND NOT EXISTS (
                 SELECT 1 FROM sms_send_counters dlk
                  WHERE dlk.scope = 'deleting_user'
                    AND dlk.scope_key = contact_consent.user_id
-                   AND dlk.updated_at > ?
+                   AND dlk.updated_at > ?4
               )`
-        ).bind(user.id, phone, startLockISO).run();
+        ).bind(user.id, phone, startEventISO, startLockISO).run();
         if (res && res.meta && res.meta.changes) {
           await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
           return finish({ ok: true, action: 'opted_in' });
         }
-        // not opted out → fall through and treat as a check-in reply
+        const curConsent = await env.DB.prepare(
+          `SELECT status, revoke_source, phone FROM contact_consent WHERE user_id = ? AND channel = 'text'`
+        ).bind(user.id).first();
+        if (
+          curConsent
+          && curConsent.status === 'revoked'
+          && String(curConsent.revoke_source || '') !== 'phone_changed'
+          && typeof curConsent.phone === 'string'
+          && curConsent.phone.trim() === phone
+        ) {
+          const delLocked = await env.DB.prepare(
+            `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
+          ).bind(user.id, startLockISO).first();
+          if (!(delLocked && delLocked.locked)) {
+            return finish({ ok: true, ignored: 'start_before_revocation' });
+          }
+        }
+        // not opted out (or phone_changed / deleting_user) → fall through
       }
 
       // A reply resolves nothing unless the sender phone is still verified on this account AND holds granted text consent.
