@@ -896,5 +896,195 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
       await flushAsync();
       expect(pageUpgraded.els.agree.checked).toBe(true);
     });
+
+    it('unchecks #agree and requires a fresh affirmative click whenever #phone changes from the consented phone', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'phone-switch@example.invalid');
+      env.DB.sqlite
+        .prepare(
+          `UPDATE users SET phone = '+15550001111', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`,
+        )
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_switch_me', ?, 'text', 'granted', ?, ?, '+15550001111', 22, 7, 'America/New_York', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      // Pre-checked for consented phone A (+15550001111)
+      expect(page.els.agree.checked).toBe(true);
+
+      // Re-formatting the SAME phone A (+1 (555) 000-1111) keeps #agree checked
+      page.els.phone.value = '+1 (555) 000-1111';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(true);
+
+      // Entering a DIFFERENT phone B (+15550002222) immediately unchecks #agree!
+      page.els.phone.value = '+15550002222';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(false);
+
+      // Submitting without clicking #agree shows needAgree and makes ZERO POST /api/consent calls
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // Even if autofill mutates #phone without 'input' after a pre-check, submit guard rejects without fresh click
+      const pageAutofill = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageAutofill.els.agree.checked).toBe(true);
+      pageAutofill.els.phone.value = '+15550002222'; // silent mutation without 'input'
+      pageAutofill.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageAutofill.els.agree.checked).toBe(false);
+      expect(pageAutofill.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageAutofill.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // User clicks #agree for B (+15550002222), then switches to C (+15550003333) -> unchecks again!
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.phone.value = '+15550003333';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(false);
+
+      // User clicks #agree affirmatively for B (+15550002222) and submits -> succeeds for B!
+      page.els.phone.value = '+15550002222';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const postCalls = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postCalls).toHaveLength(1);
+      expect(JSON.parse(postCalls[0].body)).toMatchObject({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        phone: '+15550002222',
+      });
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT phone, consent_version FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({
+        phone: '+15550002222',
+        consent_version: CONSENT_VERSION,
+      });
+    });
+
+    it('never shows opt-out confirmation on HTTP 503 (drain unavailable) or HTTP 500 (revoke write failure), and reverts ceiling selector on HTTP 500', async () => {
+      // (a) HTTP 503 on POST /api/consent/opt-out (revoked in D1, but in-flight dispatch drain failed closed):
+      // #consentMsg MUST stay hidden (no premature "Texts are off") while #consentErr shows the error!
+      const env503 = makeWorkerEnv();
+      const member503 = await registerAccount(env503, 'optout-503@example.invalid');
+      env503.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550004444', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member503.userId);
+      env503.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at)
+           VALUES ('cc_503_me', ?, 'text', 'granted', ?, ?, '+15550004444', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member503.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page503 = await bootMePageScript({
+        workerEnv: env503,
+        cookie: member503.cookie,
+      });
+      await flushAsync();
+      expect(page503.els.agree.checked).toBe(true);
+
+      // Inject active inflight_user marker + D1 marker-read outage so POST /api/consent/opt-out returns 503!
+      const simMs = Date.now();
+      env503.__smsClockMs = () => simMs;
+      env503.DB.sqlite
+        .prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           VALUES ('inflight_user', ?, 'inflight:me-optout-503', 1, ?)`,
+        )
+        .run(member503.userId, new Date(simMs + 10_000).toISOString());
+      const realDb503 = env503.DB;
+      env503.DB = {
+        prepare(sql) {
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return { bind() { return { async first() { throw new Error('d1_drain_read_down'); } }; } };
+          }
+          return realDb503.prepare(sql);
+        },
+        batch: (stmts) => realDb503.batch(stmts),
+      };
+
+      page503.els.consentOptOut.dispatch('click');
+      await new Promise((r) => setTimeout(r, 380));
+      await flushAsync();
+      expect(page503.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(page503.els.consentMsg.textContent).toBe('');
+      expect(page503.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page503.els.consentErr.textContent).toContain('opt_out_drain_unavailable');
+      expect(page503.els.agree.checked).toBe(false);
+
+      // (b) HTTP 500 on POST /api/consent/opt-out (revoke D1 write failed -> consent remains 'granted'!):
+      // #consentMsg MUST stay hidden, #consentErr displays the error, and #agree.checked MUST remain true!
+      const env500 = makeWorkerEnv();
+      const member500 = await registerAccount(env500, 'optout-500@example.invalid');
+      env500.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550005555', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member500.userId);
+      env500.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at)
+           VALUES ('cc_500_me', ?, 'text', 'granted', ?, ?, '+15550005555', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member500.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page500 = await bootMePageScript({
+        workerEnv: env500,
+        cookie: member500.cookie,
+      });
+      await flushAsync();
+      expect(page500.els.agree.checked).toBe(true);
+
+      const realDb500 = env500.DB;
+      env500.DB = {
+        prepare(sql) {
+          if (/UPDATE contact_consent[\s\S]*SET status = 'revoked'/i.test(sql) || /INSERT INTO escalation_prefs/i.test(sql)) {
+            return { bind() { return { async run() { throw new Error('d1_write_down'); } }; } };
+          }
+          return realDb500.prepare(sql);
+        },
+        batch: (stmts) => realDb500.batch(stmts),
+      };
+
+      page500.els.consentOptOut.dispatch('click');
+      await flushAsync();
+      expect(page500.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(page500.els.consentMsg.textContent).toBe('');
+      expect(page500.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page500.els.agree.checked).toBe(true);
+
+      // (c) HTTP 500 on POST /api/escalation reverts #ceiling back to saved value ('text') and marks #ceilingMsg as 'err'
+      expect(page500.els.ceiling.value).toBe('text');
+      page500.els.ceiling.value = 'none';
+      page500.els.ceiling.dispatch('change');
+      await flushAsync();
+      expect(page500.els.ceilingMsg.className).toBe('err');
+      expect(page500.els.ceiling.value).toBe('text');
+    });
   });
 });

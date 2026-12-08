@@ -4824,4 +4824,149 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_pin_esc'`).get().last_error).toBe(concurrentFrozenMarker);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'inflight_user'`).get().n).toBe(0);
   });
+
+  it.each([
+    ['phone/verify'],
+    ['escalation:none'],
+    ['consent:grant'],
+    ['checkin:snooze-reschedule'],
+  ])('P2: route %s enforces drainInFlightSmsDispatches (fails closed 503 on marker read error and waits for active inflight_user marker)', async (routeKind) => {
+    const secret = 's'.repeat(40);
+    let lastOtp = null;
+    const cHandlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { cHandlers['GET ' + p] = h; }, post: (p, h) => { cHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+        sendVerificationSms: async (_env, _to, msg) => {
+          const m = /(\d{6})/.exec(String(msg || ''));
+          if (m) lastOtp = m[1];
+          return true;
+        },
+      },
+    );
+    const accHandlers = {};
+    registerAccountabilityRoutes(
+      { get: (p, h) => { accHandlers['GET ' + p] = h; }, post: (p, h) => { accHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    const kv = makeKV();
+    const prepareAttempt = async () => {
+      db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments; DELETE FROM sms_send_counters; DELETE FROM phone_verifications;`);
+      db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = '2026-07-06 00:00:00' WHERE id = 'u1'`);
+      if (routeKind === 'phone/verify') {
+        lastOtp = null;
+        const codeRes = await cHandlers['POST /api/consent/phone/code'](
+          new Request('https://focusbro.net/api/consent/phone/code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: '+15557650777' }),
+          }),
+          { DB: db, RATE_LIMIT: kv, JWT_SECRET: secret },
+        );
+        expect(codeRes.status).toBe(200);
+        expect(lastOtp).toMatch(/^\d{6}$/);
+      } else if (routeKind === 'checkin:snooze-reschedule') {
+        db.sqlite.prepare(
+          `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, timezone, recurrence, status)
+           VALUES ('cm_dr_4', 'u1', 'Drain snooze reschedule', '2026-07-06T16:00:00.000Z', '2026-07-06T16:00:00.000Z', 'text', 'UTC', 'none', 'active')`
+        ).run();
+        db.sqlite.prepare(
+          `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+           VALUES ('ci_dr_4', 'cm_dr_4', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'sent', '2026-07-06T16:00:00.000Z')`
+        ).run();
+      }
+    };
+
+    const invokeRoute = async (envArg) => {
+      if (routeKind === 'phone/verify') {
+        return cHandlers['POST /api/consent/phone/verify'](
+          new Request('https://focusbro.net/api/consent/phone/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: lastOtp }),
+          }),
+          { RATE_LIMIT: kv, ...envArg },
+        );
+      }
+      if (routeKind === 'escalation:none') {
+        return cHandlers['POST /api/escalation'](
+          new Request('https://focusbro.net/api/escalation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ceiling: 'none' }),
+          }),
+          envArg,
+        );
+      }
+      if (routeKind === 'consent:grant') {
+        return cHandlers['POST /api/consent'](
+          new Request('https://focusbro.net/api/consent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              channel: 'text',
+              agree: true,
+              consent_version: CONSENT_VERSION,
+              phone: '+15557650001',
+              quiet_start: 22,
+              quiet_end: 7,
+              timezone: 'UTC',
+            }),
+          }),
+          envArg,
+        );
+      }
+      const req = new Request('https://focusbro.net/api/commitments/cm_dr_4/checkin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outcome: 'reschedule', when_text: 'give me 20' }),
+      });
+      req.params = { id: 'cm_dr_4' };
+      return accHandlers['POST /api/commitments/:id/checkin'](req, envArg);
+    };
+
+    // 1) Fail-closed HTTP 503 when marker read fails within window (immediately fails if drainInFlightSmsDispatches is removed from this route!)
+    await prepareAttempt();
+    const simMs = Date.now();
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:rt-503', 1, ?)`
+    ).run(new Date(simMs + 10_000).toISOString());
+    const brokenReadDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind() { return { async first() { throw new Error('d1_marker_read_down'); } }; } };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const r503 = await invokeRoute({ DB: brokenReadDb, JWT_SECRET: secret, __smsClockMs: () => simMs });
+    expect(r503.status).toBe(503);
+    expect(await r503.json()).toMatchObject({ ok: false, error: 'opt_out_drain_unavailable' });
+
+    // 2) Blocks while active 'inflight_user' marker exists on healthy D1, returning 200 only once cleared!
+    await prepareAttempt();
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:rt-wait', 1, ?)`
+    ).run(new Date(Date.now() + 10_000).toISOString());
+    let done = false;
+    const p = invokeRoute({ DB: db, JWT_SECRET: secret }).then((res) => { done = true; return res; });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(done).toBe(false);
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    const r200 = await p;
+    expect(r200.status).toBe(200);
+  });
 });

@@ -1870,32 +1870,45 @@ function buildMePageScript() {
     if (PRO_KNOWN === false && ch.value === 'text') show(cn); else hide(cn);
   }
   if (el('channel')) el('channel').addEventListener('change', paintChannelPro);
+  var _savedCeiling = 'text';
   function loadCeiling() {
     var sel = el('ceiling');
     if (!sel) return;
     fetch('/api/escalation', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { if (r.status === 401) throw new Error('unauthorized'); return r.json(); })
-      .then(function (data) { if (data && data.ceiling) { sel.value = data.ceiling; } paintCeilingPro(data); updateCeilingDesc(); })
+      .then(function (r) { if (!r.ok) throw new Error('http_' + r.status); return r.json(); })
+      .then(function (data) { if (data && data.ceiling) { sel.value = data.ceiling; _savedCeiling = data.ceiling; } paintCeilingPro(data); updateCeilingDesc(); })
       .catch(function () { updateCeilingDesc(); });
   }
   var ceilingSel = el('ceiling');
   if (ceilingSel) {
+    _savedCeiling = ceilingSel.value || 'text';
     ceilingSel.addEventListener('change', function () {
+      var nextCeiling = ceilingSel.value;
       updateCeilingDesc();
       hide(el('ceilingMsg'));
       fetch('/api/escalation', {
         method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({ ceiling: ceilingSel.value })
+        body: JSON.stringify({ ceiling: nextCeiling })
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
           var m = el('ceilingMsg');
-          if (res.ok) paintCeilingPro(res.b);
-          m.textContent = res.ok ? 'Got it — that’s the most I’ll do.' : (res.b.error || 'Could not save that just now — try again.');
+          if (res.ok) {
+            _savedCeiling = nextCeiling;
+            paintCeilingPro(res.b);
+          } else if (!(res.b && res.b.error === 'opt_out_drain_unavailable')) {
+            ceilingSel.value = _savedCeiling;
+            updateCeilingDesc();
+          }
+          m.textContent = res.ok ? 'Got it — that’s the most I’ll do.' : ((res.b && res.b.error) || 'Could not save that just now — try again.');
           m.className = res.ok ? 'ok' : 'err';
           show(m);
         })
-        .catch(function () { var m = el('ceilingMsg'); m.textContent = 'Could not save that just now — try again.'; m.className = 'err'; show(m); });
+        .catch(function () {
+          ceilingSel.value = _savedCeiling;
+          updateCeilingDesc();
+          var m = el('ceilingMsg'); m.textContent = 'Could not save that just now — try again.'; m.className = 'err'; show(m);
+        });
     });
   }
 
@@ -1993,18 +2006,46 @@ function buildMePageScript() {
     }
   }
 
+  var _precheckedPhoneNorm = '';
+  var _wasPrechecked = false;
+  var _boundAgreePhoneNorm = '';
+  function normPhoneClient(raw) {
+    if (typeof raw !== 'string') return '';
+    var trimmed = raw.trim();
+    if (!trimmed) return '';
+    var digits = trimmed.replace(/[^0-9]/g, '');
+    if (digits.length >= 8 && digits.length <= 15) return '+' + digits;
+    return 'raw:' + trimmed;
+  }
+
   function loadConsent() {
     fillHoursOnce();
     fetch('/api/consent', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { if (r.status === 401) throw new Error('unauthorized'); return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error('http_' + r.status); return r.json(); })
       .then(function (data) {
         var text = (data && data.channels && data.channels.text) || null;
         if (!text) return;
         if (text.quiet_start != null) el('quietStart').value = String(text.quiet_start);
         if (text.quiet_end != null) el('quietEnd').value = String(text.quiet_end);
         var msg = el('consentMsg');
-        if (text.status === 'granted') { msg.textContent = ''; el('agree').checked = text.followup_consent_granted === true; if (!data.phone_verified) show(el('verifyBox')); }
-        else if (text.status === 'revoked') { msg.textContent = CONSENT_COPY.optedOut; el('agree').checked = false; show(msg); }
+        if (text.status === 'granted') {
+          msg.textContent = '';
+          if (text.phone && el('phone') && !el('phone').value) el('phone').value = String(text.phone);
+          var canPrecheck = text.followup_consent_granted === true;
+          var serverNorm = normPhoneClient(text.phone || '');
+          el('agree').checked = canPrecheck;
+          _wasPrechecked = canPrecheck;
+          _precheckedPhoneNorm = canPrecheck ? serverNorm : '';
+          _boundAgreePhoneNorm = canPrecheck ? serverNorm : '';
+          if (!data.phone_verified) show(el('verifyBox'));
+        } else if (text.status === 'revoked') {
+          msg.textContent = CONSENT_COPY.optedOut;
+          el('agree').checked = false;
+          _wasPrechecked = false;
+          _precheckedPhoneNorm = '';
+          _boundAgreePhoneNorm = '';
+          show(msg);
+        }
       })
       .catch(function () {});
   }
@@ -2020,12 +2061,44 @@ function buildMePageScript() {
 
   var consentForm = el('consentForm');
   if (consentForm) {
+    var phoneInputEl = el('phone');
+    var agreeInputEl = el('agree');
+    var syncPhoneConsentGuard = function () {
+      if (!phoneInputEl || !agreeInputEl) return;
+      var curNorm = normPhoneClient(phoneInputEl.value);
+      if ((_wasPrechecked && curNorm !== _precheckedPhoneNorm) || (_boundAgreePhoneNorm && curNorm !== _boundAgreePhoneNorm)) {
+        agreeInputEl.checked = false;
+        _wasPrechecked = false;
+        _boundAgreePhoneNorm = '';
+      }
+    };
+    if (phoneInputEl) {
+      phoneInputEl.addEventListener('input', syncPhoneConsentGuard);
+      phoneInputEl.addEventListener('change', syncPhoneConsentGuard);
+    }
+    var recordFreshAgreeToggle = function () {
+      if (!agreeInputEl) return;
+      _wasPrechecked = false;
+      _boundAgreePhoneNorm = agreeInputEl.checked ? normPhoneClient(phoneInputEl ? phoneInputEl.value : '') : '';
+    };
+    if (agreeInputEl) {
+      agreeInputEl.addEventListener('change', recordFreshAgreeToggle);
+      agreeInputEl.addEventListener('click', recordFreshAgreeToggle);
+    }
+
     consentForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
       hide(el('consentMsg')); hide(el('consentErr'));
       if (!el('agree').checked) { var e0 = el('consentErr'); e0.textContent = CONSENT_COPY.needAgree; show(e0); return; }
       var phone = el('phone').value.trim();
       if (!phone) { var e1 = el('consentErr'); e1.textContent = CONSENT_COPY.needPhone; show(e1); return; }
+      var submitNorm = normPhoneClient(phone);
+      if ((_wasPrechecked && submitNorm !== _precheckedPhoneNorm) || (_boundAgreePhoneNorm && submitNorm !== _boundAgreePhoneNorm)) {
+        el('agree').checked = false;
+        _wasPrechecked = false;
+        _boundAgreePhoneNorm = '';
+        var e2 = el('consentErr'); e2.textContent = CONSENT_COPY.needAgree; show(e2); return;
+      }
       var qs = el('quietStart').value, qe = el('quietEnd').value;
       fetch('/api/consent', {
         method: 'POST', headers: authHeaders(),
@@ -2036,9 +2109,12 @@ function buildMePageScript() {
           timezone: tzGuess()
         })
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
-          if (!res.ok) { var e = el('consentErr'); e.textContent = res.b.error || 'Could not save that.'; show(e); return; }
+          if (!res.ok) { var e = el('consentErr'); e.textContent = (res.b && res.b.error) || 'Could not save that.'; show(e); return; }
+          _wasPrechecked = false;
+          _precheckedPhoneNorm = submitNorm;
+          _boundAgreePhoneNorm = submitNorm;
           var m = el('consentMsg'); m.textContent = res.b.message || CONSENT_COPY.savedOk; show(m);
           if (res.b.needs_verification) show(el('verifyBox')); else hide(el('verifyBox'));
         })
@@ -2048,10 +2124,10 @@ function buildMePageScript() {
     function verifyCall(path, payload) {
       hide(el('consentMsg')); hide(el('consentErr'));
       return fetch(path, { method: 'POST', headers: authHeaders(), body: JSON.stringify(payload) })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
           var t = res.ok ? el('consentMsg') : el('consentErr');
-          t.textContent = res.b.message || res.b.error || VERIFY_COPY.sendFailed; show(t);
+          t.textContent = (res.ok ? res.b.message : res.b.error) || res.b.error || res.b.message || VERIFY_COPY.sendFailed; show(t);
           if (res.ok && res.b.phone_verified) hide(el('verifyBox'));
         })
         .catch(function () { var e = el('consentErr'); e.textContent = VERIFY_COPY.sendFailed; show(e); });
@@ -2070,10 +2146,27 @@ function buildMePageScript() {
       fetch('/api/consent/opt-out', {
         method: 'POST', headers: authHeaders(), body: JSON.stringify({ channel: 'text' })
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
-          var m = el('consentMsg'); m.textContent = (res.ok && res.b.message) ? res.b.message : CONSENT_COPY.optedOut; show(m);
+          if (!res.ok) {
+            if (res.b && res.b.revoked === true) {
+              el('agree').checked = false;
+              _wasPrechecked = false;
+              _precheckedPhoneNorm = '';
+              _boundAgreePhoneNorm = '';
+            }
+            var e = el('consentErr');
+            e.textContent = (res.b && res.b.error) || 'Could not confirm opt-out just now — try again.';
+            show(e);
+            return;
+          }
+          var m = el('consentMsg');
+          m.textContent = (res.b && res.b.message) ? res.b.message : CONSENT_COPY.optedOut;
+          show(m);
           el('agree').checked = false;
+          _wasPrechecked = false;
+          _precheckedPhoneNorm = '';
+          _boundAgreePhoneNorm = '';
         })
         .catch(function () { var e = el('consentErr'); e.textContent = 'Could not update that just now — try again.'; show(e); });
     });

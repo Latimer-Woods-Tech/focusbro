@@ -662,7 +662,7 @@ export function registerConsentRoutes(router, ctx) {
       if (auth.error) return auth.error;
 
       const rows = await env.DB.prepare(
-        `SELECT channel, status, consent_version, consent_text, quiet_start, quiet_end, timezone, granted_at, revoked_at
+        `SELECT channel, status, consent_version, consent_text, phone, quiet_start, quiet_end, timezone, granted_at, revoked_at
            FROM contact_consent WHERE user_id = ?`
       ).bind(auth.userId).all();
 
