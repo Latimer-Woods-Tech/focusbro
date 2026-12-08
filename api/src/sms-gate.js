@@ -1,14 +1,8 @@
 // Outbound SMS gate, 1-segment GSM-7/UCS-2 truncator, inbound loop guard & atomic D1 caps (FB-MR-01).
 
 export const SMS_CAPS = Object.freeze({
-  USER_DAILY: 5,
-  USER_30D: 60,
-  GLOBAL_DAILY: 200,
-  GLOBAL_MONTHLY: 2500,
-  GLOBAL_MONTHLY_WARN: 2000,
-  REPLY_WINDOW_LIMIT: 3,
-  REPLY_WINDOW_MINUTES: 60,
-  UNCLEAR_PER_CHECKIN_LIMIT: 1,
+  USER_DAILY: 5, USER_30D: 60, GLOBAL_DAILY: 200, GLOBAL_MONTHLY: 2500,
+  GLOBAL_MONTHLY_WARN: 2000, REPLY_WINDOW_LIMIT: 3, REPLY_WINDOW_MINUTES: 60, UNCLEAR_PER_CHECKIN_LIMIT: 1,
 });
 
 const GSM7_BASIC = new Set(
@@ -21,41 +15,23 @@ export function isSmsOutboundEnabled(env) {
   return Boolean(env && env.SMS_OUTBOUND_ENABLED === '1');
 }
 
-/** Replace typographic quotes/dashes/ellipsis with GSM-7 ASCII equivalents. */
 export function normalizeTypographicGsm7(str) {
-  return String(str == null ? '' : str)
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-')
-    .replace(/\u2026/g, '...');
+  return String(str == null ? '' : str).replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[\u2013\u2014]/g, '-').replace(/\u2026/g, '...');
 }
 
-/** Measure SMS encoding, unit count, single-segment limit, and billed segments. */
 export function measureSmsSegments(raw) {
   const text = String(raw == null ? '' : raw);
   if (!text.length) return { encoding: 'gsm7', units: 0, limit: 160, segments: 0 };
   let septets = 0;
   for (const ch of text) {
-    if (GSM7_BASIC.has(ch)) {
-      septets += 1;
-    } else if (GSM7_EXT.has(ch)) {
-      septets += 2;
-    } else {
-      const units = text.length; // UTF-16 code units for UCS-2
-      return {
-        encoding: 'ucs2',
-        units,
-        limit: 70,
-        segments: units <= 70 ? 1 : Math.ceil(units / 67),
-      };
+    if (GSM7_BASIC.has(ch)) septets += 1;
+    else if (GSM7_EXT.has(ch)) septets += 2;
+    else {
+      const units = text.length;
+      return { encoding: 'ucs2', units, limit: 70, segments: units <= 70 ? 1 : Math.ceil(units / 67) };
     }
   }
-  return {
-    encoding: 'gsm7',
-    units: septets,
-    limit: 160,
-    segments: septets <= 160 ? 1 : Math.ceil(septets / 153),
-  };
+  return { encoding: 'gsm7', units: septets, limit: 160, segments: septets <= 160 ? 1 : Math.ceil(septets / 153) };
 }
 
 function truncateGsm7(text, maxSeptets, ellipsis = '...') {
@@ -164,48 +140,28 @@ function parseUtcBuckets(nowISO) {
   const ms = nowISO ? Date.parse(nowISO) : Date.now();
   const d = Number.isNaN(ms) ? new Date() : new Date(ms);
   const iso = d.toISOString();
-  return {
-    iso,
-    ms: d.getTime(),
-    dayBucket: iso.slice(0, 10),
-    monthBucket: iso.slice(0, 7),
-  };
+  return { iso, ms: d.getTime(), dayBucket: iso.slice(0, 10), monthBucket: iso.slice(0, 7) };
 }
 
-/**
- * Read current SMS counter totals for logging / cap classification.
- * Throws on DB error so callers fail closed.
- */
 export async function readSmsCounterTotals(env, { scopeKey = 'all', secondaryScopeKey = null, nowISO } = {}) {
-  if (!env || !env.DB || typeof env.DB.prepare !== 'function') {
-    throw new Error('missing_db');
-  }
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function') throw new Error('missing_db');
   const { dayBucket, monthBucket } = parseUtcBuckets(nowISO);
   const hashedKey = scopeKey === 'all' ? 'all' : await hashSmsScopeKey(scopeKey);
   const hashedSecondary = (secondaryScopeKey && secondaryScopeKey !== 'all' && String(secondaryScopeKey) !== String(scopeKey))
-    ? await hashSmsScopeKey(secondaryScopeKey)
-    : hashedKey;
+    ? await hashSmsScopeKey(secondaryScopeKey) : hashedKey;
   const row = await env.DB.prepare(
     `SELECT
-       MAX(
-         COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0),
-         COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date = ?2), 0)
-       ) AS user_day,
-       MAX(
-         COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0),
-         COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date >= date(?2, '-29 days')), 0)
-       ) AS user_30d,
+       MAX(COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0),
+           COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date = ?2), 0)) AS user_day,
+       MAX(COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0),
+           COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date >= date(?2, '-29 days')), 0)) AS user_30d,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) AS global_day,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) AS global_month`
   ).bind(hashedKey, dayBucket, monthBucket, hashedSecondary).first();
   if (!row) return { user_day: 0, user_30d: 0, global_day: 0, global_month: 0, dayBucket, monthBucket };
   return {
-    user_day: Number(row.user_day) || 0,
-    user_30d: Number(row.user_30d) || 0,
-    global_day: Number(row.global_day) || 0,
-    global_month: Number(row.global_month) || 0,
-    dayBucket,
-    monthBucket,
+    user_day: Number(row.user_day) || 0, user_30d: Number(row.user_30d) || 0,
+    global_day: Number(row.global_day) || 0, global_month: Number(row.global_month) || 0, dayBucket, monthBucket,
   };
 }
 
@@ -290,79 +246,75 @@ export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = nu
     }
 
     if (counts.global_month >= SMS_CAPS.GLOBAL_MONTHLY_WARN) {
-      console.warn(JSON.stringify({
-        event: 'sms_meter',
-        alert: counts.global_month >= SMS_CAPS.GLOBAL_MONTHLY ? 'cap_exhausted' : 'cap_warning',
-        global_month: counts.global_month,
-        cap: SMS_CAPS.GLOBAL_MONTHLY,
-      }));
+      console.warn(JSON.stringify({ event: 'sms_meter', alert: counts.global_month >= SMS_CAPS.GLOBAL_MONTHLY ? 'cap_exhausted' : 'cap_warning', global_month: counts.global_month, cap: SMS_CAPS.GLOBAL_MONTHLY }));
     }
     return { allowed: true, counts };
   } catch (err) {
-    console.error(JSON.stringify({
-      event: 'sms_gate',
-      status: 'refused_db_error',
-      error: (err && err.message) || 'd1_batch_failed',
-    }));
+    console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', error: (err && err.message) || 'd1_batch_failed' }));
     return { allowed: false, reason: 'refused_db_error' };
   }
 }
 
-/** Inbound webhook loop guard (<=1 unclear/checkin_id, <=3 replies/phone/60m; fail-closed). */
+/** Inbound webhook loop guard (<=1 unclear/checkin_id, <=3 replies/phone/rolling 60m; fail-closed). */
 export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = null, isUnclear = false, nowISO } = {}) {
   if (!phone || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
     console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', detail: 'loop_guard_db_missing' }));
     return { allowed: false, reason: 'refused_db_error' };
   }
   const { iso, ms } = parseUtcBuckets(nowISO);
-  const windowCutoffISO = new Date(ms - SMS_CAPS.REPLY_WINDOW_MINUTES * 60 * 1000).toISOString();
-  const phoneKey = `phone:${await hashSmsScopeKey(phone)}`;
+  const cutoff = new Date(ms - SMS_CAPS.REPLY_WINDOW_MINUTES * 60 * 1000).toISOString();
+  const hPhone = await hashSmsScopeKey(phone);
+  const pLo = `phone:${hPhone}:`;
+  const pHi = `phone:${hPhone};`;
+  const slotKey = `${pLo}${iso}#${randomNonce()}`;
 
   try {
+    const pruneStmt = env.DB.prepare(
+      `DELETE FROM sms_reply_guard WHERE guard_key >= ?1 AND guard_key < ?2 AND window_start <= ?3`
+    ).bind(pLo, pHi, cutoff);
+
     if (isUnclear && checkinId) {
       const unclearKey = `unclear:${await hashSmsScopeKey(checkinId)}`;
-      const [uRes] = await env.DB.batch([
+      const res = await env.DB.batch([
+        pruneStmt,
+        env.DB.prepare(
+          `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
+           SELECT ?1, 1, ?2, ?3
+            WHERE COALESCE((SELECT count FROM sms_reply_guard WHERE guard_key = ?1), 0) < ${SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT}
+              AND (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?4 AND guard_key < ?5 AND window_start > ?6) < ${SMS_CAPS.REPLY_WINDOW_LIMIT}
+           ON CONFLICT(guard_key) DO UPDATE SET count = sms_reply_guard.count + 1, updated_at = excluded.updated_at`
+        ).bind(unclearKey, iso, slotKey, pLo, pHi, cutoff),
         env.DB.prepare(
           `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
            SELECT ?1, 1, ?2, ?2
-            WHERE COALESCE((SELECT count FROM sms_reply_guard WHERE guard_key = ?1), 0) < ${SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT}
-           ON CONFLICT(guard_key) DO UPDATE SET
-             count = sms_reply_guard.count + 1,
-             updated_at = excluded.updated_at`
-        ).bind(unclearKey, iso),
+            WHERE EXISTS (SELECT 1 FROM sms_reply_guard WHERE guard_key = ?3 AND updated_at = ?1)`
+        ).bind(slotKey, iso, unclearKey),
       ]);
-      if (!uRes || !uRes.meta || !(Number(uRes.meta.changes) > 0)) {
-        console.warn(JSON.stringify({ event: 'sms_loop_guard_suppressed', reason: 'unclear_checkin_limit', checkin_id: checkinId }));
-        return { allowed: false, reason: 'unclear_checkin_limit' };
+      if (!res || !res[2] || !res[2].meta || !(Number(res[2].meta.changes) > 0)) {
+        const uRow = await env.DB.prepare(`SELECT count FROM sms_reply_guard WHERE guard_key = ?1`).bind(unclearKey).first();
+        const hitUnclear = Number(uRow && uRow.count) >= SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT;
+        const reason = hitUnclear ? 'unclear_checkin_limit' : 'phone_hourly_limit';
+        console.warn(JSON.stringify({ event: 'sms_loop_guard_suppressed', reason, ...(hitUnclear ? { checkin_id: checkinId } : {}) }));
+        return { allowed: false, reason };
       }
+      return { allowed: true };
     }
 
-    const [pRes] = await env.DB.batch([
+    const res = await env.DB.batch([
+      pruneStmt,
       env.DB.prepare(
         `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
          SELECT ?1, 1, ?2, ?2
-          WHERE NOT EXISTS (
-            SELECT 1 FROM sms_reply_guard
-             WHERE guard_key = ?1 AND window_start > ?3 AND count >= ${SMS_CAPS.REPLY_WINDOW_LIMIT}
-          )
-         ON CONFLICT(guard_key) DO UPDATE SET
-           count = CASE WHEN sms_reply_guard.window_start <= ?3 THEN 1 ELSE sms_reply_guard.count + 1 END,
-           window_start = CASE WHEN sms_reply_guard.window_start <= ?3 THEN ?2 ELSE sms_reply_guard.window_start END,
-           updated_at = ?2`
-      ).bind(phoneKey, iso, windowCutoffISO),
+          WHERE (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?3 AND guard_key < ?4 AND window_start > ?5) < ${SMS_CAPS.REPLY_WINDOW_LIMIT}`
+      ).bind(slotKey, iso, pLo, pHi, cutoff),
     ]);
-    if (!pRes || !pRes.meta || !(Number(pRes.meta.changes) > 0)) {
+    if (!res || !res[1] || !res[1].meta || !(Number(res[1].meta.changes) > 0)) {
       console.warn(JSON.stringify({ event: 'sms_loop_guard_suppressed', reason: 'phone_hourly_limit' }));
       return { allowed: false, reason: 'phone_hourly_limit' };
     }
-
     return { allowed: true };
   } catch (err) {
-    console.error(JSON.stringify({
-      event: 'sms_gate',
-      status: 'refused_db_error',
-      error: (err && err.message) || 'loop_guard_d1_failed',
-    }));
+    console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', error: (err && err.message) || 'loop_guard_d1_failed' }));
     return { allowed: false, reason: 'refused_db_error' };
   }
 }

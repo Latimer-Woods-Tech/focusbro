@@ -11,6 +11,7 @@ import {
   measureSmsSegments,
   fitSingleSegmentSms,
   reserveSmsSegments,
+  checkAndRecordReplyLoopGuard,
 } from '../sms-gate.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
 
@@ -239,6 +240,21 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP compliance & D1 b
 
     const allLogs = [...warnSpy.mock.calls, ...logSpy.mock.calls].flat().join(' ');
     expect(allLogs).toContain('sms_loop_guard_suppressed');
+
+    // Rolling 60m window across boundary rollover (never >3 sends in any trailing 60m interval)
+    const p2 = '+15557650099';
+    const seq = [
+      ['2026-07-06T22:59:00.000Z', true],
+      ['2026-07-06T23:58:00.000Z', true],
+      ['2026-07-06T23:58:30.000Z', true],
+      ['2026-07-07T00:00:01.000Z', true],
+      ['2026-07-07T00:00:02.000Z', false],
+      ['2026-07-07T00:00:03.000Z', false],
+      ['2026-07-07T00:58:31.000Z', true],
+    ];
+    for (const [ts, want] of seq) {
+      expect((await checkAndRecordReplyLoopGuard({ DB: db }, { phone: p2, nowISO: ts })).allowed, ts).toBe(want);
+    }
   });
 
   it('enforces 5/user/day, 60/user/30d, 200/global/day, 2500/global/month and logs cap_warning at 2000/mo', async () => {
