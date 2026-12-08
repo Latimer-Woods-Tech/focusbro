@@ -39,7 +39,7 @@ function jsonResponse(data, status = 200) {
 }
 
 const TELNYX_ENV = {
-  TELNYX_API_KEY: 'k',
+  TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1',
   TELNYX_FROM_NUMBER: '+15550001111',
   TELNYX_PUBLIC_KEY: 'test-public-key',
 };
@@ -113,7 +113,7 @@ function makeStore({ commitment, checkins }) {
     };
     return stmt;
   }
-  return { DB: { prepare }, state };
+  return { DB: { prepare, async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; } }, state };
 }
 
 function buildRouter() {

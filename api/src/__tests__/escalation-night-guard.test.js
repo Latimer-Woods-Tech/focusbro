@@ -23,7 +23,7 @@ import {
 // pins that the daytime case is unchanged, so the guard narrows nothing it
 // should not.
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 
 // A text-consented client in America/New_York who NEVER set quiet hours
 // (quiet_start === quiet_end → the TCPA gate is a no-op — the whole point).
@@ -51,6 +51,7 @@ function makeDB(row) {
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       const stmt = {
         _params: [],

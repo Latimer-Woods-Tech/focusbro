@@ -37,7 +37,7 @@ function makeEnv({ pro = true, verified = true, ceiling = null, quiet = null } =
                   VALUES ('cm1', 'u1', 'stretch', 'none', 'America/New_York', '10:00', 'push', 'ally', 'active', '2026-10-05T14:00:00.000Z');
                   INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
                   VALUES ('ck1', 'cm1', 'u1', '2026-10-05T14:00:00.000Z', 'push', 'sent', '2026-10-05T14:00:00.000Z')`);
-  return { DB, TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test' };
+  return { DB, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test' };
 }
 const row = (env) => env.DB.sqlite.prepare('SELECT * FROM commitment_checkins WHERE id = ?').get('ck1');
 const kept = (env) => (env.DB.sqlite.prepare('SELECT total_kept FROM accountability_streaks WHERE user_id = ?').get('u1') || { total_kept: 0 }).total_kept;

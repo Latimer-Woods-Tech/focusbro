@@ -29,6 +29,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { deliverCheckin, runDueCheckins } from '../checkins-cron.js';
+import { normalizeTypographicGsm7 } from '../sms-gate.js';
 import { mapCoachPersona } from '../coach-onboarding.js';
 import { checkinPromptCopy } from '../accountability.js';
 
@@ -41,7 +42,7 @@ import { checkinPromptCopy } from '../accountability.js';
 // staying correct under rotation.
 const STANDARD_NUDGE = checkinPromptCopy({ title: 'start the taxes', persona: 'ally', seed: 'ci1' });
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 
 // ── Stateful in-memory D1 double ─────────────────────────────
 // Holds the coach linkage tables and interprets exactly the statements
@@ -63,6 +64,7 @@ function makeDB({ links = [], operators = [], configs = [], phone = '+1555765432
   }
   return {
     runs,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -125,7 +127,7 @@ describe('coach opening line reaches a coached client', () => {
     const setup = coachedSetup({ script: 'Hey, it’s Sam — glad you’re here. Let’s ease in together.' });
     const { out, body } = await sentTextBody({ DB: makeDB(setup), ...TELNYX_ENV }, textRow());
     expect(out.status).toBe('sent');
-    expect(body).toContain('it’s Sam — glad you’re here');
+    expect(body).toContain(normalizeTypographicGsm7('it’s Sam — glad you’re here'));
     // The coach line comes FIRST, then the standard prompt, then the reply hint.
     expect(body.indexOf('Sam')).toBeLessThan(body.indexOf('start the taxes'));
     expect(body.toLowerCase()).toMatch(/reply done/);
@@ -146,7 +148,7 @@ describe('self-directed users are untouched', () => {
   it('a user with no coach link gets the plain standard nudge, own persona', async () => {
     const { out, body } = await sentTextBody({ DB: makeDB({ links: [] }), ...TELNYX_ENV }, textRow({ persona: 'ally' }));
     expect(out.status).toBe('sent');
-    expect(body.startsWith(STANDARD_NUDGE)).toBe(true);
+    expect(body.startsWith(normalizeTypographicGsm7(STANDARD_NUDGE))).toBe(true);
     expect(body).not.toContain('Sam');
   });
 
@@ -155,7 +157,7 @@ describe('self-directed users are untouched', () => {
     setup.links[0].status = 'pending';
     const { body } = await sentTextBody({ DB: makeDB(setup), ...TELNYX_ENV }, textRow());
     expect(body).not.toContain('Sam');
-    expect(body.startsWith(STANDARD_NUDGE)).toBe(true);
+    expect(body.startsWith(normalizeTypographicGsm7(STANDARD_NUDGE))).toBe(true);
   });
 });
 
@@ -168,7 +170,7 @@ describe('THE DESIGN LAW — a shaming stored line never reaches a person', () =
     expect(out.status).toBe('sent');
     expect(body).not.toMatch(/fail|lazy/i);
     // Falls back to the warm standard nudge, not a broken/empty message.
-    expect(body.startsWith(STANDARD_NUDGE)).toBe(true);
+    expect(body.startsWith(normalizeTypographicGsm7(STANDARD_NUDGE))).toBe(true);
   });
 });
 
@@ -200,7 +202,7 @@ describe('end-to-end through runDueCheckins', () => {
     const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-08-08T14:05:00.000Z' });
     expect(s.sent).toBe(1);
     const body = JSON.parse(fetchSpy.mock.calls[0][1].body).text;
-    expect(body).toContain('it’s Sam');
+    expect(body).toContain(normalizeTypographicGsm7('it’s Sam'));
     expect(body).not.toMatch(/\b(fail|missed|behind|lazy|overdue)\b/i);
     expect(body).not.toMatch(/\bAI\b/);
     expect(body).not.toMatch(/\b(treat|cure|diagnos|disorder|symptom)/i);

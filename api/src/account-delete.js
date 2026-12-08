@@ -93,6 +93,8 @@ export const ACCOUNT_DELETION_PLAN = Object.freeze([
   // ── nothing personal ──
   { table: 'focus_presence', action: 'none', why: 'anonymous focus-room heartbeat (random client id, no account link), pruned on write' },
   { table: 'rate_limits', action: 'none', why: 'abuse-limit counters keyed by SHA-256 of an email or IP, no user link; each window lasts 15 minutes and dead rows are swept (FBQ-13)' },
+  { table: 'sms_send_counters', action: 'none', why: 'outbound text segment counters keyed by SHA-256 hash or global aggregate, no account link (FB-MR-01)' },
+  { table: 'sms_reply_guard', action: 'none', why: 'short-lived inbound reply loop-guard counters keyed by SHA-256 hash, no account link (FB-MR-01)' },
   { table: 'd1_migrations', action: 'none', why: 'D1 migration ledger' },
   { table: 'sqlite_sequence', action: 'none', why: 'SQLite internal' },
 ]);
@@ -149,7 +151,7 @@ export function buildDeletionStatements(env, userId, tables, phones = []) {
       const clauses = phones.map((_, i) => `instr(raw_payload, '"' || ?${i + 1} || '"') > 0`).join(' OR ');
       statements.push(env.DB.prepare(`DELETE FROM webhook_inbox WHERE provider = 'telnyx' AND (${clauses})`).bind(...phones));
     } else if (step.action === 'anonymise') {
-      statements.push(env.DB.prepare(`UPDATE ${step.table} SET user_id = ?2 WHERE ${step.where}`).bind(userId, tombstone));
+      statements.push(env.DB.prepare(step.table === 'pro_purchases' ? `UPDATE pro_purchases SET user_id = ?2, receipt_email = NULL WHERE ${step.where}` : `UPDATE ${step.table} SET user_id = ?2 WHERE ${step.where}`).bind(userId, tombstone));
     } else {
       statements.push(env.DB.prepare(`DELETE FROM ${step.table} WHERE ${step.where}`).bind(userId));
     }

@@ -53,7 +53,7 @@ function makeEnv() {
     DB: makeMigratedD1(), KV_CACHE: makeKV(),
     JWT_SECRET: 'test-secret-that-is-long-enough-for-hs256-0123456789',
     VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv',
-    TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111',
+    TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111',
   };
 }
 function user(env, id, { phone = null } = {}) {

@@ -24,7 +24,7 @@ const B_PHONE = '+15550100002';
 function makeEnv() {
   const DB = makeMigratedD1();
   DB.sqlite.exec(`INSERT INTO users (id, email, password_hash) VALUES ('a', 'a@x.test', 'x'), ('b', 'b@x.test', 'x')`);
-  return { DB, JWT_SECRET: 'test-secret', TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550109999', TELNYX_VERIFY_FROM_NUMBER: '+15550108888', TELNYX_PUBLIC_KEY: 'test' };
+  return { DB, JWT_SECRET: 'test-secret', TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550109999', TELNYX_VERIFY_FROM_NUMBER: '+15550108888', TELNYX_PUBLIC_KEY: 'test' };
 }
 
 let sent;
