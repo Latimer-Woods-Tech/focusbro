@@ -67,6 +67,15 @@ function slashRedirect(path) {
 
 function redirectHttpToHttps(request) {
   const url = new URL(request.url);
+  if (url.hostname.toLowerCase() === 'www.focusbro.net') {
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: `https://focusbro.net${url.pathname}${url.search}`,
+        'Cache-Control': 'public, max-age=3600'
+      }
+    });
+  }
   const productionHost = url.hostname === 'focusbro.net' || url.hostname.endsWith('.focusbro.net');
   if (url.protocol !== 'http:' || !productionHost) return null;
   url.protocol = 'https:';
@@ -2871,13 +2880,22 @@ router.get('/index.html', async (request, env) => {
   });
 });
 
-router.get('/privacy.html', async () =>
-  new Response(renderPrivacyPage(), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } }));
+const servePrivacy = async () =>
+  new Response(renderPrivacyPage(), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
+router.get('/privacy.html', servePrivacy);
+router.get('/privacy', servePrivacy);
 
-router.get('/terms.html', async () => {
+const serveTerms = async () => {
   const page = `<!doctype html>
 <html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro." /></head>
+<title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro focus timers, wellness tools, and optional accountability check-ins." />
+<link rel="canonical" href="https://focusbro.net/terms.html" />
+<meta property="og:title" content="FocusBro Terms of Service" />
+<meta property="og:description" content="Terms of Service for FocusBro focus timers, wellness tools, and optional accountability check-ins." />
+<meta property="og:url" content="https://focusbro.net/terms.html" />
+<meta property="og:site_name" content="FocusBro" />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="https://focusbro.net/og.png" /></head>
 <body style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111827;">
 <nav><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a></nav>
 <h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: December 8, 2026</p>
@@ -2890,12 +2908,21 @@ router.get('/terms.html', async () => {
 <h2>Contact</h2><p>Questions about these terms: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
 </body></html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
-});
+};
+router.get('/terms.html', serveTerms);
+router.get('/terms', serveTerms);
 
-router.get('/about.html', async () => {
+const serveAbout = async () => {
   const page = `<!doctype html>
 <html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>About FocusBro</title><meta name="description" content="What FocusBro is, the focus method behind it, and who builds it." /></head>
+<title>About FocusBro</title><meta name="description" content="What FocusBro is, how its focus and recovery tools work, and who builds it." />
+<link rel="canonical" href="https://focusbro.net/about.html" />
+<meta property="og:title" content="About FocusBro" />
+<meta property="og:description" content="What FocusBro is, how its focus and recovery tools work, and who builds it." />
+<meta property="og:url" content="https://focusbro.net/about.html" />
+<meta property="og:site_name" content="FocusBro" />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="https://focusbro.net/og.png" /></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
 <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/contact.html">Contact</a></nav>
 <h1>About FocusBro</h1>
@@ -2914,7 +2941,9 @@ router.get('/about.html', async () => {
 <p>FocusBro is built and maintained by Latimer Woods Tech. If you have feedback, a bug report, or a request for a tool you wish existed, we would like to hear it &mdash; see the <a href="/contact.html">Contact</a> page. To understand how we handle data and advertising, read our <a href="/privacy.html">Privacy Policy</a>.</p>
 </body></html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
-});
+};
+router.get('/about.html', serveAbout);
+router.get('/about', serveAbout);
 
 // ── THE FOLLOW-THROUGH INDEX (methodology + current figures) ──
 // A public, dated measure of whether people who give their word actually
@@ -2936,10 +2965,17 @@ router.get('/api/public/follow-through', async (request, env) => {
   });
 });
 
-router.get('/contact.html', async () => {
+const serveContact = async () => {
   const page = `<!doctype html>
 <html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Contact FocusBro</title><meta name="description" content="How to reach FocusBro for support, privacy requests, and business inquiries." /></head>
+<title>Contact FocusBro</title><meta name="description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
+<link rel="canonical" href="https://focusbro.net/contact.html" />
+<meta property="og:title" content="Contact FocusBro" />
+<meta property="og:description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
+<meta property="og:url" content="https://focusbro.net/contact.html" />
+<meta property="og:site_name" content="FocusBro" />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="https://focusbro.net/og.png" /></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
 <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a></nav>
 <h1>Contact</h1>
@@ -2956,7 +2992,9 @@ router.get('/contact.html', async () => {
 <p>Partnerships and other business matters: <a href="mailto:hello@focusbro.net">hello@focusbro.net</a>.</p>
 </body></html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
-});
+};
+router.get('/contact.html', serveContact);
+router.get('/contact', serveContact);
 
 // ── COACH DASHBOARD (skeleton, read-only — Contender #10, Phase A) ──
 // An operator-facing view of the clients a coach supports and each client's
@@ -3086,6 +3124,13 @@ router.get('/manifest.json', async (_request, _env) => {
         "short_name": "Breathing",
         "description": "Guided breathing exercises",
         "url": "/?tool=breathing",
+        "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+      },
+      {
+        "name": "Your words",
+        "short_name": "Your words",
+        "description": "Open your words and check-ins",
+        "url": "/me/",
         "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
       }
     ]
@@ -3266,10 +3311,120 @@ router.get('/api/gallery', async (request, env) => {
 });
 
 // ── 404 Fallback ──
-router.all('*', () => new Response(JSON.stringify({ error: 'Not found' }), {
-  status: 404,
-  headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-}));
+function renderNotFoundPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex" />
+  <title>Page not found — FocusBro</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f4ef;
+      --card: #ffffff;
+      --border: #d8d4cb;
+      --text: #111318;
+      --muted: #363a42;
+      --link: #7a4100;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --bg: #0d0f12;
+        --card: #15181d;
+        --border: #2a2f38;
+        --text: #eceae6;
+        --muted: #c9c6bf;
+        --link: #f6c47c;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      line-height: 1.6;
+    }
+    main {
+      width: 100%;
+      max-width: 520px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 24px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 24px;
+      line-height: 1.25;
+      color: var(--text);
+    }
+    p {
+      margin: 0 0 20px;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .actions a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      color: var(--link);
+      font-weight: 600;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Page not found</h1>
+    <p>That page isn’t here. Head back to the focus toolkit or open your words whenever you’re ready.</p>
+    <nav class="actions" aria-label="Recovery links">
+      <a href="/">Open FocusBro</a>
+      <a href="/me/">Your words</a>
+    </nav>
+  </main>
+</body>
+</html>`;
+}
+
+router.all('*', (request) => {
+  let pathname = '';
+  try { pathname = new URL(request.url).pathname; } catch { pathname = ''; }
+  const isApiPath = pathname === '/api' || pathname.startsWith('/api/');
+  const method = String((request && request.method) || 'GET').toUpperCase();
+  const accept = String((request && request.headers && request.headers.get('Accept')) || '').toLowerCase();
+  if (!isApiPath && (method === 'GET' || method === 'HEAD') && accept.includes('text/html')) {
+    return new Response(renderNotFoundPage(), {
+      status: 404,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+  return new Response(JSON.stringify({ error: 'Not found' }), {
+    status: 404,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+  });
+});
 
 // ── WORKER ENTRYPOINT ──
 // D1 schema changes are applied by Wrangler migrations in CI and deploy. Never

@@ -78,7 +78,14 @@ ${privacySections().map(([h, body]) => `<h2>${h}</h2>\n${body}`).join('\n\n')}`;
 export function renderPrivacyPage() {
   return `<!doctype html>
 <html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>FocusBro Privacy Policy</title><meta name="description" content="What FocusBro stores and why: your account, words and check-ins, phone number and texts, notifications, payments, deletion, and your rights." /></head>
+<title>FocusBro Privacy Policy</title><meta name="description" content="What FocusBro stores and why: your account, words and check-ins, phone number and texts, notifications, payments, deletion, and your rights." />
+<link rel="canonical" href="https://focusbro.net/privacy.html" />
+<meta property="og:title" content="FocusBro Privacy Policy" />
+<meta property="og:description" content="What FocusBro stores and why: your account, words and check-ins, phone number and texts, notifications, payments, deletion, and your rights." />
+<meta property="og:url" content="https://focusbro.net/privacy.html" />
+<meta property="og:site_name" content="FocusBro" />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="https://focusbro.net/og.png" /></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
 <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a> | <a href="/account/delete">Delete your account</a></nav>
 ${privacyPolicyBody()}
