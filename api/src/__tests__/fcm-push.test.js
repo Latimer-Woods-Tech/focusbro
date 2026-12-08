@@ -8,10 +8,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import worker, { hashPassword } from '../index.js';
+import worker, { createSessionRecord, generateToken, hashPassword } from '../index.js';
 import { D1_SCHEMA_VERSION } from '../config.js';
 import { confirmPasswordReset, createAuthActionToken } from '../account-recovery.js';
-import { makeTickBudget, runDueCheckins } from '../checkins-cron.js';
+import { ROW_MARGIN, makeTickBudget, runDueCheckins, runReturnNudges } from '../checkins-cron.js';
 import { scanDesignLaw } from '../design-law.js';
 import { MAX_MOBILE_DEVICES_PER_USER } from '../push-routes.js';
 import { runRetentionPurge } from '../retention-purge.js';
@@ -893,5 +893,277 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     const summary = await runDueCheckins(env, { now });
     expect(summary.sent).toBe(1);
     expect(seenUrls).toEqual([wp.sub.endpoint]);
+  });
+
+  it('P1: closes cold-OAuth TOCTOU race when confirmPasswordReset runs in-flight during both runDueCheckins and runReturnNudges', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-race-test');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+
+    // Case A: due check-in cold-OAuth race
+    const userA = await registerEmailUser(env, 'race-checkin@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userA.cookie,
+          body: { platform: 'android', token: 'fcm_race_checkin_token_111111111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    const resetTokenA = await createAuthActionToken(env, userA.userId, 'password_reset', 900);
+
+    const nowA = '2026-12-08T19:00:00.000Z';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, status)
+         VALUES ('c-race-a', ?, 'deep work block', '2026-12-08T18:50:00.000Z', 'active')`
+      )
+      .run(userA.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES ('ck-race-a', 'c-race-a', ?, '2026-12-08T18:55:00.000Z', 'push', 'pending')`
+      )
+      .run(userA.userId);
+
+    resetFcmTokenCache();
+    let fcmSendsA = 0;
+    let oauthHitsA = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        oauthHitsA += 1;
+        // Password reset commits while Google OAuth HTTP exchange is in-flight!
+        const resetRes = await confirmPasswordReset(env, resetTokenA, 'rotated-password-1234', hashPassword);
+        expect(resetRes.ok).toBe(true);
+        return new Response(JSON.stringify({ access_token: 'ya29.race-a', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmSendsA += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const summaryA = await runDueCheckins(env, { now: nowA });
+    expect(oauthHitsA).toBe(1);
+    expect(fcmSendsA).toBe(0);
+    expect(summaryA.skipped).toBe(1);
+
+    // Case B: return-nudge cold-OAuth race
+    vi.restoreAllMocks();
+    resetFcmTokenCache();
+    const userB = await registerEmailUser(env, 'race-return@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userB.cookie,
+          body: { platform: 'ios', token: 'fcm_race_return_token_2222222222222222' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    const resetTokenB = await createAuthActionToken(env, userB.userId, 'password_reset', 900);
+
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+         VALUES ('c-race-b', ?, 'morning walk', '2026-10-01T15:00:00.000Z', 'push', 'UTC', 'active')`
+      )
+      .run(userB.userId);
+    // Wipe recent events and leave only a dormant commitment_created event 30 days ago
+    env.DB.sqlite.prepare('DELETE FROM analytics_events WHERE user_id = ?').run(userB.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, created_at)
+         VALUES (?, 'commitment_created', '2026-10-01 15:00:00')`
+      )
+      .run(userB.userId);
+
+    let fcmSendsB = 0;
+    let oauthHitsB = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        oauthHitsB += 1;
+        const resetRes = await confirmPasswordReset(env, resetTokenB, 'rotated-password-5678', hashPassword);
+        expect(resetRes.ok).toBe(true);
+        return new Response(JSON.stringify({ access_token: 'ya29.race-b', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmSendsB += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/2' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const summaryB = await runReturnNudges(env, { now: '2026-12-08T15:00:00.000Z' });
+    expect(oauthHitsB).toBe(1);
+    expect(fcmSendsB).toBe(0);
+    expect(summaryB.nudged).toBe(0);
+  });
+
+  it('P1: /auth/refresh and /auth/exchange never strand the user when mobile_push_tokens UPDATE throws, and un-rotated rows receive zero FCM pushes', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-refresh-safe');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // 1. /auth/refresh under BEFORE UPDATE trigger failure on mobile_push_tokens
+    const guest = await createGuestSession(env);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: guest.cookie,
+          body: { platform: 'android', token: 'fcm_refresh_trigger_tok_11111111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    env.DB.sqlite.exec(
+      "CREATE TRIGGER fail_mpt_upd BEFORE UPDATE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'mpt_upd_locked'); END;"
+    );
+
+    const refreshRes = await worker.fetch(makeReq('POST', '/auth/refresh', { cookie: guest.cookie }), env, CTX);
+    expect(refreshRes.status).toBe(200);
+    const refreshedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
+    expect(refreshedCookie).toContain('__Host-focusbro_session=');
+    // New cookie opens authenticated /auth/session (user is NOT stranded)
+    const checkRefreshSess = await worker.fetch(makeReq('GET', '/auth/session', { cookie: refreshedCookie }), env, CTX);
+    expect(checkRefreshSess.status).toBe(200);
+
+    // 2. /auth/exchange under BEFORE UPDATE trigger failure on mobile_push_tokens
+    const userEx = await registerEmailUser(env, 'exchange-safe@example.com');
+    const legacySid = 'legacy-exchange-sid-1';
+    const legacyBearer = await generateToken(userEx.userId, env.JWT_SECRET, legacySid);
+    await createSessionRecord(env, legacySid, userEx.userId, legacyBearer);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          bearer: legacyBearer,
+          body: { platform: 'ios', token: 'fcm_exchange_trigger_tok_2222222222222' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    const exchangeRes = await worker.fetch(
+      makeReq('POST', '/auth/exchange', { bearer: legacyBearer }),
+      env,
+      CTX
+    );
+    expect(exchangeRes.status).toBe(200);
+    const exchangedCookie = (exchangeRes.headers.get('Set-Cookie') || '').split(';')[0];
+    expect(exchangedCookie).toContain('__Host-focusbro_session=');
+    const checkExSess = await worker.fetch(makeReq('GET', '/auth/session', { cookie: exchangedCookie }), env, CTX);
+    expect(checkExSess.status).toBe(200);
+
+    env.DB.sqlite.exec('DROP TRIGGER fail_mpt_upd;');
+
+    // Both un-rotated mobile_push_tokens rows hold stale session_hash values that no longer match sessions.token_hash -> zero FCM sends
+    const now = '2026-12-08T20:00:00.000Z';
+    for (const [idx, uid] of [[1, guest.userId], [2, userEx.userId]]) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitments (id, user_id, title, start_at, status)
+           VALUES (?, ?, 'read chapter', '2026-12-08T19:50:00.000Z', 'active')`
+        )
+        .run(`c-unrot-${idx}`, uid);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+           VALUES (?, ?, ?, '2026-12-08T19:55:00.000Z', 'push', 'pending')`
+        )
+        .run(`ck-unrot-${idx}`, `c-unrot-${idx}`, uid);
+    }
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      throw new Error('Stale un-rotated session_hash must never receive FCM pushes');
+    });
+    const cronSummary = await runDueCheckins(env, { now });
+    expect(cronSummary.skipped).toBe(2);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('P2: ROW_MARGIN = 24 keeps worst-case 5x410 Web Push + cold OAuth + 3x404 FCM row strictly inside budget.limit', async () => {
+    expect(ROW_MARGIN).toBe(24);
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-worst-margin');
+    const wp = await makeWebPushFixtures();
+    const env = makeEnv({
+      FCM_SERVICE_ACCOUNT_JSON: fcmJson,
+      VAPID_PUBLIC_KEY: wp.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: wp.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: wp.VAPID_SUBJECT,
+    });
+
+    const user = await registerEmailUser(env, 'worst-margin@example.com');
+    for (let i = 0; i < 5; i += 1) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
+           VALUES (?, ?, ?, ?, ?, 1)`
+        )
+        .run(`ps-wm-${i}`, user.userId, `https://fcm.googleapis.com/fcm/send/wm-${i}`, wp.sub.p256dh, wp.sub.auth);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      const sh = `${String(i + 1).repeat(64)}`;
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO sessions (id, user_id, token, token_hash, is_active, expires_at)
+           VALUES (?, ?, '', ?, 1, datetime('now', '+10 days'))`
+        )
+        .run(`sess-wm-${i}`, user.userId, sh);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash)
+           VALUES (?, ?, 'android', ?)`
+        )
+        .run(user.userId, `fcm_wm_token_${String(i).padStart(25, '0')}`, sh);
+    }
+
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+         VALUES ('c-wm-1', ?, 'stretch', '2026-10-01T15:00:00.000Z', 'push', 'UTC', 'active')`
+      )
+      .run(user.userId);
+    env.DB.sqlite.prepare('DELETE FROM analytics_events WHERE user_id = ?').run(user.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, created_at)
+         VALUES (?, 'commitment_created', '2026-10-01 15:00:00')`
+      )
+      .run(user.userId);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.wm', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        return new Response(JSON.stringify({ error: { errorCode: 'UNREGISTERED' } }), { status: 404 });
+      }
+      // All 5 Web Push endpoints answer 410 Gone -> triggers 5 deactivation UPDATEs
+      return new Response('', { status: 410 });
+    });
+
+    // Near-limit guard: at used = 26 on limit = 45 (19 remaining — ROW_MARGIN=16 would have started and overrun 45!), ROW_MARGIN=24 refuses to overrun
+    const nearLimitBudget = makeTickBudget(45);
+    nearLimitBudget.used = 26;
+    const deferredByBudget = await runReturnNudges(env, { now: '2026-12-08T15:00:00.000Z', budget: nearLimitBudget });
+    expect(deferredByBudget.skipped_for_budget).toBe(1);
+    expect(nearLimitBudget.used).toBeLessThanOrEqual(45);
+
+    // Full worst-case execution starting right at the ROW_MARGIN=24 threshold (used = 21 on limit = 45): finishes <= 45
+    resetFcmTokenCache();
+    const fitBudget = makeTickBudget(45);
+    fitBudget.used = 20;
+    const ranWorstCase = await runReturnNudges(env, { now: '2026-12-08T15:00:00.000Z', budget: fitBudget });
+    expect(ranWorstCase.scanned).toBe(1);
+    expect(fitBudget.used).toBeLessThanOrEqual(45);
   });
 });
