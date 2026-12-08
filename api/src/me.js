@@ -572,6 +572,24 @@ export function importPrefillNoteCopy() {
   return 'Review this check-in and save when you\u2019re ready.';
 }
 
+/**
+ * Convert a validated 24-hour `HH:MM` (`00:00`..`23:59`) clock string into an explicit
+ * 12-hour `h:mmam` / `h:mmpm` string that `parseWhenReply` accepts across all 24 hours
+ * (including `00:00`..`05:59`, where bare 24h small hours without explicit `am` are rejected).
+ *
+ * @param {string} hhmm
+ * @returns {string|null}
+ */
+export function format24hToMeridiem(hhmm) {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm == null ? '' : hhmm).trim());
+  if (!m) return null;
+  const h24 = Number(m[1]);
+  const mm = m[2];
+  const mer = h24 < 12 ? 'am' : 'pm';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${mm}${mer}`;
+}
+
 function stripAsciiControlChars(value) {
   const s = String(value);
   let out = '';
@@ -1378,12 +1396,19 @@ function buildMePageScript() {
     }
     return out;
   }
-  function parseImportAtClient(rawAt) {
-    if (rawAt == null) return null;
-    var cleaned = stripImportControls(rawAt).trim();
-    if (!cleaned) return null;
-    if (/^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(cleaned)) return cleaned;
-    var m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(Z|([+-])(\\d{2}):?(\\d{2}))$/i.exec(cleaned);
+  function format24hToMeridiemClient(hhmm) {
+    var m = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(String(hhmm == null ? '' : hhmm).trim());
+    if (!m) return null;
+    var h24 = Number(m[1]);
+    var mm = m[2];
+    var mer = h24 < 12 ? 'am' : 'pm';
+    var h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return h12 + ':' + mm + mer;
+  }
+  function parseIsoInstantMsClient(str) {
+    if (typeof str !== 'string') return null;
+    var s = str.trim();
+    var m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(Z|([+-])(\\d{2}):?(\\d{2}))$/i.exec(s);
     if (!m) return null;
     var yr = Number(m[1]), mo = Number(m[2]), dy = Number(m[3]), hr = Number(m[4]), mi = Number(m[5]);
     var sc = m[6] == null ? 0 : Number(m[6]);
@@ -1391,11 +1416,36 @@ function buildMePageScript() {
     var cal = new Date(Date.UTC(yr, mo - 1, dy));
     if (cal.getUTCFullYear() !== yr || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== dy) return null;
     if (m[8] && (Number(m[9]) > 23 || Number(m[10]) > 59)) return null;
-    var ts = Date.parse(cleaned);
-    if (isNaN(ts)) return null;
+    var ts = Date.parse(s);
+    return isNaN(ts) ? null : ts;
+  }
+  function parseImportAtClient(rawAt) {
+    if (rawAt == null) return null;
+    var cleaned = stripImportControls(rawAt).trim();
+    if (!cleaned) return null;
+    var merClock = format24hToMeridiemClient(cleaned);
+    if (merClock) return { kind: 'clock', raw: cleaned, display: merClock };
+    var ts = parseIsoInstantMsClient(cleaned);
+    if (ts === null) return null;
     var now = Date.now();
     if (ts < now + 60000 || ts > now + 365 * 86400000) return null;
-    return cleaned;
+    return { kind: 'iso', iso: new Date(ts).toISOString() };
+  }
+  function formatIsoForInput(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso || '');
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        timeZone: tzGuess(),
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+      }).format(d);
+    } catch (e) {
+      return fmtWhen(iso);
+    }
   }
   var IMPORT_RAW_PRESENT = false;
   var IMPORT_PREFILL = (function () {
@@ -1406,7 +1456,7 @@ function buildMePageScript() {
       if (rawTitle == null) return null;
       var title = stripImportControls(rawTitle).replace(/\\s+/g, ' ').trim();
       if (title.length < 1 || title.length > 140) return null;
-      return { title: title, at: parseImportAtClient(q.get('import_at')) };
+      return { title: title, atSpec: parseImportAtClient(q.get('import_at')) };
     } catch (e) { return null; }
   })();
   var IMPORT_SCRUBBED = false;
@@ -1428,10 +1478,34 @@ function buildMePageScript() {
     var t = el('title');
     if (t && !t.value) { t.value = IMPORT_PREFILL.title; }
     var w = el('startAt');
-    if (w && IMPORT_PREFILL.at && !w.value) { w.value = IMPORT_PREFILL.at; }
+    if (w && IMPORT_PREFILL.atSpec && !w.value) {
+      if (IMPORT_PREFILL.atSpec.kind === 'iso') {
+        var disp = formatIsoForInput(IMPORT_PREFILL.atSpec.iso);
+        w.value = disp;
+        w._importIso = IMPORT_PREFILL.atSpec.iso;
+        w._importDisplay = disp;
+      } else if (IMPORT_PREFILL.atSpec.kind === 'clock') {
+        w.value = IMPORT_PREFILL.atSpec.display;
+        w._importIso = null;
+        w._importDisplay = '';
+      }
+    }
     var note = el('importNote');
     if (note) { note.textContent = IMPORT_NOTE_COPY; show(note); }
     if (w && !w.value) { try { w.focus(); } catch (e) {} }
+  }
+  if (el('startAt')) {
+    var clearImportedIsoOnEdit = function () {
+      var node = el('startAt');
+      if (!node) return;
+      var cur = String(node.value || '').trim();
+      if (node._importIso && cur !== String(node._importDisplay || '').trim()) {
+        node._importIso = null;
+        node._importDisplay = '';
+      }
+    };
+    el('startAt').addEventListener('input', clearImportedIsoOnEdit);
+    el('startAt').addEventListener('change', clearImportedIsoOnEdit);
   }
 
   // The pomodoro→word bridge (#76): the timer carries the "one thing" you were
@@ -1721,10 +1795,11 @@ function buildMePageScript() {
         });
         var rowsHtml = rows.join('') ||
           '<tr><td colspan="8" class="muted">No acquisition activity in this window yet.</td></tr>';
-        var heading = ['Acquisition', 'scorecard'].join(' ');
+        var heading = (typeof body.title === 'string' && body.title.trim()) ? body.title.trim() : '';
+        var subtitle = (typeof body.subtitle === 'string' && body.subtitle.trim()) ? body.subtitle.trim() : '';
         host.innerHTML =
-          '<h2>' + esc(heading) + '</h2>' +
-          '<p class="muted">Which messages create accountability that lasts—not just traffic.</p>' +
+          (heading ? '<h2>' + esc(heading) + '</h2>' : '') +
+          (subtitle ? '<p class="muted">' + esc(subtitle) + '</p>' : '') +
           '<p id="founderMetricsSummary">' + esc(summaryText) + '</p>' +
           '<p id="founderDecisionSummary" class="muted">' + esc(decisionText) + '</p>' +
           '<div style="overflow-x:auto;">' +
@@ -2410,7 +2485,8 @@ function buildMePageScript() {
     // date all land here. The server runs the shared parseWhenReply; for a
     // repeating word it derives the same-time-each-day anchor from the resolved
     // instant, so no separate local_time here.
-    var whenText = el('startAt').value.trim();
+    var startNode = el('startAt');
+    var whenText = startNode.value.trim();
     if (!whenText) {
       if (!auto) { var e0 = el('commitErr'); e0.textContent = 'When do you want to start? Try something like ${inAppWhenExamplesText()}.'; show(e0); }
       return Promise.resolve();
@@ -2420,9 +2496,36 @@ function buildMePageScript() {
     var repeat = el('repeat').value;
     var persona = el('persona').value;
     var channel = el('channel').value;
+    var explicitStartAt = null;
+    if (startNode && startNode._importIso && whenText === String(startNode._importDisplay || '').trim()) {
+      explicitStartAt = startNode._importIso;
+    } else {
+      var isoM = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(Z|([+-])(\\d{2}):?(\\d{2}))$/i.exec(whenText);
+      if (isoM) {
+        var iYr = Number(isoM[1]), iMo = Number(isoM[2]), iDy = Number(isoM[3]), iHr = Number(isoM[4]), iMi = Number(isoM[5]);
+        var iSc = isoM[6] == null ? 0 : Number(isoM[6]);
+        var iCal = new Date(Date.UTC(iYr, iMo - 1, iDy));
+        var offOk = !isoM[8] || (Number(isoM[9]) <= 23 && Number(isoM[10]) <= 59);
+        if (iMo >= 1 && iMo <= 12 && iDy >= 1 && iDy <= 31 && iHr <= 23 && iMi <= 59 && iSc <= 59 &&
+            iCal.getUTCFullYear() === iYr && iCal.getUTCMonth() === iMo - 1 && iCal.getUTCDate() === iDy && offOk) {
+          var iTs = Date.parse(whenText);
+          if (!isNaN(iTs)) explicitStartAt = new Date(iTs).toISOString();
+        }
+      }
+    }
+    var normalizedWhenText = whenText;
+    if (!explicitStartAt) {
+      var hmM = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(whenText);
+      if (hmM) {
+        var h24 = Number(hmM[1]);
+        var h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+        normalizedWhenText = h12 + ':' + hmM[2] + (h24 < 12 ? 'am' : 'pm');
+      }
+    }
     var payload = {
       title: titles[0],
-      when_text: whenText,
+      start_at: explicitStartAt || undefined,
+      when_text: explicitStartAt ? undefined : normalizedWhenText,
       persona: persona,
       channel: channel,
       recurrence: repeat,
@@ -2438,7 +2541,8 @@ function buildMePageScript() {
             chain = chain.then(function () {
               var itemPayload = {
                 title: entry.title,
-                when_text: whenText,
+                start_at: explicitStartAt || undefined,
+                when_text: explicitStartAt ? undefined : normalizedWhenText,
                 persona: persona,
                 channel: channel,
                 recurrence: repeat,
@@ -2503,7 +2607,9 @@ function buildMePageScript() {
           if (clearNode) clearNode.value = '';
         }
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);
-        el('startAt').value = ''; hide(el('carryNote')); hide(el('importNote'));
+        var sn = el('startAt');
+        if (sn) { sn._importIso = null; sn._importDisplay = ''; sn.value = ''; }
+        hide(el('carryNote')); hide(el('importNote'));
       })
       .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
   }

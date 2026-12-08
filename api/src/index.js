@@ -2750,7 +2750,13 @@ router.get('/api/internal/metrics', async (request, env) => {
     const sinceDays = clampSinceDays(url.searchParams.get('since_days'));
     const metrics = await computeLoopMetrics(env, { sinceDays });
     const webhook_inbox = await getWebhookInboxMetrics(env);
-    return jsonResponse({ ok: true, metrics, webhook_inbox }, 200);
+    return jsonResponse({
+      ok: true,
+      title: 'Acquisition scorecard',
+      subtitle: 'Which messages create accountability that lasts—not just traffic.',
+      metrics,
+      webhook_inbox,
+    }, 200);
   } catch (err) {
     console.error('[metrics] failed:', err && err.message);
     return jsonResponse({ error: 'Metrics query failed' }, 500);

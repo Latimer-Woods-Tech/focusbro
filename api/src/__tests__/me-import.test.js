@@ -1,11 +1,14 @@
 /**
  * Wave 3B — Issue #468 + Slice TB-4 (FB-MR-12 / Factory#3624):
- *  1. #468: Public / non-founder GET /me/ HTML omits "Acquisition scorecard"
- *     static markup; ME_PAGE_SCRIPT renders the scorecard dynamically ONLY after
- *     founder-only /api/internal/metrics returns 200 OK with valid metrics.
+ *  1. #468: Public / non-founder GET /me/ HTML and ME_PAGE_SCRIPT omit
+ *     "Acquisition scorecard" copy; founder-authenticated GET /api/internal/metrics
+ *     supplies the scorecard heading/subtitle and ME_PAGE_SCRIPT renders it
+ *     dynamically ONLY after 200 OK with valid metrics.
  *  2. TB-4: Consented /me/?import_title=...&import_at=... pre-fill handoff
- *     sanitizes & validates query params, pre-fills form inputs via .value,
- *     shows calm Design-Law-clean confirmation copy via .textContent, scrubs
+ *     sanitizes & validates query params, formats ISO instants as human-readable
+ *     local time while preserving the exact UTC instant for start_at on submit
+ *     (cleared if the user edits #startAt), converts 00:00..23:59 HH:MM to
+ *     explicit am/pm so small hours (00:00..05:59) parse reliably, scrubs
  *     import_title & import_at via history.replaceState, and NEVER auto-creates
  *     a commitment or mutates D1 on page load.
  */
@@ -17,6 +20,7 @@ import {
   ME_PAGE_SCRIPT,
   meCopySurface,
   importPrefillNoteCopy,
+  format24hToMeridiem,
   parseMeImportParams,
 } from '../me.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
@@ -114,6 +118,11 @@ function makeMockElement(id, tag = 'div', initial = {}) {
     addEventListener(type, fn) {
       (listeners[type] = listeners[type] || []).push(fn);
     },
+    dispatch(type, extra = {}) {
+      const ev = { type, preventDefault: vi.fn(), target: this, ...extra };
+      (listeners[type] || []).forEach((fn) => fn(ev));
+      return ev;
+    },
     focus: vi.fn(),
     scrollIntoView: vi.fn(),
     querySelector() {
@@ -138,13 +147,38 @@ function makeStorage(seed = {}) {
   };
 }
 
+function makeZonedIntl(timezone) {
+  function ZonedDateTimeFormat(locales, options) {
+    const effectiveOpts = {
+      ...(options || {}),
+      timeZone: (options && options.timeZone) || timezone,
+    };
+    const real = new Intl.DateTimeFormat(locales, effectiveOpts);
+    return {
+      format: (d) => real.format(d),
+      formatToParts: (d) => real.formatToParts(d),
+      resolvedOptions: () => ({ ...real.resolvedOptions(), timeZone: timezone }),
+    };
+  }
+  return { ...Intl, DateTimeFormat: ZonedDateTimeFormat };
+}
+
+async function flushAsync() {
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
 async function bootMePageScript({
   search = '',
   hash = '',
+  timezone = 'UTC',
   session = { authenticated: false },
   metricsStatus = 401,
   metricsBody = { error: 'Unauthorized' },
   sessionSeed = {},
+  workerEnv = null,
+  cookie = '',
 } = {}) {
   const els = {
     signin: makeMockElement('signin', 'div', { classes: ['card', 'hidden'] }),
@@ -242,10 +276,28 @@ async function bootMePageScript({
     }),
   };
 
+  let activeCookie = cookie;
   const fetchCalls = [];
   const fetchMock = vi.fn(async (url, init = {}) => {
     const method = (init.method || 'GET').toUpperCase();
     fetchCalls.push({ url: String(url), method, body: init.body });
+
+    if (workerEnv) {
+      const headers = new Headers(init.headers || {});
+      if (activeCookie && !headers.has('Cookie')) headers.set('Cookie', activeCookie);
+      if (method !== 'GET' && !headers.has('Origin')) headers.set('Origin', ORIGIN);
+      if (!headers.has('CF-Connecting-IP')) headers.set('CF-Connecting-IP', '198.51.100.42');
+      const fullUrl = String(url).startsWith('http') ? String(url) : `${ORIGIN}${url}`;
+      const res = await worker.fetch(
+        new Request(fullUrl, { method, headers, body: init.body }),
+        workerEnv,
+        ctx,
+      );
+      const setCookie = res.headers.get('Set-Cookie');
+      if (setCookie) activeCookie = setCookie.split(';')[0];
+      return res;
+    }
+
     const path = String(url);
     if (path.startsWith('/auth/session')) {
       return { ok: true, status: 200, json: async () => session };
@@ -329,6 +381,7 @@ async function bootMePageScript({
     setTimeout: () => 0,
     confirm: () => false,
   };
+  const zonedIntl = makeZonedIntl(timezone);
 
   const runner = new Function(
     'window',
@@ -339,25 +392,33 @@ async function bootMePageScript({
     'sessionStorage',
     'fetch',
     'setTimeout',
+    'Intl',
     ME_PAGE_SCRIPT,
   );
-  runner(win, doc, location, history, localStorage, sessionStorage, fetchMock, () => 0);
+  runner(win, doc, location, history, localStorage, sessionStorage, fetchMock, () => 0, zonedIntl);
 
-  // Flush full microtask queue from probeSession() + loadFounderMetrics().
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await flushAsync();
 
   return { els, fetchCalls, history, location };
 }
 
 describe('Issue #468 — omit founder "Acquisition scorecard" markup for non-founders on /me/', () => {
-  it('renderMePage() contains zero "Acquisition scorecard" text in static HTML', () => {
+  it('ships zero "Acquisition scorecard" or scorecard subtitle text in renderMePage() and ME_PAGE_SCRIPT', () => {
     const html = renderMePage();
     expect(html.toLowerCase()).not.toContain('acquisition scorecard');
+    expect(html.toLowerCase()).not.toContain('which messages create accountability');
+    expect(ME_PAGE_SCRIPT.toLowerCase()).not.toContain('acquisition scorecard');
+    expect(ME_PAGE_SCRIPT).not.toContain("['Acquisition'");
   });
 
-  d1Suite('GET /me/ HTTP response omits "Acquisition scorecard" for signed-out and non-founder sessions', () => {
-    it('delivers zero "Acquisition scorecard" text to signed-out visitors and verified non-founder accounts', async () => {
-      const env = makeWorkerEnv({ founderUserId: 'founder-pinned-user-id' });
+  d1Suite('GET /me/ HTTP response omits scorecard for non-founders while founder /api/internal/metrics supplies it', () => {
+    it('delivers zero "Acquisition scorecard" text to signed-out and non-founder accounts, and renders it from founder /api/internal/metrics', async () => {
+      const env = makeWorkerEnv();
+      const founderUser = await registerAccount(env, FOUNDER_EMAIL);
+      env.DB.sqlite
+        .prepare("UPDATE users SET email_verified_at = datetime('now') WHERE id = ?")
+        .run(founderUser.userId);
+      env.FOUNDER_USER_ID = founderUser.userId;
 
       const signedOutRes = await worker.fetch(new Request(`${ORIGIN}/me/`), env, ctx);
       expect(signedOutRes.status).toBe(200);
@@ -378,12 +439,21 @@ describe('Issue #468 — omit founder "Acquisition scorecard" markup for non-fou
       const memberHtml = await memberMeRes.text();
       expect(memberHtml.toLowerCase()).not.toContain('acquisition scorecard');
 
-      const metricsRes = await worker.fetch(
+      const metricsDenied = await worker.fetch(
         new Request(`${ORIGIN}/api/internal/metrics`, { headers: { Cookie: member.cookie } }),
         env,
         ctx,
       );
-      expect(metricsRes.status).toBe(401);
+      expect(metricsDenied.status).toBe(401);
+
+      // End-to-end founder session against real Worker /api/internal/metrics:
+      const founderDom = await bootMePageScript({
+        workerEnv: env,
+        cookie: founderUser.cookie,
+      });
+      expect(founderDom.els.founderMetrics.hidden).toBe(false);
+      expect(founderDom.els.founderMetrics.classList.contains('hidden')).toBe(false);
+      expect(founderDom.els.founderMetrics.innerHTML).toContain('<h2>Acquisition scorecard</h2>');
     });
   });
 
@@ -409,6 +479,8 @@ describe('Issue #468 — omit founder "Acquisition scorecard" markup for non-fou
       metricsStatus: 200,
       metricsBody: {
         ok: true,
+        title: 'Acquisition scorecard',
+        subtitle: 'Which messages create accountability that lasts—not just traffic.',
         metrics: {
           totals: { commitments_created: 14, checkins_delivered: 11 },
           kept_word_rate: 0.8,
@@ -442,7 +514,7 @@ describe('Issue #468 — omit founder "Acquisition scorecard" markup for non-fou
   });
 });
 
-describe('TB-4 (FB-MR-12) — parseMeImportParams & Design Law copy', () => {
+describe('TB-4 (FB-MR-12) — parseMeImportParams, format24hToMeridiem, & Design Law copy', () => {
   const NOW = Date.parse('2026-12-08T12:00:00.000Z');
 
   it('enrolls calm confirmation copy in meCopySurface() and passes scanDesignLaw cleanly', () => {
@@ -450,6 +522,18 @@ describe('TB-4 (FB-MR-12) — parseMeImportParams & Design Law copy', () => {
     expect(copy.length).toBeGreaterThan(10);
     expect(meCopySurface()).toContain(copy);
     expect(scanDesignLaw(copy, { allowAdhd: false })).toEqual([]);
+  });
+
+  it('converts all 24h HH:MM times (including 00:00..05:59) into explicit am/pm strings', () => {
+    expect(format24hToMeridiem('00:00')).toBe('12:00am');
+    expect(format24hToMeridiem('00:30')).toBe('12:30am');
+    expect(format24hToMeridiem('05:30')).toBe('5:30am');
+    expect(format24hToMeridiem('05:59')).toBe('5:59am');
+    expect(format24hToMeridiem('09:45')).toBe('9:45am');
+    expect(format24hToMeridiem('12:00')).toBe('12:00pm');
+    expect(format24hToMeridiem('13:30')).toBe('1:30pm');
+    expect(format24hToMeridiem('23:59')).toBe('11:59pm');
+    expect(format24hToMeridiem('24:00')).toBeNull();
   });
 
   it('sanitizes control chars, collapses whitespace, trims, and enforces 1..140 char bounds on import_title', () => {
@@ -492,7 +576,6 @@ describe('TB-4 (FB-MR-12) — parseMeImportParams & Design Law copy', () => {
       ),
     ).toEqual({ title: 'Review AWS IAM', at: validFutureIso });
 
-    // Past, < 1 min ahead, > 365 days ahead, or malformed HH:MM are ignored without discarding valid title
     const pastIso = new Date(NOW - 5 * 60 * 1000).toISOString();
     const tooSoonIso = new Date(NOW + 30 * 1000).toISOString();
     const tooFarIso = new Date(NOW + 366 * 24 * 60 * 60 * 1000).toISOString();
@@ -508,22 +591,21 @@ describe('TB-4 (FB-MR-12) — parseMeImportParams & Design Law copy', () => {
   });
 });
 
-describe('TB-4 positive & negative — ME_PAGE_SCRIPT pre-fill, URL scrub, XSS safety, and zero auto-write', () => {
-  it('pre-fills title and startAt, shows calm confirmation note, and scrubs import_title/import_at via history.replaceState', async () => {
+describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', () => {
+  it('pre-fills title and meridiem startAt, shows calm confirmation note, and scrubs import_title/import_at via history.replaceState', async () => {
     const { els, history, location, fetchCalls } = await bootMePageScript({
       search: '?import_title=Review+AWS+IAM&import_at=14%3A30&source=athena',
       session: { authenticated: true, guest: false, founder: false },
     });
 
     expect(els.title.value).toBe('Review AWS IAM');
-    expect(els.startAt.value).toBe('14:30');
+    expect(els.startAt.value).toBe('2:30pm');
     expect(els.importNote.classList.contains('hidden')).toBe(false);
     expect(els.importNote.textContent).toBe(importPrefillNoteCopy());
     expect(history.replaceState).toHaveBeenCalledTimes(1);
     expect(history.replaceState).toHaveBeenCalledWith(null, '', '/me/?source=athena');
     expect(location.search).toBe('?source=athena');
 
-    // Never auto-submits POST /api/commitments on page load
     expect(fetchCalls.filter((c) => c.method === 'POST')).toEqual([]);
   });
 
@@ -537,7 +619,7 @@ describe('TB-4 positive & negative — ME_PAGE_SCRIPT pre-fill, URL scrub, XSS s
     });
 
     expect(els.title.value).toBe('Review AWS IAM');
-    expect(els.startAt.value).toBe('14:30');
+    expect(els.startAt.value).toBe('2:30pm');
     expect(fetchCalls.filter((c) => c.method === 'POST')).toEqual([]);
   });
 
@@ -568,6 +650,113 @@ describe('TB-4 positive & negative — ME_PAGE_SCRIPT pre-fill, URL scrub, XSS s
     expect(xss.els.startAt.value).toBe('');
     expect(xss.els.importNote.innerHTML).toBe('');
     expect(xss.els.importNote.textContent).toBe(importPrefillNoteCopy());
+  });
+
+  d1Suite('End-to-end real-D1 scheduling: ISO instants (in America/New_York), user edits, direct ISO input, and 05:30 small-hours HH:MM', () => {
+    it('saves exact UTC start_at for ISO import_at in America/New_York, clears bound ISO on edit, accepts direct ISO input, and schedules 05:30 reliably', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-08T12:00:00.000Z')); // 07:00 EST in America/New_York
+      try {
+        const env = makeWorkerEnv();
+        const member = await registerAccount(env, 'e2e-import@example.invalid');
+
+        // 1) ISO import_at = 2026-12-08T18:00:00.000Z in America/New_York (1:00 PM EST)
+        const iso1 = '2026-12-08T18:00:00.000Z';
+        const page1 = await bootMePageScript({
+          search: `?import_title=Review+AWS+IAM&import_at=${encodeURIComponent(iso1)}`,
+          timezone: 'America/New_York',
+          workerEnv: env,
+          cookie: member.cookie,
+        });
+        expect(page1.els.title.value).toBe('Review AWS IAM');
+        // Human-readable local EST display in #startAt (not raw ISO)
+        expect(page1.els.startAt.value).not.toContain('T18:00');
+        expect(page1.els.startAt.value).toMatch(/1:00\s*PM/i);
+
+        page1.els.commitForm.dispatch('submit');
+        await flushAsync();
+
+        const row1 = env.DB.sqlite
+          .prepare('SELECT title, start_at, timezone FROM commitments WHERE title = ?')
+          .get('Review AWS IAM');
+        expect(row1).toEqual({
+          title: 'Review AWS IAM',
+          start_at: '2026-12-08T18:00:00.000Z',
+          timezone: 'America/New_York',
+        });
+
+        // 2) ISO import_at = 2026-12-09T14:30:00.000Z in America/New_York (9:30 AM EST)
+        const iso2 = '2026-12-09T14:30:00.000Z';
+        const page2 = await bootMePageScript({
+          search: `?import_title=Rotate+deploy+keys&import_at=${encodeURIComponent(iso2)}`,
+          timezone: 'America/New_York',
+          workerEnv: env,
+          cookie: member.cookie,
+        });
+        expect(page2.els.startAt.value).toMatch(/9:30\s*AM/i);
+
+        page2.els.commitForm.dispatch('submit');
+        await flushAsync();
+
+        const row2 = env.DB.sqlite
+          .prepare('SELECT title, start_at FROM commitments WHERE title = ?')
+          .get('Rotate deploy keys');
+        expect(row2).toEqual({
+          title: 'Rotate deploy keys',
+          start_at: '2026-12-09T14:30:00.000Z',
+        });
+
+        // 3) User edits #startAt after ISO pre-fill -> bound ISO instant clears and edited time wins
+        const page3 = await bootMePageScript({
+          search: `?import_title=Edited+time+check&import_at=${encodeURIComponent(iso2)}`,
+          timezone: 'America/New_York',
+          workerEnv: env,
+          cookie: member.cookie,
+        });
+        page3.els.startAt.value = '3pm'; // 3:00 PM EST on 2026-12-08 = 20:00:00.000Z
+        page3.els.startAt.dispatch('input');
+        page3.els.commitForm.dispatch('submit');
+        await flushAsync();
+
+        const row3 = env.DB.sqlite
+          .prepare('SELECT start_at FROM commitments WHERE title = ?')
+          .get('Edited time check');
+        expect(row3.start_at).toBe('2026-12-08T20:00:00.000Z');
+
+        // 4) Direct ISO-8601 instant typed into #startAt -> sent as start_at instead of when_text
+        page3.els.title.value = 'Direct ISO paste';
+        page3.els.startAt.value = '2026-12-09T14:30:00Z';
+        page3.els.commitForm.dispatch('submit');
+        await flushAsync();
+
+        const row4 = env.DB.sqlite
+          .prepare('SELECT start_at FROM commitments WHERE title = ?')
+          .get('Direct ISO paste');
+        expect(row4.start_at).toBe('2026-12-09T14:30:00.000Z');
+
+        // 5) Small-hours 24h HH:MM import_at = 05:30 in America/New_York (07:00 EST now -> rolls to tomorrow 05:30 EST = 10:30Z)
+        const page5 = await bootMePageScript({
+          search: '?import_title=Early+stretching&import_at=05%3A30',
+          timezone: 'America/New_York',
+          workerEnv: env,
+          cookie: member.cookie,
+        });
+        expect(page5.els.startAt.value).toBe('5:30am');
+
+        page5.els.commitForm.dispatch('submit');
+        await flushAsync();
+
+        const row5 = env.DB.sqlite
+          .prepare('SELECT title, start_at FROM commitments WHERE title = ?')
+          .get('Early stretching');
+        expect(row5).toEqual({
+          title: 'Early stretching',
+          start_at: '2026-12-09T10:30:00.000Z',
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   d1Suite('GET /me/?import_title=...&import_at=... writes 0 rows to migrated D1', () => {
