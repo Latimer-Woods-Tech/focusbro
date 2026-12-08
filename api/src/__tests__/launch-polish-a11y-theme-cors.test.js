@@ -429,8 +429,12 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(elements.get('signin').classList.contains('hidden')).toBe(true);
   });
 
-  it('/coach/ (renderCoachPage) renders calm signed-out state with zero 401 requests when signed out', async () => {
-    const html = renderCoachPage();
+  it('live Worker /coach/ serves renderCoachPage() as its single source of truth with zero 401 requests when signed out', async () => {
+    const { default: worker } = await import('../index.js');
+    const servedRes = await worker.fetch(new Request('https://focusbro.net/coach/'), { ENV: 'production' }, {});
+    expect(servedRes.status).toBe(200);
+    const html = await servedRes.text();
+    expect(html).toBe(renderCoachPage());
     const script = extractInlineScript(html);
     const { document, elements } = makeMiniDom([
       'intro', 'signin', 'signinForm', 'email', 'password', 'signinErr',
