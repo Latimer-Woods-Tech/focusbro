@@ -612,7 +612,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         // Signed out: nothing of theirs should still buzz on this phone.
         if (r.status === 401) { lastRegisteredToken = null; return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
-        if (currentPushToken && currentPushToken !== lastRegisteredToken) { registerPushDevice(currentPushToken); }
+        syncPushRegistration();
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
           if (!list.length) return cancelOurs().then(function () { return { scheduled: 0 }; });
@@ -691,10 +691,26 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       body: JSON.stringify(tok ? { token: tok } : {})
     }).then(function (r) { return { ok: Boolean(r && r.ok) }; }, function () { return { ok: false }; });
   }
+  function syncPushRegistration() {
+    if (!PN || !isMobilePushPlatform() || typeof PN.checkPermissions !== 'function') return Promise.resolve();
+    return PN.checkPermissions().then(function (perm) {
+      if (!perm || perm.receive !== 'granted') {
+        if (currentPushToken || lastRegisteredToken) return unregisterPushDevice();
+        return;
+      }
+      if (currentPushToken && currentPushToken !== lastRegisteredToken) {
+        return registerPushDevice(currentPushToken);
+      }
+      if (!currentPushToken && typeof PN.register === 'function') {
+        return PN.register();
+      }
+    }, function () {});
+  }
   function clearDeviceState() {
-    var tasks = [cancelOurs()];
-    if (currentPushToken || lastRegisteredToken) tasks.push(unregisterPushDevice());
-    return Promise.all(tasks).then(function () {});
+    if (currentPushToken || lastRegisteredToken) {
+      unregisterPushDevice();
+    }
+    return cancelOurs();
   }
   function onPushTokenEvent(ev) {
     var detail = ev && ev.detail;
@@ -727,8 +743,9 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         url = typeof input === 'string' ? input : (input && input.url) || '';
         method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       } catch (e) {}
-      if (method === 'POST' && /\\/auth\\/logout(?:-all)?(\\/|$|\\?)/.test(url) && (currentPushToken || lastRegisteredToken)) {
-        return unregisterPushDevice().then(function () { return origFetch.apply(w, args); }, function () { return origFetch.apply(w, args); });
+      if (method === 'POST' && /\\/auth\\/logout(?:-all)?(\\/|$|\\?)/.test(url)) {
+        currentPushToken = null;
+        lastRegisteredToken = null;
       }
       var p = origFetch.apply(w, args);
       if (method !== 'GET' && /\\/api\\/commitments(\\/|$|\\?)/.test(url)) {
@@ -886,8 +903,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   }
 
   // ── Wiring ─────────────────────────────────────────────────────────────────
-  if (AppP && typeof AppP.addListener === 'function') AppP.addListener('resume', function () { later(); });
-  d.addEventListener('visibilitychange', function () { if (d.visibilityState === 'visible') later(); });
+  if (AppP && typeof AppP.addListener === 'function') AppP.addListener('resume', function () { syncPushRegistration(); later(); });
+  d.addEventListener('visibilitychange', function () { if (d.visibilityState === 'visible') { syncPushRegistration(); later(); } });
 
   // clear(): sign-out empties this phone's schedule at once (/sw-client.js forget),
   // not at the next resume's 401 — the next person on the phone gets no buzz of theirs.

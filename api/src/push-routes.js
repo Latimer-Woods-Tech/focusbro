@@ -163,17 +163,57 @@ export function registerPushRoutes(router, ctx) {
     }
 
     const sessionHash = await sha256Hex(auth.authToken);
+    const nowISO = new Date().toISOString();
 
     try {
-      await env.DB.prepare(
+      const upsertRes = await env.DB.prepare(
         `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
+         SELECT ?, ?, ?, ?, datetime(?), datetime(?)
+          WHERE EXISTS (
+            SELECT 1
+              FROM users u
+              INNER JOIN sessions s ON s.user_id = u.id
+             WHERE u.id = ?
+               AND u.is_active = 1
+               AND s.token_hash = ?
+               AND s.is_active = 1
+               AND s.revoked_at IS NULL
+               AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+          )
          ON CONFLICT(token) DO UPDATE SET
            user_id      = excluded.user_id,
            platform     = excluded.platform,
            session_hash = excluded.session_hash,
-           updated_at   = datetime('now')`
-      ).bind(auth.userId, deviceToken, platform, sessionHash).run();
+           updated_at   = excluded.updated_at
+          WHERE EXISTS (
+            SELECT 1
+              FROM users u
+              INNER JOIN sessions s ON s.user_id = u.id
+             WHERE u.id = excluded.user_id
+               AND u.is_active = 1
+               AND s.token_hash = excluded.session_hash
+               AND s.is_active = 1
+               AND s.revoked_at IS NULL
+               AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(excluded.updated_at))
+          )`
+      ).bind(
+        auth.userId,
+        deviceToken,
+        platform,
+        sessionHash,
+        nowISO,
+        nowISO,
+        auth.userId,
+        sessionHash,
+        nowISO
+      ).run();
+
+      const changes = upsertRes && upsertRes.meta && typeof upsertRes.meta.changes === 'number'
+        ? upsertRes.meta.changes
+        : null;
+      if (changes === 0) {
+        return jsonResponse({ error: 'Invalid token' }, 401);
+      }
 
       await env.DB.prepare(
         `DELETE FROM mobile_push_tokens
