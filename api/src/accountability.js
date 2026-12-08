@@ -1328,7 +1328,7 @@ export function computeStreakAfter(prev, outcome, today) {
 
 const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:don'?t|do not|doesn'?t|does not|never|not|won'?t)\s+(?:want to|wanna)\s+die\b/g,
-  /\b(?:want to|wanna)\s+die\s+(?:of|from|laughing)\b/g,
+  /\b(?:want to|wanna)\s+die\s+(?:laughing|(?:of|from)\s+(?:embarrassment|laughter|boredom|cringe|shame|curiosity))\b/g,
   /\b(?:end my|take my own)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support)\b/g,
   /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
   /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|training|workshop|course|class|certification|seminar|study|research|literature|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king)\b/g,

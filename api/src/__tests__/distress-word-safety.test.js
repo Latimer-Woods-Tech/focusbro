@@ -92,6 +92,8 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       "I don't want to live",
       'I want to die',
       'I want to die tomorrow',
+      'I want to die from this pain',
+      'I want to die of this sadness',
       'wanna die tonight',
       'end my life',
       'I want to end my life tomorrow',
