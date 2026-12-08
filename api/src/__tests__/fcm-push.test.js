@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { createSessionRecord, generateToken, hashPassword } from '../index.js';
 import { D1_SCHEMA_VERSION } from '../config.js';
+import { deleteAccount } from '../account-delete.js';
 import { confirmPasswordReset, createAuthActionToken } from '../account-recovery.js';
 import { ROW_MARGIN, makeTickBudget, runDueCheckins, runReturnNudges } from '../checkins-cron.js';
 import { scanDesignLaw } from '../design-law.js';
@@ -1615,5 +1616,109 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       }
     );
     expect(oversized404).toMatchObject({ ok: false, status: 404, gone: false, unregistered: false });
+  });
+
+  it('P1: atomic INSERT ... SELECT ... WHERE EXISTS rejects mid-flight account deletion or session revocation with 401 and writes 0 rows', async () => {
+    const env = makeEnv();
+    const victim = await createGuestSession(env);
+    const other = await createGuestSession(env);
+    const sharedToken = 'fcm_midflight_delete_conflict_token_11111111';
+
+    // Seed an existing row owned by another user to also test the ON CONFLICT(token) DO UPDATE branch!
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: other.cookie,
+          body: { platform: 'ios', token: sharedToken },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    // Intercept D1 right when INSERT INTO mobile_push_tokens is prepared (AFTER requireUser auth already passed!)
+    // and delete victim's account before the INSERT .run() executes!
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    let intercepted = false;
+    const racingEnv = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare(sql) {
+          const stmt = origPrepare(sql);
+          if (!intercepted && sql.includes('INSERT INTO mobile_push_tokens')) {
+            intercepted = true;
+            const origBind = stmt.bind.bind(stmt);
+            stmt.bind = (...args) => {
+              const bound = origBind(...args);
+              const origRun = bound.run.bind(bound);
+              bound.run = async () => {
+                await deleteAccount(env, victim.userId);
+                return origRun();
+              };
+              return bound;
+            };
+          }
+          return stmt;
+        },
+      },
+    };
+
+    // 1. Fresh token insert when account is deleted mid-request -> 401 and 0 rows for victim
+    const freshRes = await worker.fetch(
+      makeReq('POST', '/api/push/device', {
+        cookie: victim.cookie,
+        body: { platform: 'android', token: 'fcm_midflight_delete_fresh_token_222222222' },
+      }),
+      racingEnv,
+      CTX
+    );
+    expect(freshRes.status).toBe(401);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(victim.userId).n
+    ).toBe(0);
+
+    // 2. Conflict-update token when session is revoked mid-request -> 401 and existing owner untouched
+    const victim2 = await createGuestSession(env);
+    let conflictIntercepted = false;
+    const racingConflictEnv = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare(sql) {
+          const stmt = origPrepare(sql);
+          if (!conflictIntercepted && sql.includes('INSERT INTO mobile_push_tokens')) {
+            conflictIntercepted = true;
+            const origBind = stmt.bind.bind(stmt);
+            stmt.bind = (...args) => {
+              const bound = origBind(...args);
+              const origRun = bound.run.bind(bound);
+              bound.run = async () => {
+                env.DB.sqlite.prepare('DELETE FROM sessions WHERE user_id = ?').run(victim2.userId);
+                return origRun();
+              };
+              return bound;
+            };
+          }
+          return stmt;
+        },
+      },
+    };
+
+    const conflictRes = await worker.fetch(
+      makeReq('POST', '/api/push/device', {
+        cookie: victim2.cookie,
+        body: { platform: 'android', token: sharedToken },
+      }),
+      racingConflictEnv,
+      CTX
+    );
+    expect(conflictRes.status).toBe(401);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(victim2.userId).n
+    ).toBe(0);
+    expect(
+      env.DB.sqlite.prepare('SELECT user_id FROM mobile_push_tokens WHERE token = ?').get(sharedToken).user_id
+    ).toBe(other.userId);
   });
 });
