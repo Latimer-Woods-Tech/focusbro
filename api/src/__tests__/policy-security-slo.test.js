@@ -274,7 +274,9 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
           DB: {
             prepare(sql) {
               if (/DELETE FROM sessions|sessions/i.test(String(sql))) {
-                throw new Error('Retention purge failed for 4155550122 +44 20 7946 0958 private_purge_marker');
+                const purgeErr = new Error('Retention purge failed for 4155550122 +44 20 7946 0958 private_purge_marker');
+                purgeErr.name = 'CustomPurgeName_4155550133_private_purge_name_marker';
+                throw purgeErr;
               }
               return makeOkStmt();
             },
@@ -289,19 +291,34 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     const withoutDsn = makeSecondaryFailEnv('');
     await expect(worker.scheduled({}, withoutDsn.env, { waitUntil() {} })).resolves.toBeUndefined();
 
-    // Heartbeat continued on both runs and recorded the retention_purge stage failure
+    // Heartbeat continued on both runs, serialized /health maps stage_errors[].error to closed category 'Error',
+    // and zero name or message markers leak to KV, /health, or console
     for (const run of [withDsn, withoutDsn]) {
       expect(run.kvStore.size).toBeGreaterThan(0);
       const kvDump = [...run.kvStore.values()].join(' ');
       expect(kvDump).toContain('retention_purge');
       expect(kvDump).not.toContain('private_purge_marker');
+      expect(kvDump).not.toContain('private_purge_name_marker');
       expect(kvDump).not.toContain('4155550122');
+      expect(kvDump).not.toContain('4155550133');
+
+      const healthRes = await worker.fetch(new Request('https://focusbro.net/health'), run.env, { waitUntil() {} });
+      expect(healthRes.status).toBe(200);
+      const healthText = await healthRes.text();
+      expect(healthText).not.toContain('private_purge_marker');
+      expect(healthText).not.toContain('private_purge_name_marker');
+      expect(healthText).not.toContain('4155550122');
+      expect(healthText).not.toContain('4155550133');
+      const healthJson = JSON.parse(healthText);
+      expect(healthJson.cron.last_summary.stage_errors).toEqual([{ stage: 'retention_purge', error: 'Error' }]);
     }
 
     const everyConsoleArg = [...errSpy.mock.calls, ...logSpy.mock.calls].flat().map(String).join(' ');
     expect(everyConsoleArg).toContain('[cron] retention_purge failed:');
     expect(everyConsoleArg).not.toContain('private_purge_marker');
+    expect(everyConsoleArg).not.toContain('private_purge_name_marker');
     expect(everyConsoleArg).not.toContain('4155550122');
+    expect(everyConsoleArg).not.toContain('4155550133');
     expect(everyConsoleArg).not.toContain('7946 0958');
     expect(everyConsoleArg).not.toContain('Retention purge failed');
   });
@@ -358,7 +375,9 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
         KV_CACHE: { get: async () => null, put: async () => {} },
         DB: {
           prepare() {
-            throw new Error('D1 login crash 14155550166 +44 20 7946 0958 07911 654321 private_login_secret');
+            const loginErr = new Error('D1 login crash 14155550166 +44 20 7946 0958 07911 654321 private_login_secret');
+            loginErr.name = 'CustomLoginName_07911_999888_private_login_name_secret';
+            throw loginErr;
           },
         },
       };
@@ -376,7 +395,9 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(allArgs).not.toContain('7946 0958');
     expect(allArgs).not.toContain('07911 654321');
     expect(allArgs).not.toContain('654321');
+    expect(allArgs).not.toContain('999888');
     expect(allArgs).not.toContain('private_login_secret');
+    expect(allArgs).not.toContain('private_login_name_secret');
     expect(allArgs).not.toContain('alice@focusbro.net');
   });
 });
