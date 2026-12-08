@@ -5,7 +5,7 @@ import { runDueCheckins, runEscalations, runReturnNudges, SEND_LEASE_MIN, MAX_AT
 import { parseWhenReply, rependCheckin, registerAccountabilityRoutes } from '../accountability.js';
 import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms, CONSENT_VERSION, consentLanguage } from '../consent.js';
 import { signReplyTicket } from '../checkin-reply.js';
-import { deleteAccount } from '../account-delete.js';
+import { deleteAccount, registerAccountDeleteRoutes } from '../account-delete.js';
 import { bytesToB64url, b64ToBytes } from '../webpush.js';
 import { hashSmsScopeKey, isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from '../sms-gate.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
@@ -4830,6 +4830,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     ['escalation:none'],
     ['consent:grant'],
     ['checkin:snooze-reschedule'],
+    ['release:already-released'],
   ])('P2: route %s enforces drainInFlightSmsDispatches (fails closed 503 on marker read error and waits for active inflight_user marker)', async (routeKind) => {
     const secret = 's'.repeat(40);
     let lastOtp = null;
@@ -4884,6 +4885,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
           `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
            VALUES ('ci_dr_4', 'cm_dr_4', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'sent', '2026-07-06T16:00:00.000Z')`
         ).run();
+      } else if (routeKind === 'release:already-released') {
+        db.sqlite.prepare(
+          `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, timezone, recurrence, status)
+           VALUES ('cm_dr_rel', 'u1', 'Already released word', '2026-07-06T16:00:00.000Z', '2026-07-06T16:00:00.000Z', 'text', 'UTC', 'none', 'released')`
+        ).run();
       }
     };
 
@@ -4925,6 +4931,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
           }),
           envArg,
         );
+      }
+      if (routeKind === 'release:already-released') {
+        const req = new Request('https://focusbro.net/api/commitments/cm_dr_rel/release', { method: 'POST' });
+        req.params = { id: 'cm_dr_rel' };
+        return accHandlers['POST /api/commitments/:id/release'](req, envArg);
       }
       const req = new Request('https://focusbro.net/api/commitments/cm_dr_4/checkin', {
         method: 'POST',
@@ -4968,5 +4979,160 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
     const r200 = await p;
     expect(r200.status).toBe(200);
+  });
+
+  it('P1: POST /api/account/delete revokes consent before draining so zero new SMS can latch, waits for active inflight_user dispatches before returning 200, and returns retryable 503 with session intact on D1 drain read failure', async () => {
+    const secret = 's'.repeat(40);
+    const delHandlers = {};
+    let cookieClearedCount = 0;
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async (_tok, _sec, envArg) => {
+          const u = await envArg.DB.prepare(`SELECT id FROM users WHERE id = 'u1'`).first();
+          return u ? { sub: 'u1' } : null;
+        },
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res, cookieStr) => {
+          const headers = new Headers(res.headers);
+          headers.set('Set-Cookie', cookieStr);
+          return new Response(res.body, { status: res.status, headers });
+        },
+        expiredSessionCookie: () => {
+          cookieClearedCount++;
+          return '__Host-focusbro_session=; Max-Age=0; Path=/; HttpOnly; Secure';
+        },
+        scriptResponse: () => new Response(''),
+      },
+    );
+    const callDelete = (envArg) => delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      envArg,
+    );
+
+    // (a) Cron preLatch commits 'inflight_user' and stalls -> concurrent POST /api/account/delete immediately revokes contact_consent,
+    // waits for the already-authorized reminder fetch to finish BEFORE completing deletion and returning 200!
+    seedCm(db, { id: 'ci_acct_del_1', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyPreLatchCommitted;
+    const preLatchCommitted = new Promise((r) => { notifyPreLatchCommitted = r; });
+    let releasePreLatchReturn;
+    const preLatchReturnBarrier = new Promise((r) => { releasePreLatchReturn = r; });
+
+    let notifyFetchStarted;
+    const fetchStarted = new Promise((r) => { notifyFetchStarted = r; });
+    let releaseFetch;
+    const fetchBarrier = new Promise((r) => { releaseFetch = r; });
+
+    const suspendLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /INSERT INTO sms_send_counters[\s\S]*'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyPreLatchCommitted();
+          await preLatchReturnBarrier;
+        }
+        return res;
+      },
+    };
+
+    const events = [];
+    const spyDelOrder = vi.fn(async (url) => {
+      if (String(url).includes('telnyx.com')) {
+        events.push('fetch_started');
+        notifyFetchStarted();
+        await fetchBarrier;
+        events.push('fetch_finished');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyDelOrder);
+
+    const cronPromise = runDueCheckins({ DB: suspendLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    await preLatchCommitted;
+
+    let deleteDone = false;
+    const deletePromise = callDelete({ DB: db, JWT_SECRET: secret }).then((res) => {
+      deleteDone = true;
+      events.push('delete_returned');
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 45));
+    // Consent is already revoked so zero new SMS can latch, while account deletion blocks before returning 200!
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(deleteDone).toBe(false);
+    expect(cookieClearedCount).toBe(0);
+
+    releasePreLatchReturn();
+    await fetchStarted;
+    await new Promise((r) => setTimeout(r, 35));
+    expect(deleteDone).toBe(false);
+
+    releaseFetch();
+    const [, delRes200] = await Promise.all([cronPromise, deletePromise]);
+    expect(delRes200.status).toBe(200);
+    expect(await delRes200.json()).toEqual({ deleted: true });
+    expect(cookieClearedCount).toBe(1);
+    expect(events).toEqual(['fetch_started', 'fetch_finished', 'delete_returned']);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'inflight_user' AND scope_key = 'u1'`).get().n).toBe(0);
+
+    // (b) When D1 marker reads fail during the 15s window, POST /api/account/delete revokes consent, returns 503 WITHOUT expiring cookie or deleting users,
+    // and a retry once D1 recovers returns 200 { deleted: true } and wipes every trace of u1!
+    db.sqlite.exec(`
+      INSERT INTO users (id, email, password_hash, phone, phone_verified_at)
+        VALUES ('u1', 'u1@example.com', 'h', '+15557650001', '2026-07-06 00:00:00');
+      INSERT INTO contact_consent (id, user_id, channel, status, consent_text, consent_version, phone, timezone, granted_at)
+        VALUES ('cc_del_retry', 'u1', 'text', 'granted', 'ok', '2026-12-08.1', '+15557650001', 'UTC', '2026-07-06T00:00:00.000Z');
+    `);
+    const simMs = Date.now();
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:acct-del-503', 1, ?)`
+    ).run(new Date(simMs + 10_000).toISOString());
+
+    const brokenDrainDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind() { return { async first() { throw new Error('d1_del_drain_down'); } }; } };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    cookieClearedCount = 0;
+    const del503 = await callDelete({ DB: brokenDrainDb, JWT_SECRET: secret, __smsClockMs: () => simMs });
+    expect(del503.status).toBe(503);
+    expect(await del503.json()).toMatchObject({ code: 'opt_out_drain_unavailable' });
+    expect(cookieClearedCount).toBe(0);
+    // Consent is already revoked so zero new SMS can latch, while user & session stay intact for retry!
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(1);
+
+    // Clear inflight marker and retry against healthy D1 -> completes cleanly with 200 and zero residual rows!
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    const delRetry200 = await callDelete({ DB: db, JWT_SECRET: secret });
+    expect(delRetry200.status).toBe(200);
+    expect(await delRetry200.json()).toEqual({ deleted: true });
+    expect(cookieClearedCount).toBe(1);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM contact_consent WHERE user_id = 'u1'`).get().n).toBe(0);
   });
 });

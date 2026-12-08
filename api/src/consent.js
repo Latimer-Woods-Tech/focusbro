@@ -759,65 +759,91 @@ export function registerConsentRoutes(router, ctx) {
           return jsonResponse({ error: 'Unrecognized consent disclosure version — refresh the page and try again.' }, 400);
         }
       }
+      if (body.fresh_assent !== undefined && typeof body.fresh_assent !== 'boolean') {
+        return jsonResponse({ error: 'Tell me clearly whether you are turning text check-ins on.' }, 400);
+      }
+      const isPrecheckedSettingsSave = body.fresh_assent === false;
       const now = new Date().toISOString();
 
-      // Store the phone on the user and upsert the consent record in one atomic batch.
-      // A CHANGED number is unverified until a code sent to it is confirmed (FBQ-12).
-      // When body.consent_version is omitted (e.g. a pre-deploy tab showing the old
-      // scheduled-only wording), never silently upgrade to follow-up consent; preserve
-      // existing follow-up consent only when already granted on this exact phone.
-      const id = generateUUID();
-      const explicitFlag = explicitVersionProvided ? 1 : 0;
-      const updateUserStmt = env.DB.prepare(
-        `UPDATE users SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
-                phone = ?1, updated_at = datetime('now') WHERE id = ?2`,
-      ).bind(phone, auth.userId);
-      const upsertConsentStmt = env.DB.prepare(
-        `INSERT INTO contact_consent
-           (id, user_id, channel, status, consent_text, consent_version, phone,
-            quiet_start, quiet_end, timezone, granted_at, revoked_at, revoke_source, updated_at)
-         VALUES (?, ?, ?, 'granted', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
-         ON CONFLICT(user_id, channel) DO UPDATE SET
-           status = 'granted',
-           consent_text = CASE
-             WHEN ? = 0
-               AND contact_consent.status = 'granted'
-               AND contact_consent.phone IS NOT NULL
-               AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
-               AND (
-                 COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
-                 OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
-               )
-             THEN contact_consent.consent_text
-             ELSE excluded.consent_text
-           END,
-           consent_version = CASE
-             WHEN ? = 0
-               AND contact_consent.status = 'granted'
-               AND contact_consent.phone IS NOT NULL
-               AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
-               AND (
-                 COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
-                 OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
-               )
-             THEN contact_consent.consent_version
-             ELSE excluded.consent_version
-           END,
-           phone = excluded.phone,
-           quiet_start = excluded.quiet_start,
-           quiet_end = excluded.quiet_end,
-           timezone = excluded.timezone,
-           granted_at = excluded.granted_at,
-           revoked_at = NULL,
-           revoke_source = NULL,
-           updated_at = datetime('now')`
-      ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
-             quietStart, quietEnd, timezone, now, explicitFlag, explicitFlag);
-      if (typeof env.DB.batch === 'function') {
-        await env.DB.batch([updateUserStmt, upsertConsentStmt]);
+      if (isPrecheckedSettingsSave) {
+        // A pre-checked settings save (fresh_assent === false) may update quiet hours
+        // and timezone ONLY while consent is STILL actively granted on this exact phone
+        // (and already holds follow-up consent when targetVersion >= FOLLOWUP_CONSENT_MIN_VERSION).
+        // Never undo an opt-out or switch numbers from a stale pre-checked tab.
+        const followupGuardSql = targetVersion >= FOLLOWUP_CONSENT_MIN_VERSION
+          ? ` AND (COALESCE(consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(consent_text, '')) LIKE '%follow-up%')`
+          : '';
+        const upd = await env.DB.prepare(
+          `UPDATE contact_consent
+              SET quiet_start = ?, quiet_end = ?, timezone = ?, updated_at = datetime('now')
+            WHERE user_id = ? AND channel = ? AND status = 'granted'
+              AND phone IS NOT NULL AND TRIM(phone) = ?${followupGuardSql}`
+        ).bind(quietStart, quietEnd, timezone, auth.userId, channel, phone).run();
+        if (!(upd && upd.meta && upd.meta.changes > 0)) {
+          return jsonResponse({
+            error: 'Text check-ins were turned off — check the box to turn them back on.',
+            needs_fresh_assent: true,
+          }, 409);
+        }
       } else {
-        await updateUserStmt.run();
-        await upsertConsentStmt.run();
+        // Store the phone on the user and upsert the consent record in one atomic batch.
+        // A CHANGED number is unverified until a code sent to it is confirmed (FBQ-12).
+        // When body.consent_version is omitted (e.g. a pre-deploy tab showing the old
+        // scheduled-only wording), never silently upgrade to follow-up consent; preserve
+        // existing follow-up consent only when already granted on this exact phone.
+        const id = generateUUID();
+        const explicitFlag = explicitVersionProvided ? 1 : 0;
+        const updateUserStmt = env.DB.prepare(
+          `UPDATE users SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
+                  phone = ?1, updated_at = datetime('now') WHERE id = ?2`,
+        ).bind(phone, auth.userId);
+        const upsertConsentStmt = env.DB.prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone,
+              quiet_start, quiet_end, timezone, granted_at, revoked_at, revoke_source, updated_at)
+           VALUES (?, ?, ?, 'granted', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
+           ON CONFLICT(user_id, channel) DO UPDATE SET
+             status = 'granted',
+             consent_text = CASE
+               WHEN ? = 0
+                 AND contact_consent.status = 'granted'
+                 AND contact_consent.phone IS NOT NULL
+                 AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
+                 AND (
+                   COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
+                   OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
+                 )
+               THEN contact_consent.consent_text
+               ELSE excluded.consent_text
+             END,
+             consent_version = CASE
+               WHEN ? = 0
+                 AND contact_consent.status = 'granted'
+                 AND contact_consent.phone IS NOT NULL
+                 AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
+                 AND (
+                   COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
+                   OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
+                 )
+               THEN contact_consent.consent_version
+               ELSE excluded.consent_version
+             END,
+             phone = excluded.phone,
+             quiet_start = excluded.quiet_start,
+             quiet_end = excluded.quiet_end,
+             timezone = excluded.timezone,
+             granted_at = excluded.granted_at,
+             revoked_at = NULL,
+             revoke_source = NULL,
+             updated_at = datetime('now')`
+        ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
+               quietStart, quietEnd, timezone, now, explicitFlag, explicitFlag);
+        if (typeof env.DB.batch === 'function') {
+          await env.DB.batch([updateUserStmt, upsertConsentStmt]);
+        } else {
+          await updateUserStmt.run();
+          await upsertConsentStmt.run();
+        }
       }
       const savedConsent = await env.DB.prepare(
         `SELECT status, consent_version, consent_text FROM contact_consent WHERE user_id = ? AND channel = ?`

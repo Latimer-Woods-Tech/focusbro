@@ -863,6 +863,7 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
 
       // 3) User affirmatively checks #agree next to the follow-up disclosure and clicks Save -> sends consent_version: CONSENT_VERSION
       pageLegacy.els.agree.checked = true;
+      pageLegacy.els.agree.dispatch('change');
       pageLegacy.els.consentForm.dispatch('submit');
       await flushAsync();
       const postCallsAfterCheck = pageLegacy.fetchCalls.filter(
@@ -1085,6 +1086,121 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
       await flushAsync();
       expect(page500.els.ceilingMsg.className).toBe('err');
       expect(page500.els.ceiling.value).toBe('text');
+    });
+
+    it('never binds #agree to an empty #phone: checking #agree while #phone is empty unchecks on typing and blocks silent autofill submit', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'empty-phone-bind@example.invalid');
+
+      // (a) Brand-new user with empty #phone checks #agree first, then types +15550003333 -> #agree immediately unchecks!
+      const pageTyping = await bootMePageScript({
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageTyping.els.phone.value).toBe('');
+      expect(pageTyping.els.agree.checked).toBe(false);
+
+      pageTyping.els.agree.checked = true;
+      pageTyping.els.agree.dispatch('change');
+      expect(pageTyping.els.agree.checked).toBe(true);
+
+      pageTyping.els.phone.value = '+15550003333';
+      pageTyping.els.phone.dispatch('input');
+      expect(pageTyping.els.agree.checked).toBe(false);
+
+      pageTyping.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageTyping.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageTyping.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // (b) Even if silent autofill populates #phone WITHOUT firing 'input' after #agree was checked on empty #phone, submit unchecks #agree and refuses!
+      const pageSilent = await bootMePageScript({
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      pageSilent.els.agree.checked = true;
+      pageSilent.els.agree.dispatch('change');
+      pageSilent.els.phone.value = '+15550003333'; // no 'input' event
+      pageSilent.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageSilent.els.agree.checked).toBe(false);
+      expect(pageSilent.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageSilent.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // (c) Clicking #agree AFTER #phone holds +15550003333 binds to +15550003333 and submits cleanly
+      pageSilent.els.agree.checked = true;
+      pageSilent.els.agree.dispatch('change');
+      pageSilent.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageSilent.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(1);
+    });
+
+    it('prevents a stale pre-checked second tab from silently undoing an opt-out (HTTP 409 needs_fresh_assent) until #agree is freshly clicked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'two-tab-optout@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550007777', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_twotab', ?, 'text', 'granted', ?, ?, '+15550007777', 22, 7, 'America/New_York', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      // Boot Tab 1 and Tab 2 while consent is granted (#agree pre-checked in both tabs)
+      const tab1 = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      const tab2 = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(tab1.els.agree.checked).toBe(true);
+      expect(tab2.els.agree.checked).toBe(true);
+
+      // Tab 1 opts out -> D1 contact_consent.status becomes 'revoked'
+      tab1.els.consentOptOut.dispatch('click');
+      await flushAsync();
+      expect(
+        env.DB.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+
+      // Tab 2 (still showing pre-checked #agree) edits quiet hours and clicks Save WITHOUT touching #agree:
+      // sends fresh_assent: false -> server rejects with 409, D1 stays 'revoked', and Tab 2 unchecks #agree + shows #consentErr!
+      tab2.els.quietStart.value = '23';
+      tab2.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const tab2FirstPosts = tab2.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(tab2FirstPosts).toHaveLength(1);
+      expect(JSON.parse(tab2FirstPosts[0].body).fresh_assent).toBe(false);
+      expect(
+        env.DB.sqlite.prepare(`SELECT status, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'revoked', quiet_start: 22 });
+      expect(tab2.els.agree.checked).toBe(false);
+      expect(tab2.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(tab2.els.consentErr.classList.contains('hidden')).toBe(false);
+
+      // User in Tab 2 consciously re-checks #agree and clicks Save -> sends fresh_assent: true and re-grants!
+      tab2.els.agree.checked = true;
+      tab2.els.agree.dispatch('change');
+      tab2.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const tab2AllPosts = tab2.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(tab2AllPosts).toHaveLength(2);
+      expect(JSON.parse(tab2AllPosts[1].body).fresh_assent).toBe(true);
+      expect(
+        env.DB.sqlite.prepare(`SELECT status, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'granted', quiet_start: 23 });
     });
   });
 });

@@ -29,7 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
-import { hashSmsScopeKey } from './sms-gate.js';
+import { hashSmsScopeKey, drainInFlightSmsDispatches, isOptOutDrainUnavailableError } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -149,8 +149,11 @@ export function buildDeletionStatements(env, userId, tables, phones = [], smsKey
     if (step.smsScoped) {
       if (!smsKeys) continue;
       if (step.table === 'sms_send_counters') {
-        if (!smsKeys.scopeKeys.length) continue;
-        statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})`).bind(...smsKeys.scopeKeys));
+        const userIdx = smsKeys.scopeKeys.length + 1;
+        const whereSql = smsKeys.scopeKeys.length
+          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope = 'inflight_user' AND scope_key = ?${userIdx})`
+          : `scope = 'inflight_user' AND scope_key = ?1`;
+        statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE ${whereSql}`).bind(...smsKeys.scopeKeys, userId));
       } else {
         const conds = []; const args = [];
         for (const pk of smsKeys.phoneKeys) { conds.push(`(guard_key >= ?${args.length + 1} AND guard_key < ?${args.length + 2})`); args.push(`phone:${pk}:`, `phone:${pk};`); }
@@ -191,8 +194,55 @@ export async function deleteAccount(env, userId) {
     phoneKeys: await Promise.all(phones.map((v) => hashSmsScopeKey(v, env))),
     unclearKeys: checkinIds,
   };
+
+  // Stage 1: Durably revoke any granted contact_consent rows before draining so
+  // zero new cron or reply SMS preLatch can succeed while in-flight sends settle.
+  // Snapshot prior granted rows so a non-drain Stage 3 batch failure restores
+  // all-or-nothing state cleanly.
+  let priorGrantedConsent = [];
+  if (tables.has('contact_consent')) {
+    const snap = await env.DB.prepare(
+      `SELECT id, status, revoked_at, revoke_source, updated_at
+         FROM contact_consent
+        WHERE user_id = ? AND status = 'granted'`
+    ).bind(userId).all();
+    priorGrantedConsent = (snap && snap.results) || [];
+    if (priorGrantedConsent.length > 0) {
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = datetime('now'),
+                revoke_source = 'account_delete',
+                updated_at = datetime('now')
+          WHERE user_id = ? AND status = 'granted'`
+      ).bind(userId).run();
+    }
+  }
+
+  // Stage 2: Drain any already-authorized in-flight Telnyx dispatches (failing
+  // closed with 503 OptOutDrainUnavailableError while leaving contact_consent
+  // revoked and the user's session intact for a clean retry).
+  if (tables.has('sms_send_counters')) {
+    await drainInFlightSmsDispatches(env, userId);
+  }
+
+  // Stage 3: Execute the full all-or-nothing account deletion batch.
   const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
-  await env.DB.batch(statements);
+  try {
+    await env.DB.batch(statements);
+  } catch (batchErr) {
+    if (priorGrantedConsent.length > 0 && tables.has('contact_consent')) {
+      try {
+        const restoreStmts = priorGrantedConsent.map((r) => env.DB.prepare(
+          `UPDATE contact_consent
+              SET status = ?, revoked_at = ?, revoke_source = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?`
+        ).bind(r.status, r.revoked_at ?? null, r.revoke_source ?? null, r.updated_at ?? null, r.id, userId));
+        await env.DB.batch(restoreStmts);
+      } catch { /* best-effort rollback */ }
+    }
+    throw batchErr;
+  }
   const kv = env.KV_CACHE;
   if (kv && typeof kv.delete === 'function') {
     await Promise.all([`user:${userId}:latest`, `sync:upload:${userId}`, returnNudgeKey(userId)]
@@ -442,6 +492,9 @@ export function registerAccountDeleteRoutes(router, ctx) {
       await deleteAccount(env, payload.sub);
       return responseWithCookie(jsonResponse({ deleted: true }, 200), expiredSessionCookie());
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: accountDeleteCopy().error, code: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[account-delete] failed:', err && err.message);
       return jsonResponse({ error: accountDeleteCopy().error }, 500);
     }
