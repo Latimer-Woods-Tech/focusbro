@@ -2579,7 +2579,36 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var formEl = el('mrForm');
     var msgEl = el('mrMsg');
     var errEl = el('mrErr');
+    var MR_LABELS_KEY = 'fb_mr_manual_labels';
+    var unhydratedManualCount = 0;
+    var confirmReplaceUnhydrated = false;
     var lastEv = null;
+    function saveCachedManualLabels(labels) {
+      try {
+        if (!window || !window.localStorage) return;
+        if (Array.isArray(labels) && labels.length > 0) {
+          window.localStorage.setItem(MR_LABELS_KEY, JSON.stringify(labels));
+        } else {
+          window.localStorage.removeItem(MR_LABELS_KEY);
+        }
+      } catch (e) {}
+    }
+    function loadCachedManualLabels() {
+      try {
+        if (!window || !window.localStorage) return [];
+        var raw = window.localStorage.getItem(MR_LABELS_KEY);
+        if (!raw) return [];
+        var arr = JSON.parse(raw);
+        if (!Array.isArray(arr)) return [];
+        var valid = [];
+        for (var i = 0; i < arr.length && valid.length < 2; i++) {
+          var clean = printableLabel(arr[i]);
+          if (!clean) return [];
+          valid.push(clean);
+        }
+        return valid;
+      } catch (e) { return []; }
+    }
     function pad2(n) { return n < 10 ? '0' + n : String(n); }
     function fmtStatus(st) {
       if (!st || !st.on) return 'Off right now — save a routine whenever you want one.';
@@ -2651,19 +2680,51 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       }
       if (statusEl) statusEl.textContent = fmtStatus(msg);
       if (!stillSaving) {
+        if (!msg.on) {
+          unhydratedManualCount = 0;
+          confirmReplaceUnhydrated = false;
+          saveCachedManualLabels([]);
+        }
         if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
           timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
         }
-        if (todayEl && Array.isArray(msg.steps)) {
-          var hasToday = false;
+        if (Array.isArray(msg.steps)) {
+          var hasToday = false, nativeManualCount = 0;
           for (var i = 0; i < msg.steps.length; i++) {
-            if (msg.steps[i] && msg.steps[i].kind === 'today-list') { hasToday = true; break; }
+            if (msg.steps[i] && msg.steps[i].kind === 'today-list') hasToday = true;
+            if (msg.steps[i] && msg.steps[i].kind === 'manual') nativeManualCount += 1;
           }
-          todayEl.checked = hasToday;
+          if (todayEl) todayEl.checked = hasToday;
+          if (nativeManualCount === 0) {
+            unhydratedManualCount = 0;
+            confirmReplaceUnhydrated = false;
+            saveCachedManualLabels([]);
+          } else {
+            var existingManual = 0;
+            if (m1El && printableLabel(m1El.value)) existingManual += 1;
+            if (m2El && printableLabel(m2El.value)) existingManual += 1;
+            if (existingManual >= nativeManualCount) {
+              unhydratedManualCount = 0;
+              confirmReplaceUnhydrated = false;
+            } else {
+              var cached = loadCachedManualLabels();
+              if (cached.length === nativeManualCount) {
+                if (m1El) m1El.value = cached[0] || '';
+                if (m2El) m2El.value = cached[1] || '';
+                unhydratedManualCount = 0;
+                confirmReplaceUnhydrated = false;
+              } else {
+                unhydratedManualCount = nativeManualCount;
+              }
+            }
+          }
         }
       }
       if (replyOp === 'setRoutine' && !stillSaving) {
         if (matchesPendingSave(msg, replySpec)) {
+          saveCachedManualLabels((replySpec && replySpec.manualLabels) || []);
+          unhydratedManualCount = 0;
+          confirmReplaceUnhydrated = false;
           hide(errEl);
           if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
         } else {
@@ -2685,7 +2746,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (errEl) { errEl.textContent = 'Pick a wake-up time between 00:00 and 23:59.'; show(errEl); }
           return;
         }
-        var steps = [], kinds = [];
+        var steps = [], kinds = [], manualLabels = [];
         if (todayEl && todayEl.checked) { steps.push({ kind: 'today-list', label: '' }); kinds.push('today-list'); }
         var rawInputs = [m1El ? m1El.value : '', m2El ? m2El.value : ''];
         for (var i = 0; i < rawInputs.length; i++) {
@@ -2698,12 +2759,22 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           }
           steps.push({ kind: 'manual', label: clean });
           kinds.push('manual');
+          manualLabels.push(clean);
         }
         if (steps.length < 1 || steps.length > 3) {
           if (errEl) { errEl.textContent = 'Pick 1 to 3 steps for your morning routine.'; show(errEl); }
           return;
         }
-        var spec = { hour: hour, minute: minute, kinds: kinds };
+        if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && !confirmReplaceUnhydrated) {
+          confirmReplaceUnhydrated = true;
+          if (errEl) {
+            errEl.textContent = 'Your routine on this phone has custom steps not shown above — re-enter them, or save again to replace them.';
+            show(errEl);
+          }
+          return;
+        }
+        confirmReplaceUnhydrated = false;
+        var spec = { hour: hour, minute: minute, kinds: kinds, manualLabels: manualLabels };
         if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps }, spec)) {
           if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
         }

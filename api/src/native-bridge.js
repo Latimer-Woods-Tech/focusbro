@@ -189,6 +189,7 @@ export function postFocusLockMessage(win, payload) {
       hour: checked.payload.hour,
       minute: checked.payload.minute,
       kinds: checked.payload.steps.map((s) => s.kind),
+      manualLabels: checked.payload.steps.filter((s) => s.kind === 'manual').map((s) => s.label),
     }
     : null;
   pushFocusLockOp(win, { op: checked.payload.op, spec });
@@ -250,7 +251,39 @@ export function mountMorningRoutineCard(win) {
   const msgEl = byId('mrMsg');
   const errEl = byId('mrErr');
 
+  const MR_LABELS_KEY = 'fb_mr_manual_labels';
+  let unhydratedManualCount = 0;
+  let confirmReplaceUnhydrated = false;
   let lastEvent = null;
+
+  const saveCachedManualLabels = (labels) => {
+    try {
+      if (!win || !win.localStorage) return;
+      if (Array.isArray(labels) && labels.length > 0) {
+        win.localStorage.setItem(MR_LABELS_KEY, JSON.stringify(labels));
+      } else {
+        win.localStorage.removeItem(MR_LABELS_KEY);
+      }
+    } catch { /* storage unavailable */ }
+  };
+
+  const loadCachedManualLabels = () => {
+    try {
+      if (!win || !win.localStorage) return [];
+      const raw = win.localStorage.getItem(MR_LABELS_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const valid = [];
+      for (let i = 0; i < arr.length && valid.length < 2; i++) {
+        if (!isPrintableManualLabel(arr[i])) return [];
+        valid.push(arr[i].trim());
+      }
+      return valid;
+    } catch {
+      return [];
+    }
+  };
 
   const matchesPendingSave = (msg, spec) => {
     if (!msg || !spec || msg.on !== true) return false;
@@ -288,6 +321,11 @@ export function mountMorningRoutineCard(win) {
     }
     if (statusEl) statusEl.textContent = formatMorningRoutineStatus(msg);
     if (!stillSaving) {
+      if (!msg.on) {
+        unhydratedManualCount = 0;
+        confirmReplaceUnhydrated = false;
+        saveCachedManualLabels([]);
+      }
       if (
         timeEl &&
         Number.isInteger(msg.hour) &&
@@ -299,12 +337,39 @@ export function mountMorningRoutineCard(win) {
       ) {
         timeEl.value = formatWakeTime(msg.hour, msg.minute);
       }
-      if (todayEl && Array.isArray(msg.steps)) {
-        todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
+      if (Array.isArray(msg.steps)) {
+        if (todayEl) {
+          todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
+        }
+        const nativeManualCount = msg.steps.filter((s) => s && s.kind === 'manual').length;
+        if (nativeManualCount === 0) {
+          unhydratedManualCount = 0;
+          confirmReplaceUnhydrated = false;
+          saveCachedManualLabels([]);
+        } else {
+          const existingManual = [m1El, m2El].filter((el) => el && isPrintableManualLabel(el.value)).length;
+          if (existingManual >= nativeManualCount) {
+            unhydratedManualCount = 0;
+            confirmReplaceUnhydrated = false;
+          } else {
+            const cached = loadCachedManualLabels();
+            if (cached.length === nativeManualCount) {
+              if (m1El) m1El.value = cached[0] || '';
+              if (m2El) m2El.value = cached[1] || '';
+              unhydratedManualCount = 0;
+              confirmReplaceUnhydrated = false;
+            } else {
+              unhydratedManualCount = nativeManualCount;
+            }
+          }
+        }
       }
     }
     if (replyOp === 'setRoutine' && !stillSaving) {
       if (matchesPendingSave(msg, replySpec)) {
+        saveCachedManualLabels((replySpec && replySpec.manualLabels) || []);
+        unhydratedManualCount = 0;
+        confirmReplaceUnhydrated = false;
         hide(errEl);
         if (msgEl) {
           msgEl.textContent = morningRoutineSavedCopy();
@@ -340,6 +405,7 @@ export function mountMorningRoutineCard(win) {
         return;
       }
       const steps = [];
+      const manualLabels = [];
       if (todayEl && todayEl.checked) {
         steps.push({ kind: 'today-list', label: '' });
       }
@@ -353,7 +419,9 @@ export function mountMorningRoutineCard(win) {
           }
           return;
         }
-        steps.push({ kind: 'manual', label: raw.trim() });
+        const trimmed = raw.trim();
+        steps.push({ kind: 'manual', label: trimmed });
+        manualLabels.push(trimmed);
       }
       if (steps.length < 1 || steps.length > FOCUS_LOCK_MAX_STEPS) {
         if (errEl) {
@@ -362,6 +430,15 @@ export function mountMorningRoutineCard(win) {
         }
         return;
       }
+      if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && !confirmReplaceUnhydrated) {
+        confirmReplaceUnhydrated = true;
+        if (errEl) {
+          errEl.textContent = 'Your routine on this phone has custom steps not shown above — re-enter them, or save again to replace them.';
+          show(errEl);
+        }
+        return;
+      }
+      confirmReplaceUnhydrated = false;
       const res = postFocusLockMessage(win, {
         op: 'setRoutine',
         hour: parsed.hour,

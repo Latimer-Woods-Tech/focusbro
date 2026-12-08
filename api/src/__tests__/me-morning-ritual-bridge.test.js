@@ -70,7 +70,16 @@ function makeElement(id, tag = 'div', initial = {}) {
   };
 }
 
-function makeRitualDom({ withBridge = true, useAddEventListener = false } = {}) {
+function makeStorage(backing = new Map()) {
+  return {
+    getItem(k) { return backing.has(k) ? backing.get(k) : null; },
+    setItem(k, v) { backing.set(String(k), String(v)); },
+    removeItem(k) { backing.delete(String(k)); },
+    clear() { backing.clear(); },
+  };
+}
+
+function makeRitualDom({ withBridge = true, useAddEventListener = false, localStorage = makeStorage() } = {}) {
   const els = {
     morningRoutineCard: makeElement('morningRoutineCard', 'div', {
       classes: ['card', 'hidden'],
@@ -112,6 +121,7 @@ function makeRitualDom({ withBridge = true, useAddEventListener = false } = {}) 
     document: {
       getElementById(id) { return els[id] || null; },
     },
+    localStorage,
     focusLockNative,
   };
 
@@ -292,6 +302,118 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
     });
     expect(els.mrMsg.classList.contains('hidden')).toBe(false);
     expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
+  });
+
+  it('preserves existing manual steps across /me/ reloads when changing only wake time, and blocks silent deletion if localStorage was cleared', () => {
+    function runReloadPreservationScenario(mountFn) {
+      const sharedStorage = makeStorage();
+
+      // Session 1: save routine 07:15 with today-list + "Drink water"
+      const s1 = makeRitualDom({ withBridge: true, localStorage: sharedStorage });
+      mountFn(s1.win, s1.els);
+      s1.reply({ available: true, on: false });
+      s1.sent.length = 0;
+
+      s1.els.mrTime.value = '07:15';
+      s1.els.mrTodayList.checked = true;
+      s1.els.mrManual1.value = 'Drink water';
+      s1.els.mrForm.dispatch('submit');
+      s1.reply({
+        available: true,
+        on: true,
+        hour: 7,
+        minute: 15,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: false },
+        ],
+        skipped: false,
+      });
+
+      // Session 2 (reload with blank DOM inputs; native status omits manual labels):
+      // hydrates "Drink water" from device-local fb_mr_manual_labels so changing ONLY wake time keeps it!
+      const s2 = makeRitualDom({ withBridge: true, localStorage: sharedStorage });
+      mountFn(s2.win, s2.els);
+      s2.reply({
+        available: true,
+        on: true,
+        hour: 7,
+        minute: 15,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: true },
+        ],
+        skipped: false,
+      });
+      expect(s2.els.mrManual1.value).toBe('Drink water');
+      s2.sent.length = 0;
+
+      s2.els.mrTime.value = '06:45';
+      s2.els.mrForm.dispatch('submit');
+      expect(s2.sent).toHaveLength(1);
+      expect(JSON.parse(s2.sent[0])).toEqual({
+        op: 'setRoutine',
+        hour: 6,
+        minute: 45,
+        steps: [
+          { kind: 'today-list', label: '' },
+          { kind: 'manual', label: 'Drink water' },
+        ],
+      });
+
+      // Session 3 (cleared localStorage while native RoutineStore still holds 1 manual step):
+      // changing ONLY wake time with blank inputs MUST NOT silently delete the manual step!
+      const emptyStorage = makeStorage();
+      const s3 = makeRitualDom({ withBridge: true, localStorage: emptyStorage });
+      mountFn(s3.win, s3.els);
+      s3.reply({
+        available: true,
+        on: true,
+        hour: 6,
+        minute: 45,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: false },
+        ],
+        skipped: false,
+      });
+      expect(s3.els.mrManual1.value).toBe('');
+      s3.sent.length = 0;
+
+      s3.els.mrTime.value = '06:30';
+      s3.els.mrForm.dispatch('submit');
+      expect(s3.sent).toEqual([]); // blocked silent deletion!
+      expect(s3.els.mrErr.classList.contains('hidden')).toBe(false);
+
+      // Re-entering the custom step saves cleanly
+      s3.els.mrManual1.value = 'Drink water';
+      s3.els.mrForm.dispatch('submit');
+      expect(s3.sent).toHaveLength(1);
+      expect(JSON.parse(s3.sent[0]).steps).toEqual([
+        { kind: 'today-list', label: '' },
+        { kind: 'manual', label: 'Drink water' },
+      ]);
+    }
+
+    runReloadPreservationScenario((win) => mountMorningRoutineCard(win));
+
+    const html = renderMePage();
+    const pushOpSrc = extractFunction(html, 'pushFocusLockOp');
+    const shiftOpSrc = extractFunction(html, 'shiftFocusLockOp');
+    const hasPendingSrc = extractFunction(html, 'hasPendingSetRoutine');
+    const initSrc = extractFunction(html, 'initMorningRoutine');
+    runReloadPreservationScenario((win, els) => {
+      const fn = new Function(
+        'window', 'el', 'show', 'hide',
+        `${pushOpSrc}\n${shiftOpSrc}\n${hasPendingSrc}\n(${initSrc})();`,
+      );
+      fn(
+        win,
+        (id) => els[id] || null,
+        (node) => node && node.classList.remove('hidden'),
+        (node) => node && node.classList.add('hidden'),
+      );
+    });
   });
 
   it('never falsely acknowledges setRoutine on a delayed initial status reply before a setRoutine error or success (both mountMorningRoutineCard and inline /me/ script)', () => {
