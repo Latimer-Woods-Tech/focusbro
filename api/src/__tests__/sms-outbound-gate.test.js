@@ -6733,4 +6733,50 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       expect(telnyxCalls(spy), setSql).toHaveLength(0);
     }
   });
+
+  for (const field of ['granted_at', 'consent_version']) {
+    it(`P1: disclosure field ${field} blanked during metering is caught by the post-meter read, and blanked after the post-meter read is caught by the preLatch SQL (scheduled and escalation)`, async () => {
+      const blank = () => db.sqlite.exec(`UPDATE contact_consent SET ${field} = ${field === 'granted_at' ? 'NULL' : "''"} WHERE user_id = 'u1' AND channel = 'text'`);
+      const restore = () => db.sqlite.prepare(`UPDATE contact_consent SET granted_at = '2026-07-01T00:00:00Z', consent_version = ? WHERE user_id = 'u1' AND channel = 'text'`).run(CONSENT_VERSION);
+      const reseedSched = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_due', ch: 'text' }); };
+      const reseedEsc = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_esc', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' }); };
+      // Blank during reserveSmsSegments (the sms_send_counters batch), i.e. after the initial gate and before the post-meter read.
+      const duringMeterDb = () => ({
+        prepare: (sql) => { const st = db.prepare(sql); Object.defineProperty(st, '_sql', { value: sql }); const ob = st.bind.bind(st); st.bind = (...a) => { const b = ob(...a); Object.defineProperty(b, '_sql', { value: sql }); return b; }; return st; },
+        async batch(stmts) { const res = await db.batch(stmts); if (stmts.some((x) => /sms_send_counters/i.test(String((x && x._sql) || '')))) blank(); return res; },
+      });
+      // Blank right after the post-meter LEFT JOIN read, before the preLatch batch.
+      const afterPostMeterDb = () => ({
+        prepare(sql) {
+          const st = db.prepare(sql);
+          if (!/LEFT JOIN contact_consent/i.test(sql)) return st;
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async first() { const r = await b.first(); blank(); return r; } }; } };
+        },
+        batch: (stmts) => db.batch(stmts),
+      });
+      const envOn = { ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+      const out = {};
+      for (const [phase, mk] of [['during', duringMeterDb], ['preLatch', afterPostMeterDb]]) {
+        for (const kind of ['scheduled', 'escalation']) {
+          restore();
+          (kind === 'scheduled' ? reseedSched : reseedEsc)();
+          const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+          vi.stubGlobal('fetch', spy);
+          const sum = kind === 'scheduled' ? await runDueCheckins({ DB: mk(), ...envOn }, { now: DAYTIME }) : await runEscalations({ DB: mk(), ...envOn }, { now: DAYTIME });
+          expect(telnyxCalls(spy), `${phase}/${kind}`).toHaveLength(0);
+          out[`${phase}/${kind}`] = { sum, row: db.sqlite.prepare(`SELECT status, last_error, escalated_at FROM commitment_checkins`).get() };
+        }
+      }
+      // Post-meter guard: the blanked grant is classified no_consent (skipped), never merely 'superseded' by the preLatch miss.
+      for (const phase of ['during', 'preLatch']) {
+        const sched = out[`${phase}/scheduled`];
+        expect(sched.sum, `${phase}/scheduled`).toMatchObject({ skipped: 1, superseded: 0, sent: 0 });
+        expect(sched.row, `${phase}/scheduled`).toMatchObject({ status: 'skipped' });
+        expect(sched.row.last_error, `${phase}/scheduled`).toMatch(/^no_consent/);
+        const esc = out[`${phase}/escalation`];
+        expect(esc.sum, `${phase}/escalation`).toMatchObject({ skipped: 1, escalated: 0 });
+        expect(esc.row.escalated_at, `${phase}/escalation`).not.toBeNull();
+      }
+    });
+  }
 });
