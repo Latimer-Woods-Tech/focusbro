@@ -429,41 +429,71 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(elements.get('signin').classList.contains('hidden')).toBe(true);
   });
 
-  it('live Worker /coach/ serves renderCoachPage() as its single source of truth with zero 401 requests when signed out', async () => {
+  it('live Worker /coach/ serves renderCoachPage() as its single source of truth with zero 401 requests when signed out (both empty storage and expired legacy token)', async () => {
     const { default: worker } = await import('../index.js');
-    const servedRes = await worker.fetch(new Request('https://focusbro.net/coach/'), { ENV: 'production' }, {});
+    const env = {
+      BUILD_SHA: 'test',
+      JWT_SECRET: 'test-jwt-secret-32-chars-minimum-ok',
+      KV_CACHE: { get: async () => null, put: async () => {} },
+      DB: { prepare() { return { bind() { return this; }, first: async () => null, all: async () => ({ results: [] }), run: async () => ({ success: true, meta: { changes: 0 } }) }; } },
+    };
+    const servedRes = await worker.fetch(new Request('https://focusbro.net/coach/'), { ...env, ENV: 'production' }, {});
     expect(servedRes.status).toBe(200);
     const html = await servedRes.text();
     expect(html).toBe(renderCoachPage());
     const script = extractInlineScript(html);
-    const { document, elements } = makeMiniDom([
-      'intro', 'signin', 'signinForm', 'email', 'password', 'signinErr',
-      'app', 'inviteForm', 'inviteEmail', 'inviteLabel', 'inviteMsg',
-      'digest', 'roster', 'signout',
-    ]);
 
-    const calls = [];
-    const statuses = [];
-    const fakeFetch = async (url) => {
-      calls.push(url);
-      if (url === '/auth/session?probe=1') {
-        statuses.push(200);
-        return new Response(JSON.stringify({ authenticated: false }), { status: 200 });
-      }
-      statuses.push(401);
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
-    };
+    async function runCoachBoot(initialToken) {
+      const { document, elements } = makeMiniDom([
+        'intro', 'signin', 'signinForm', 'email', 'password', 'signinErr',
+        'app', 'inviteForm', 'inviteEmail', 'inviteLabel', 'inviteMsg',
+        'digest', 'roster', 'signout',
+      ]);
+      const calls = [];
+      const statuses = [];
+      let storedToken = initialToken;
+      const storage = {
+        getItem: (k) => (k === 'focusbro_token' ? storedToken : null),
+        removeItem: (k) => { if (k === 'focusbro_token') storedToken = null; },
+      };
+      const liveFetch = async (url, init = {}) => {
+        calls.push(url);
+        const res = await worker.fetch(new Request(`https://focusbro.net${url}`, init), { ...env, ENV: 'production' }, {});
+        statuses.push(res.status);
+        return res;
+      };
+      const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
+      run(document, { location: { href: '' } }, storage, {}, liveFetch);
+      await new Promise((r) => setTimeout(r, 25));
+      return { calls, statuses, elements, getStoredToken: () => storedToken };
+    }
 
-    const storage = { getItem: () => null, removeItem() {} };
-    const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
-    run(document, { location: { href: '' } }, storage, {}, fakeFetch);
+    // 1. Empty localStorage -> quiet /auth/session?probe=1 (200), zero 401s
+    const emptyBoot = await runCoachBoot(null);
+    expect(emptyBoot.statuses).not.toContain(401);
+    expect(emptyBoot.calls).toEqual(['/auth/session?probe=1']);
+    expect(emptyBoot.elements.get('signin').classList.contains('hidden')).toBe(false);
+    expect(emptyBoot.elements.get('app').classList.contains('hidden')).toBe(true);
 
-    await new Promise((r) => setTimeout(r, 20));
-    expect(statuses).not.toContain(401);
-    expect(calls).not.toContain('/api/coach/clients');
-    expect(calls).not.toContain('/auth/session');
-    expect(elements.get('signin').classList.contains('hidden')).toBe(false);
-    expect(elements.get('app').classList.contains('hidden')).toBe(true);
+    // 2. Expired/stale legacy focusbro_token in localStorage -> quiet /auth/exchange?probe=1 (200)
+    // followed by /auth/session?probe=1 (200), clearing stale token with ZERO 401s!
+    const staleBoot = await runCoachBoot('expired.legacy.jwt');
+    expect(staleBoot.statuses).not.toContain(401);
+    expect(staleBoot.calls).toEqual(['/auth/exchange?probe=1', '/auth/session?probe=1']);
+    expect(staleBoot.getStoredToken()).toBeNull();
+    expect(staleBoot.elements.get('signin').classList.contains('hidden')).toBe(false);
+    expect(staleBoot.elements.get('app').classList.contains('hidden')).toBe(true);
+
+    // 3. Direct POST /auth/exchange without ?probe=1 still returns 401 for existing API callers
+    const directExchange = await worker.fetch(
+      new Request('https://focusbro.net/auth/exchange', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer expired.legacy.jwt' },
+      }),
+      { ...env, ENV: 'production' },
+      {},
+    );
+    expect(directExchange.status).toBe(401);
   });
 
   it('live Worker routes (/health, /api/commitments, and /coach/) enforce per-request CORS without null and use ?probe=1', async () => {

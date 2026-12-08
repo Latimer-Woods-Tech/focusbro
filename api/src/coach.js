@@ -2237,27 +2237,32 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
     });
   });
 
-  function restoreCoachSession() {
-    var legacyToken = token();
-    if (legacyToken) {
-      fetch('/auth/exchange', {
-        method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + legacyToken }
-      }).then(function (response) {
-        if (!response.ok) throw new Error('Legacy exchange rejected');
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        loadRoster();
-      }).catch(function () {
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        show(el('signin'));
-      });
-      return;
-    }
+  function probeCookieSession() {
     fetch('/auth/session?probe=1', { cache: 'no-store' }).then(function (response) {
       return response && response.ok ? response.json() : { authenticated: false };
     }).then(function (sess) {
       if (sess && sess.authenticated) loadRoster(); else show(el('signin'));
     }).catch(function () { show(el('signin')); });
+  }
+
+  function restoreCoachSession() {
+    var legacyToken = token();
+    if (legacyToken) {
+      fetch('/auth/exchange?probe=1', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + legacyToken }
+      }).then(function (response) {
+        return response && response.ok ? response.json() : { success: false };
+      }).then(function (data) {
+        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+        if (data && data.success) loadRoster(); else probeCookieSession();
+      }).catch(function () {
+        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+        probeCookieSession();
+      });
+      return;
+    }
+    probeCookieSession();
   }
 
   restoreCoachSession();

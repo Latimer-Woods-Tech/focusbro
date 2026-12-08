@@ -1552,19 +1552,27 @@ router.post('/auth/logout-all', async (request, env) => {
 
 // One-time bridge from a JavaScript-readable legacy bearer to a rotated
 // HttpOnly cookie. Cookie credentials cannot call this endpoint.
+// `?probe=1` mirrors GET /auth/session?probe=1: answers a stale/expired legacy
+// token with 200 {success:false, authenticated:false} so signed-out visitors
+// carrying an old localStorage token never trigger a browser 401 console error.
 router.post('/auth/exchange', async (request, env) => {
+  const probe = new URL(request.url).searchParams.get('probe') === '1';
+  const invalid = () => jsonResponse(
+    probe ? { success: false, authenticated: false } : { error: 'Invalid token' },
+    probe ? 200 : 401
+  );
   try {
     const token = getBearerToken(request);
     if (!token) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const payload = await verifySignedToken(token, env.JWT_SECRET);
     if (!payload) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const session = await findActiveSession(env, token, payload);
     if (!session) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     const oldTokenHash = await hashSessionCredential(token);
@@ -1589,7 +1597,7 @@ router.post('/auth/exchange', async (request, env) => {
       token
     ).run();
     if (!rotation.success || rotation.meta?.changes !== 1) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     return responseWithCookie(
