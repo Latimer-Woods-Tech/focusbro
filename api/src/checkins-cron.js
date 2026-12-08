@@ -561,7 +561,7 @@ async function deliverText(env, row, message, opts = {}) {
   const readPostMeterState = () => env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
             c.status AS consent_status, c.phone AS consent_phone,
-            c.consent_version AS consent_version, c.consent_text AS consent_text,
+            c.consent_version AS consent_version, c.consent_text AS consent_text, c.granted_at AS consent_granted_at,
             c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
             EXISTS (
               SELECT 1 FROM sms_send_counters dlk
@@ -637,7 +637,7 @@ async function deliverText(env, row, message, opts = {}) {
     if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
       return { blocked: { status: 'skipped', detail: 'phone_unverified', fallbackToPush: !opts.isEscalation } };
     }
-    if (state.consent_status !== 'granted' || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
+    if (state.consent_status !== 'granted' || !state.consent_granted_at || !String(state.consent_version || '').trim() || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
       return {
         blocked: {
           status: 'skipped',
@@ -803,6 +803,7 @@ async function deliverText(env, row, message, opts = {}) {
             AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
             AND u.phone_verified_at IS NOT NULL
             AND c.status = 'granted'
+            AND c.granted_at IS NOT NULL AND COALESCE(c.consent_version, '') <> ''
             AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
             AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?

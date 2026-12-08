@@ -58,7 +58,7 @@ async function accept(env, client, linkId) {
 }
 async function firstWord(env, client) {
   env.DB.sqlite.prepare('UPDATE users SET phone = ?, phone_verified_at = CURRENT_TIMESTAMP WHERE id = ?').run('+15557654321', client.userId);
-  env.DB.sqlite.prepare("INSERT OR REPLACE INTO contact_consent (id, user_id, channel, status, phone, granted_at) VALUES ('cc-direct', ?, 'text', 'granted', '+15557654321', CURRENT_TIMESTAMP)").run(client.userId);
+  env.DB.sqlite.prepare("INSERT OR REPLACE INTO contact_consent (id, user_id, channel, status, phone, granted_at, consent_version) VALUES ('cc-direct', ?, 'text', 'granted', '+15557654321', CURRENT_TIMESTAMP, '2026-12-08.1')").run(client.userId);
   env.DB.sqlite.prepare("INSERT OR REPLACE INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES ('cm1', ?, 'start the taxes', '2026-07-06T14:00:00.000Z', 'text', 'UTC', 'active')").run(client.userId);
   const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
   vi.stubGlobal('fetch', fetchSpy);

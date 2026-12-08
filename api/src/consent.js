@@ -408,7 +408,7 @@ export async function evaluateContactGate(env, { userId, channel, nowISO, requir
   if (!CONSENT_CHANNELS.includes(channel)) return { allow: true };
 
   const row = await env.DB.prepare(
-    `SELECT status, phone, revoke_source, quiet_start, quiet_end, timezone, consent_version, consent_text
+    `SELECT status, phone, revoke_source, quiet_start, quiet_end, timezone, consent_version, consent_text, granted_at
        FROM contact_consent WHERE user_id = ? AND channel = ?`
   ).bind(userId, channel).first();
 
@@ -419,6 +419,8 @@ export async function evaluateContactGate(env, { userId, channel, nowISO, requir
       : { skip: 'opted_out' };
   }
   if (row.status !== 'granted') return { skip: 'no_consent' };
+  // A grant with no recorded disclosure (STOP tombstone promoted, hand-written row) is never sendable.
+  if (!row.granted_at || !row.consent_version) return { skip: 'no_consent' };
   if (requireFollowupDisclosure && !hasFollowupTextConsent(row)) {
     return { skip: 'no_followup_consent' };
   }
@@ -528,7 +530,7 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = ?3,
+                revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?3 THEN revoked_at ELSE ?3 END,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'
@@ -542,7 +544,7 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = ?2,
+                revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?2 THEN revoked_at ELSE ?2 END,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'
@@ -1286,6 +1288,7 @@ export function registerConsentRoutes(router, ctx) {
               AND COALESCE(revoke_source, '') != 'phone_changed'
               AND phone IS NOT NULL AND TRIM(phone) = ?2
               AND revoked_at IS NOT NULL
+              AND granted_at IS NOT NULL AND COALESCE(consent_text, '') <> '' AND COALESCE(consent_version, '') <> ''
               AND (
                 CASE
                   WHEN TRIM(revoked_at) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]*Z'
@@ -1306,7 +1309,7 @@ export function registerConsentRoutes(router, ctx) {
           return finish({ ok: true, action: 'opted_in' });
         }
         const curConsent = await env.DB.prepare(
-          `SELECT status, revoke_source, phone FROM contact_consent WHERE user_id = ? AND channel = 'text'`
+          `SELECT status, revoke_source, phone, granted_at, consent_text, consent_version FROM contact_consent WHERE user_id = ? AND channel = 'text'`
         ).bind(user.id).first();
         if (
           curConsent
@@ -1319,6 +1322,11 @@ export function registerConsentRoutes(router, ctx) {
             `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
           ).bind(user.id, startLockISO).first();
           if (!(delLocked && delLocked.locked)) {
+            // A STOP tombstone (no recorded disclosure) is never promotable by START:
+            // the person must opt in through the app, where the disclosure is shown.
+            if (!curConsent.granted_at || !String(curConsent.consent_text || '').trim() || !String(curConsent.consent_version || '').trim()) {
+              return finish({ ok: true, ignored: 'no_prior_consent' });
+            }
             return finish({ ok: true, ignored: 'start_before_revocation' });
           }
         }
@@ -1750,7 +1758,7 @@ export function registerConsentRoutes(router, ctx) {
          VALUES (?1, ?2, ?3, 'revoked', '', '', ?4, NULL, ?5, ?6, datetime('now'))
          ON CONFLICT(user_id, channel) DO UPDATE SET
            status = 'revoked',
-           revoked_at = ?5,
+           revoked_at = CASE WHEN COALESCE(contact_consent.revoked_at, '') > excluded.revoked_at THEN contact_consent.revoked_at ELSE excluded.revoked_at END,
            revoke_source = CASE
              WHEN contact_consent.revoke_source = 'phone_changed'
                OR contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = ''
@@ -1779,7 +1787,7 @@ export function registerConsentRoutes(router, ctx) {
          )
          ON CONFLICT(user_id, channel) DO UPDATE SET
            status = 'revoked',
-           revoked_at = ?4,
+           revoked_at = CASE WHEN COALESCE(contact_consent.revoked_at, '') > excluded.revoked_at THEN contact_consent.revoked_at ELSE excluded.revoked_at END,
            revoke_source = CASE
              WHEN contact_consent.revoke_source = 'phone_changed' THEN 'phone_changed'
              ELSE ?5

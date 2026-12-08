@@ -181,13 +181,13 @@ describe('evaluateContactGate (delivery gate)', () => {
   });
   it('allows granted text outside quiet hours', async () => {
     const g = await evaluateContactGate(
-      gateDB({ status: 'granted', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
+      gateDB({ status: 'granted', consent_version: 'v1', granted_at: '2026-07-01T00:00:00Z', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
       { userId: 'u', channel: 'text', nowISO: '2026-07-06T14:00:00Z' });
     expect(g).toEqual({ allow: true });
   });
   it('defers granted text inside quiet hours', async () => {
     const g = await evaluateContactGate(
-      gateDB({ status: 'granted', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
+      gateDB({ status: 'granted', consent_version: 'v1', granted_at: '2026-07-01T00:00:00Z', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
       { userId: 'u', channel: 'text', nowISO: '2026-07-06T02:00:00Z' });
     // `until` is the instant the window ends (FBQ-06): 08:00 UTC.
     expect(g).toEqual({ defer: 'quiet_hours', until: '2026-07-06T08:00:00.000Z' });

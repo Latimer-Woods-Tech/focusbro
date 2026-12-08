@@ -216,7 +216,7 @@ export async function deleteAccount(env, userId) {
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = ?1,
+                revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?1 THEN revoked_at ELSE ?1 END,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'

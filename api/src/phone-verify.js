@@ -152,7 +152,7 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       const phoneChangeRevokedAt = nextRevokedAtISO(env);
       const revokeMismatchedConsentStmt = env.DB.prepare(
         `UPDATE contact_consent
-            SET status = 'revoked', phone = NULL, revoked_at = ?3,
+            SET status = 'revoked', phone = NULL, revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?3 THEN revoked_at ELSE ?3 END,
                 revoke_source = 'phone_changed', updated_at = datetime('now')
           WHERE user_id = ?2 AND channel IN ('text', 'voice')
             AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) != ?1)`,

@@ -7,7 +7,7 @@ import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms, CONSEN
 import { signReplyTicket } from '../checkin-reply.js';
 import { deleteAccount, registerAccountDeleteRoutes } from '../account-delete.js';
 import { bytesToB64url, b64ToBytes } from '../webpush.js';
-import { hashSmsScopeKey, isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from '../sms-gate.js';
+import { nextRevokedAtISO, hashSmsScopeKey, isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from '../sms-gate.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
 
 const realSuite = DatabaseSync ? describe : describe.skip;
@@ -1066,7 +1066,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
 
     // Case 1: revoke_source = 'sms', contact_consent.phone = '+15557650001', verified user phone = '+15557650002'
     db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
-      UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = '+15557650001' WHERE user_id = 'u1' AND channel = 'text';`);
+      UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = '+15557650001', revoked_at = '2026-01-01T00:00:00.000000000Z' WHERE user_id = 'u1' AND channel = 'text';`);
     const r1 = await postInbound(envOn, 'evt_start_mismatch_sms', 'START', '+15557650002');
     expect(r1.status).toBe(200);
     expect((await r1.json()).action).not.toBe('opted_in');
@@ -1074,7 +1074,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spy)).toHaveLength(0);
 
     // Case 2: revoke_source = 'sms', contact_consent.phone IS NULL
-    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = NULL, revoked_at = '2026-01-01T00:00:00.000000000Z' WHERE user_id = 'u1' AND channel = 'text'`);
     const r2 = await postInbound(envOn, 'evt_start_null_sms', 'START', '+15557650002');
     expect(r2.status).toBe(200);
     expect((await r2.json()).action).not.toBe('opted_in');
@@ -6625,5 +6625,112 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     });
     expect(await receivedAtStartRes.json()).toEqual({ ok: true, action: 'opted_in' });
     expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('granted');
+  });
+
+  it('P1: nextRevokedAtISO tokens are fixed-width RFC 3339 UTC strings whose string order equals chronological order', () => {
+    let clock = Date.parse('2026-07-06T15:00:00.000Z');
+    const env = { __smsClockMs: () => clock };
+    const tokens = [];
+    let prev = null;
+    for (const step of [0, 0, 0, 1, 1, 999, 1000, 60_000, 3_600_000]) {
+      clock += step;
+      const t = nextRevokedAtISO(env, prev);
+      tokens.push(t);
+      prev = t;
+    }
+    for (const t of tokens) expect(t).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/);
+    expect([...tokens].sort()).toEqual(tokens);
+    expect(new Set(tokens).size).toBe(tokens.length);
+  });
+
+  it('P1: revoked_at never moves backward: a stalled older STOP cannot overwrite a newer web opt-out, so a delayed START between them stays ignored', async () => {
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      { getAuthToken: () => 'tok', verifyToken: async () => ({ sub: 'u1' }), jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }), generateUUID: () => crypto.randomUUID(), verifyInboundSignature: async () => true },
+    );
+    let simClockMs = Date.parse('2026-07-06T15:00:01.000Z');
+    const clockEnv = { ...TELNYX_BASE, JWT_SECRET: 's'.repeat(40), SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => simClockMs };
+    let release;
+    const gateOpen = new Promise((r) => { release = r; });
+    let reachedResolve;
+    const reached = new Promise((r) => { reachedResolve = r; });
+    let stalled = false;
+    const stallingDb = {
+      batch: (...a) => db.batch(...a),
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (!stalled && /INSERT INTO contact_consent/.test(sql) && /'revoked'/.test(sql)) {
+          const origRun = st.run.bind(st);
+          st.run = async () => { stalled = true; reachedResolve(); await gateOpen; return origRun(); };
+        }
+        return st;
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+    const postInbound = makeInboundPoster();
+    // Older STOP samples its token at 15:00:01 and stalls before writing.
+    const olderStop = postInbound({ DB: stallingDb, ...clockEnv }, 'evt_old_stop_stalled', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:01.000Z' });
+    await reached;
+    // A newer web opt-out commits first at 15:00:03.
+    simClockMs = Date.parse('2026-07-06T15:00:03.000Z');
+    const web = await handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: 'text' }),
+    }), { DB: db, ...clockEnv });
+    expect(web.status).toBe(200);
+    const newer = db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(newer.status).toBe('revoked');
+    expect(newer.revoked_at.startsWith('2026-07-06T15:00:03')).toBe(true);
+    release();
+    await olderStop;
+    expect(db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual(newer);
+    // Delayed START sent between the two revocations (15:00:02) must stay ignored.
+    const spyStart = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStart);
+    const r = await postInbound({ DB: db, ...clockEnv }, 'evt_start_between', 'START', '+15557650001', { occurredAt: '2026-07-06T15:00:02.000Z' });
+    expect(await r.json()).toEqual({ ok: true, ignored: 'start_before_revocation' });
+    expect(telnyxCalls(spyStart)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual(newer);
+  });
+
+  it('P1: STOP tombstone from a verified account with no prior text consent cannot be promoted by START and never sends a check-in', async () => {
+    db.sqlite.exec(`DELETE FROM contact_consent WHERE user_id = 'u1'`);
+    const postInbound = makeInboundPoster();
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+    const env = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+    await postInbound(env, 'evt_tomb_stop', 'STOP');
+    expect(db.sqlite.prepare(`SELECT status, granted_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({ status: 'revoked', granted_at: null });
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const r = await postInbound(env, 'evt_tomb_start', 'START');
+    expect(await r.json()).toEqual({ ok: true, ignored: 'no_prior_consent' });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    const row = db.sqlite.prepare(`SELECT status, granted_at, consent_text, consent_version FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(row).toEqual({ status: 'revoked', granted_at: null, consent_text: '', consent_version: '' });
+    seedCm(db, { ch: 'text' });
+    await runDueCheckins(env, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+  });
+
+  it('P1: a granted consent row without a recorded disclosure (empty text/version or no granted_at) sends ZERO SMS from cron and escalation', async () => {
+    const variants = [
+      `consent_text = '', consent_version = '', granted_at = NULL`,
+      `consent_version = '', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_version = '${CONSENT_VERSION}', granted_at = NULL`,
+    ];
+    for (const setSql of variants) {
+      db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;
+        UPDATE contact_consent SET ${setSql} WHERE user_id = 'u1' AND channel = 'text'`);
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      seedCm(db, { ch: 'text' });
+      await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+      expect(telnyxCalls(spy), setSql).toHaveLength(0);
+      expect(await evaluateContactGate({ DB: db }, { userId: 'u1', channel: 'text', nowISO: DAYTIME }), setSql).toMatchObject({ skip: 'no_consent' });
+      db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`);
+      seedCm(db, { ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+      await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+      expect(telnyxCalls(spy), setSql).toHaveLength(0);
+    }
   });
 });

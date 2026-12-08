@@ -28,9 +28,9 @@ function makeEnv({ pro = true, verified = true, ceiling = null, quiet = null } =
   for (const sql of RUNTIME_CREATES) DB.sqlite.exec(sql);
   DB.sqlite.exec(`INSERT INTO users (id, email, phone, phone_verified_at, password_hash)
                   VALUES ('u1', 'a@x.test', '${PHONE}', ${verified ? "datetime('now')" : 'NULL'}, 'x');
-                  INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, quiet_start, quiet_end)
+                  INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, quiet_start, quiet_end, granted_at)
                   VALUES ('cc1', 'u1', 'text', 'granted', '2026-12-08.1', '${PHONE}', 'America/New_York',
-                          ${quiet ? quiet[0] : 'NULL'}, ${quiet ? quiet[1] : 'NULL'})`);
+                          ${quiet ? quiet[0] : 'NULL'}, ${quiet ? quiet[1] : 'NULL'}, '2026-07-01T00:00:00Z')`);
   if (pro) DB.sqlite.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status) VALUES ('p1', 'u1', 's1', 'paid')`);
   if (ceiling) DB.sqlite.exec(`INSERT INTO escalation_prefs (user_id, ceiling) VALUES ('u1', '${ceiling}')`);
   DB.sqlite.exec(`INSERT INTO commitments (id, user_id, title, recurrence, timezone, local_time, channel, persona, status, start_at)

@@ -290,7 +290,7 @@ realSuite('check-ins by text are Pro — runDueCheckins on the real schema', () 
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'open the tax folder', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES (?, ?, ?, '2026-07-06T15:59:00.000Z', 'text', 'pending')`).run('ci-' + u, 'cm-' + u, u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at, consent_version) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z', '2026-12-08.1')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
     }
     s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'paid', 'cs_paid', 'paid', '2026-07-01T00:00:00.000Z')`);
   });
@@ -350,7 +350,7 @@ realSuite('dormant return nudges are push-only (never unsolicited SMS) — runRe
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'stretch', '2026-06-20T15:00:00.000Z', 'push', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO analytics_events (user_id, event_type, created_at) VALUES (?, 'commitment_created', '2026-06-20 15:00:00')`).run(u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-06-01T00:00:00Z')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at, consent_version) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-06-01T00:00:00Z', '2026-12-08.1')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
     }
     s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'paid', 'cs_paid', 'paid', '2026-06-01T00:00:00.000Z')`);
   });
