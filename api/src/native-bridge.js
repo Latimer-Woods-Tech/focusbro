@@ -251,39 +251,15 @@ export function mountMorningRoutineCard(win) {
   const msgEl = byId('mrMsg');
   const errEl = byId('mrErr');
 
-  const MR_LABELS_KEY = 'fb_mr_manual_labels';
   let unhydratedManualCount = 0;
-  let confirmReplaceUnhydrated = false;
+  let confirmedReplaceForCount = -1;
   let lastEvent = null;
 
-  const saveCachedManualLabels = (labels) => {
-    try {
-      if (!win || !win.localStorage) return;
-      if (Array.isArray(labels) && labels.length > 0) {
-        win.localStorage.setItem(MR_LABELS_KEY, JSON.stringify(labels));
-      } else {
-        win.localStorage.removeItem(MR_LABELS_KEY);
-      }
-    } catch { /* storage unavailable */ }
-  };
-
-  const loadCachedManualLabels = () => {
-    try {
-      if (!win || !win.localStorage) return [];
-      const raw = win.localStorage.getItem(MR_LABELS_KEY);
-      if (!raw) return [];
-      const arr = JSON.parse(raw);
-      if (!Array.isArray(arr)) return [];
-      const valid = [];
-      for (let i = 0; i < arr.length && valid.length < 2; i++) {
-        if (!isPrintableManualLabel(arr[i])) return [];
-        valid.push(arr[i].trim());
-      }
-      return valid;
-    } catch {
-      return [];
+  try {
+    if (win && win.localStorage && typeof win.localStorage.removeItem === 'function') {
+      win.localStorage.removeItem('fb_mr_manual_labels');
     }
-  };
+  } catch { /* storage unavailable */ }
 
   const matchesPendingSave = (msg, spec) => {
     if (!msg || !spec || msg.on !== true) return false;
@@ -323,8 +299,7 @@ export function mountMorningRoutineCard(win) {
     if (!stillSaving) {
       if (!msg.on) {
         unhydratedManualCount = 0;
-        confirmReplaceUnhydrated = false;
-        saveCachedManualLabels([]);
+        confirmedReplaceForCount = -1;
       }
       if (
         timeEl &&
@@ -344,32 +319,23 @@ export function mountMorningRoutineCard(win) {
         const nativeManualCount = msg.steps.filter((s) => s && s.kind === 'manual').length;
         if (nativeManualCount === 0) {
           unhydratedManualCount = 0;
-          confirmReplaceUnhydrated = false;
-          saveCachedManualLabels([]);
+          confirmedReplaceForCount = -1;
         } else {
           const existingManual = [m1El, m2El].filter((el) => el && isPrintableManualLabel(el.value)).length;
           if (existingManual >= nativeManualCount) {
             unhydratedManualCount = 0;
-            confirmReplaceUnhydrated = false;
+            confirmedReplaceForCount = -1;
           } else {
-            const cached = loadCachedManualLabels();
-            if (cached.length === nativeManualCount) {
-              if (m1El) m1El.value = cached[0] || '';
-              if (m2El) m2El.value = cached[1] || '';
-              unhydratedManualCount = 0;
-              confirmReplaceUnhydrated = false;
-            } else {
-              unhydratedManualCount = nativeManualCount;
-            }
+            unhydratedManualCount = nativeManualCount;
+            confirmedReplaceForCount = -1;
           }
         }
       }
     }
     if (replyOp === 'setRoutine' && !stillSaving) {
       if (matchesPendingSave(msg, replySpec)) {
-        saveCachedManualLabels((replySpec && replySpec.manualLabels) || []);
         unhydratedManualCount = 0;
-        confirmReplaceUnhydrated = false;
+        confirmedReplaceForCount = -1;
         hide(errEl);
         if (msgEl) {
           msgEl.textContent = morningRoutineSavedCopy();
@@ -430,15 +396,15 @@ export function mountMorningRoutineCard(win) {
         }
         return;
       }
-      if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && !confirmReplaceUnhydrated) {
-        confirmReplaceUnhydrated = true;
+      if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && confirmedReplaceForCount !== manualLabels.length) {
+        confirmedReplaceForCount = manualLabels.length;
         if (errEl) {
           errEl.textContent = 'Your routine on this phone has custom steps not shown above — re-enter them, or save again to replace them.';
           show(errEl);
         }
         return;
       }
-      confirmReplaceUnhydrated = false;
+      confirmedReplaceForCount = -1;
       const res = postFocusLockMessage(win, {
         op: 'setRoutine',
         hour: parsed.hour,

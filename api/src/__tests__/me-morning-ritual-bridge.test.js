@@ -304,19 +304,23 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
     expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
   });
 
-  it('preserves existing manual steps across /me/ reloads when changing only wake time, and blocks silent deletion if localStorage was cleared', () => {
-    function runReloadPreservationScenario(mountFn) {
-      const sharedStorage = makeStorage();
+  it('never writes manual labels to WebView localStorage (backup/transfer leak prevention), scrubs any legacy key, and blocks silent deletion across /me/ reloads', () => {
+    function runReloadAndPrivacyScenario(mountFn) {
+      const backing = new Map([['fb_mr_manual_labels', '["Legacy leaked label"]']]);
+      const sharedStorage = makeStorage(backing);
+      const setItemSpy = vi.spyOn(sharedStorage, 'setItem');
 
-      // Session 1: save routine 07:15 with today-list + "Drink water"
+      // Session 1: mount scrubs any legacy localStorage cache, and saving "Take medication"
+      // writes ZERO bytes to WebView localStorage (preventing Android cloud-backup / transfer leaks).
       const s1 = makeRitualDom({ withBridge: true, localStorage: sharedStorage });
       mountFn(s1.win, s1.els);
+      expect([...backing.entries()]).toEqual([]);
       s1.reply({ available: true, on: false });
       s1.sent.length = 0;
 
       s1.els.mrTime.value = '07:15';
       s1.els.mrTodayList.checked = true;
-      s1.els.mrManual1.value = 'Drink water';
+      s1.els.mrManual1.value = 'Take medication';
       s1.els.mrForm.dispatch('submit');
       s1.reply({
         available: true,
@@ -329,44 +333,32 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
         ],
         skipped: false,
       });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect([...backing.entries()]).toEqual([]);
 
-      // Session 2 (reload with blank DOM inputs; native status omits manual labels):
-      // hydrates "Drink water" from device-local fb_mr_manual_labels so changing ONLY wake time keeps it!
-      const s2 = makeRitualDom({ withBridge: true, localStorage: sharedStorage });
-      mountFn(s2.win, s2.els);
-      s2.reply({
-        available: true,
-        on: true,
-        hour: 7,
-        minute: 15,
-        steps: [
-          { kind: 'today-list', done: false },
-          { kind: 'manual', done: true },
-        ],
-        skipped: false,
-      });
-      expect(s2.els.mrManual1.value).toBe('Drink water');
-      s2.sent.length = 0;
-
-      s2.els.mrTime.value = '06:45';
-      s2.els.mrForm.dispatch('submit');
-      expect(s2.sent).toHaveLength(1);
-      expect(JSON.parse(s2.sent[0])).toEqual({
+      // Within the same live session, changing wake time preserves the live input cleanly.
+      s1.sent.length = 0;
+      s1.els.mrTime.value = '06:45';
+      s1.els.mrForm.dispatch('submit');
+      expect(s1.sent).toHaveLength(1);
+      expect(JSON.parse(s1.sent[0])).toEqual({
         op: 'setRoutine',
         hour: 6,
         minute: 45,
         steps: [
           { kind: 'today-list', label: '' },
-          { kind: 'manual', label: 'Drink water' },
+          { kind: 'manual', label: 'Take medication' },
         ],
       });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect([...backing.entries()]).toEqual([]);
 
-      // Session 3 (cleared localStorage while native RoutineStore still holds 1 manual step):
-      // changing ONLY wake time with blank inputs MUST NOT silently delete the manual step!
-      const emptyStorage = makeStorage();
-      const s3 = makeRitualDom({ withBridge: true, localStorage: emptyStorage });
-      mountFn(s3.win, s3.els);
-      s3.reply({
+      // Session 2 (reload with blank DOM inputs; native RoutineStore holds 2 manual steps,
+      // and status intentionally omits labels for privacy):
+      // changing ONLY wake time with blank inputs MUST NOT silently delete the manual steps!
+      const s2 = makeRitualDom({ withBridge: true, localStorage: sharedStorage });
+      mountFn(s2.win, s2.els);
+      s2.reply({
         available: true,
         on: true,
         hour: 6,
@@ -374,35 +366,47 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
         steps: [
           { kind: 'today-list', done: false },
           { kind: 'manual', done: false },
+          { kind: 'manual', done: false },
         ],
         skipped: false,
       });
-      expect(s3.els.mrManual1.value).toBe('');
-      s3.sent.length = 0;
+      expect(s2.els.mrManual1.value).toBe('');
+      s2.sent.length = 0;
 
-      s3.els.mrTime.value = '06:30';
-      s3.els.mrForm.dispatch('submit');
-      expect(s3.sent).toEqual([]); // blocked silent deletion!
-      expect(s3.els.mrErr.classList.contains('hidden')).toBe(false);
+      // Tap 1 with 0 typed steps: blocked with replace warning!
+      s2.els.mrTime.value = '06:30';
+      s2.els.mrForm.dispatch('submit');
+      expect(s2.sent).toEqual([]);
+      expect(s2.els.mrErr.classList.contains('hidden')).toBe(false);
 
-      // Re-entering the custom step saves cleanly
-      s3.els.mrManual1.value = 'Drink water';
-      s3.els.mrForm.dispatch('submit');
-      expect(s3.sent).toHaveLength(1);
-      expect(JSON.parse(s3.sent[0]).steps).toEqual([
+      // Typing 1 of 2 steps changes the step count, so Tap 2 STILL warns before dropping step 2!
+      s2.els.mrManual1.value = 'Take medication';
+      s2.els.mrForm.dispatch('submit');
+      expect(s2.sent).toEqual([]);
+      expect(s2.els.mrErr.classList.contains('hidden')).toBe(false);
+
+      // Re-entering both custom steps saves immediately without losing either step,
+      // and still writes ZERO bytes to WebView localStorage.
+      s2.els.mrManual2.value = 'Drink water';
+      s2.els.mrForm.dispatch('submit');
+      expect(s2.sent).toHaveLength(1);
+      expect(JSON.parse(s2.sent[0]).steps).toEqual([
         { kind: 'today-list', label: '' },
+        { kind: 'manual', label: 'Take medication' },
         { kind: 'manual', label: 'Drink water' },
       ]);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect([...backing.entries()]).toEqual([]);
     }
 
-    runReloadPreservationScenario((win) => mountMorningRoutineCard(win));
+    runReloadAndPrivacyScenario((win) => mountMorningRoutineCard(win));
 
     const html = renderMePage();
     const pushOpSrc = extractFunction(html, 'pushFocusLockOp');
     const shiftOpSrc = extractFunction(html, 'shiftFocusLockOp');
     const hasPendingSrc = extractFunction(html, 'hasPendingSetRoutine');
     const initSrc = extractFunction(html, 'initMorningRoutine');
-    runReloadPreservationScenario((win, els) => {
+    runReloadAndPrivacyScenario((win, els) => {
       const fn = new Function(
         'window', 'el', 'show', 'hide',
         `${pushOpSrc}\n${shiftOpSrc}\n${hasPendingSrc}\n(${initSrc})();`,

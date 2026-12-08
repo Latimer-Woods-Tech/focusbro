@@ -809,7 +809,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       <div class="actions"><button type="submit" id="mrSave">${morningRoutineSaveButtonCopy()}</button></div>
     </form>
     <p class="ok hidden" id="mrMsg" role="status"></p>
-    <p class="err hidden" id="mrErr"></p>
+    <p class="err hidden" id="mrErr" role="alert"></p>
   </div>
 
   <div class="card">
@@ -2584,36 +2584,10 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var formEl = el('mrForm');
     var msgEl = el('mrMsg');
     var errEl = el('mrErr');
-    var MR_LABELS_KEY = 'fb_mr_manual_labels';
     var unhydratedManualCount = 0;
-    var confirmReplaceUnhydrated = false;
+    var confirmedReplaceForCount = -1;
     var lastEv = null;
-    function saveCachedManualLabels(labels) {
-      try {
-        if (!window || !window.localStorage) return;
-        if (Array.isArray(labels) && labels.length > 0) {
-          window.localStorage.setItem(MR_LABELS_KEY, JSON.stringify(labels));
-        } else {
-          window.localStorage.removeItem(MR_LABELS_KEY);
-        }
-      } catch (e) {}
-    }
-    function loadCachedManualLabels() {
-      try {
-        if (!window || !window.localStorage) return [];
-        var raw = window.localStorage.getItem(MR_LABELS_KEY);
-        if (!raw) return [];
-        var arr = JSON.parse(raw);
-        if (!Array.isArray(arr)) return [];
-        var valid = [];
-        for (var i = 0; i < arr.length && valid.length < 2; i++) {
-          var clean = printableLabel(arr[i]);
-          if (!clean) return [];
-          valid.push(clean);
-        }
-        return valid;
-      } catch (e) { return []; }
-    }
+    try { if (window && window.localStorage) window.localStorage.removeItem('fb_mr_manual_labels'); } catch (e) {}
     function pad2(n) { return n < 10 ? '0' + n : String(n); }
     function fmtStatus(st) {
       if (!st || !st.on) return 'Off right now — save a routine whenever you want one.';
@@ -2687,8 +2661,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       if (!stillSaving) {
         if (!msg.on) {
           unhydratedManualCount = 0;
-          confirmReplaceUnhydrated = false;
-          saveCachedManualLabels([]);
+          confirmedReplaceForCount = -1;
         }
         if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
           timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
@@ -2702,34 +2675,25 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (todayEl) todayEl.checked = hasToday;
           if (nativeManualCount === 0) {
             unhydratedManualCount = 0;
-            confirmReplaceUnhydrated = false;
-            saveCachedManualLabels([]);
+            confirmedReplaceForCount = -1;
           } else {
             var existingManual = 0;
             if (m1El && printableLabel(m1El.value)) existingManual += 1;
             if (m2El && printableLabel(m2El.value)) existingManual += 1;
             if (existingManual >= nativeManualCount) {
               unhydratedManualCount = 0;
-              confirmReplaceUnhydrated = false;
+              confirmedReplaceForCount = -1;
             } else {
-              var cached = loadCachedManualLabels();
-              if (cached.length === nativeManualCount) {
-                if (m1El) m1El.value = cached[0] || '';
-                if (m2El) m2El.value = cached[1] || '';
-                unhydratedManualCount = 0;
-                confirmReplaceUnhydrated = false;
-              } else {
-                unhydratedManualCount = nativeManualCount;
-              }
+              unhydratedManualCount = nativeManualCount;
+              confirmedReplaceForCount = -1;
             }
           }
         }
       }
       if (replyOp === 'setRoutine' && !stillSaving) {
         if (matchesPendingSave(msg, replySpec)) {
-          saveCachedManualLabels((replySpec && replySpec.manualLabels) || []);
           unhydratedManualCount = 0;
-          confirmReplaceUnhydrated = false;
+          confirmedReplaceForCount = -1;
           hide(errEl);
           if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
         } else {
@@ -2770,16 +2734,16 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (errEl) { errEl.textContent = 'Pick 1 to 3 steps for your morning routine.'; show(errEl); }
           return;
         }
-        if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && !confirmReplaceUnhydrated) {
-          confirmReplaceUnhydrated = true;
+        if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && confirmedReplaceForCount !== manualLabels.length) {
+          confirmedReplaceForCount = manualLabels.length;
           if (errEl) {
             errEl.textContent = 'Your routine on this phone has custom steps not shown above — re-enter them, or save again to replace them.';
             show(errEl);
           }
           return;
         }
-        confirmReplaceUnhydrated = false;
-        var spec = { hour: hour, minute: minute, kinds: kinds, manualLabels: manualLabels };
+        confirmedReplaceForCount = -1;
+        var spec = { hour: hour, minute: minute, kinds: kinds };
         if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps }, spec)) {
           if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
         }
