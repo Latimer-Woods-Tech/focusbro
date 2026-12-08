@@ -150,6 +150,8 @@ describe('Android APP-LOCK1 Mechanism A contract (FB-MR-07)', () => {
     }
 
     // MainActivity registers FocusLockInstaller before super.onCreate so load() precedes page load.
+    const appGradle = readFileSync(resolve(REPO_ROOT, 'mobile/android/app/build.gradle'), 'utf8');
+    expect(appGradle).toContain('androidx.webkit:webkit:$androidxWebkitVersion');
     const mainActivityCode = stripJavaComments(readFileSync(MAIN_ACTIVITY_PATH, 'utf8'));
     const regIdx = mainActivityCode.indexOf('registerPlugin(FocusLockInstaller.class)');
     const superIdx = mainActivityCode.indexOf('super.onCreate(savedInstanceState)');
