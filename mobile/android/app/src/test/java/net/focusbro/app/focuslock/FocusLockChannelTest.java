@@ -45,7 +45,7 @@ public class FocusLockChannelTest {
     @Test
     public void webCannotDoNativeOnlyActions() throws Exception {
         RoutineStore s = new RoutineStore(new MemKv());
-        s.save(Routine.of(7, 0, java.util.Arrays.asList(new String[] {"manual", "stretch"})));
+        s.save(Routine.of(7, 0, java.util.Collections.singletonList(new String[] {"manual", "stretch"})));
         for (String op : new String[] {"completeManual", "skipToday", "disable", "", "STATUS"}) {
             JSONObject r = new JSONObject(FocusLockChannel.handle("{\"op\":\"" + op + "\",\"index\":0}", s, day, null));
             assertEquals(op, "unknown-op", r.getString("error"));
