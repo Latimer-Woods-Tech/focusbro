@@ -51,7 +51,7 @@ async function heartbeatKey(request) {
 export function presenceLine(count) {
   const others = Math.max(0, Math.floor(count) - 1);
   if (others <= 0) {
-    return 'A quiet room right now — and that’s just fine. You’ve got this, and others focus here all through the day.';
+    return 'A quiet room right now — and that’s just fine. Start your timer whenever you’re ready.';
   }
   if (others === 1) {
     return 'You and one other person are focusing right now — good company.';
@@ -60,9 +60,9 @@ export function presenceLine(count) {
 }
 
 /**
- * The convergence nudge: minutes until the next top-of-the-hour group sprint.
- * Minutes-past-the-hour are the same across almost every timezone, so this is
- * computed from UTC minutes without needing the viewer's zone.
+ * Honest top-of-the-hour (:00) clock schedule: minutes until the next hourly
+ * focus sprint. Minutes-past-the-hour are the same across almost every timezone,
+ * so this is computed from UTC minutes without implying live people are waiting.
  * @param {string} [nowISO]
  * @returns {string}
  */
@@ -70,8 +70,8 @@ export function nextSprintLine(nowISO) {
   const d = nowISO ? new Date(nowISO) : new Date();
   const min = Number.isNaN(d.getTime()) ? 0 : d.getUTCMinutes();
   const mins = min === 0 ? 60 : 60 - min;
-  if (mins === 1) return 'The next group focus sprint starts in about a minute — jump in and start together.';
-  return `The next group focus sprint starts in about ${mins} minutes — jump in and start together.`;
+  if (mins === 1) return 'Hourly focus sprints start on the hour (:00) — next one is in about a minute. Join whenever.';
+  return `Hourly focus sprints start on the hour (:00) — next one is in about ${mins} minutes. Join whenever.`;
 }
 
 /**

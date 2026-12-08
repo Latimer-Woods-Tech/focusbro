@@ -183,6 +183,26 @@ describe('check-in schedule (device sync)', () => {
     expect(b.LN.scheduled[0].isExactNotification).toBe(true);
   });
 
+  it('never echoes distress commitment text onto the public native lock screen (#461)', async () => {
+    const b = boot({
+      commitments: [
+        { id: 'c-dist', title: 'I want to die tomorrow', distress_support: true, status: 'active', next_checkin: inHours(1), recurrence: 'daily', local_time: '09:30', timezone: TZ },
+        { id: 'c-norm', title: 'Ship it', status: 'active', next_checkin: inHours(2), recurrence: 'none' },
+      ],
+    });
+    await b.win.FocusBroNative.sync();
+    expect(b.LN.scheduled.length).toBeGreaterThanOrEqual(2);
+    const distNotes = b.LN.scheduled.filter((n) => n.extra && n.extra.commitmentId === 'c-dist');
+    expect(distNotes.length).toBeGreaterThanOrEqual(1);
+    for (const n of distNotes) {
+      expect(n.title).toBe('Your check-in is ready.');
+      expect(n.body).toBe('Tap to check in.');
+      expect(JSON.stringify(n)).not.toContain('want to die');
+    }
+    const normNote = b.LN.scheduled.find((n) => n.extra && n.extra.commitmentId === 'c-norm');
+    expect(normNote.title).toBe('Ship it');
+  });
+
   it('clears every scheduled check-in when the person is signed out (401)', async () => {
     const b = boot({ status: 401 });
     b.LN.pending = [{ id: 7, extra: { fb: 'checkin' } }];

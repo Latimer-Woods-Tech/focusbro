@@ -58,6 +58,7 @@ import {
   SNOOZE_DEFAULT_MIN,
   START_HELP_MIN,
   pickPersona,
+  isDistressSignalingWord,
 } from './accountability.js';
 import { recordEvent, EVENTS } from './events.js';
 import { registerPhoneVerifyRoutes, phoneVerifyCopy, verifyCodeSms, hasVerifiedTextChannel } from './phone-verify.js';
@@ -764,7 +765,7 @@ export function registerConsentRoutes(router, ctx) {
       // not open and cannot credit twice.
       const open = await env.DB.prepare(
         `SELECT c.id AS checkin_id, c.commitment_id, c.status AS checkin_status,
-                m.recurrence, m.timezone, m.local_time, m.channel, m.persona
+                m.title, m.recurrence, m.timezone, m.local_time, m.channel, m.persona
            FROM commitment_checkins c
            JOIN commitments m ON m.id = c.commitment_id
           WHERE c.user_id = ? AND c.responded_at IS NULL
@@ -782,7 +783,8 @@ export function registerConsentRoutes(router, ctx) {
         return finish({ ok: true, action: 'no_open_checkin' });
       }
 
-      const persona = pickPersona(open.persona);
+      const isDistress = isDistressSignalingWord(open.title);
+      const persona = isDistress ? 'ally' : pickPersona(open.persona);
       const nowISO = new Date().toISOString();
       const commitment = {
         id: open.commitment_id,
@@ -831,7 +833,7 @@ export function registerConsentRoutes(router, ctx) {
           // inbound body in scope at both call sites.
           commitment, outcome: 'kept', note: keptNoteFromReply(text),
         });
-        await sendSms(env, phone, smsKeptReplyCopy({ persona, streak: result.streak.current_streak }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
+        await sendSms(env, phone, isDistress ? 'Checked in.' : smsKeptReplyCopy({ persona, streak: result.streak.current_streak }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'checkin_kept' });
       };
 

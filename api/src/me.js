@@ -2128,8 +2128,17 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
-        if (res.ok) { loadList(); }
+        var text = res.b.message || res.b.error || '';
+        var cls = 'msg ' + (res.ok ? 'ok' : 'err');
+        if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
+        if (res.ok) {
+          return Promise.resolve(loadList()).then(function () {
+            if (text) {
+              var refreshedHost = document.querySelector('[data-msg="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
+              if (refreshedHost) { refreshedHost.textContent = text; refreshedHost.className = cls; }
+            }
+          });
+        }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not set that down just now — try again.'; msgHost.className = 'msg err'; } });
   }
@@ -2162,8 +2171,17 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
-        if (res.ok) { loadList(); }
+        var text = res.b.message || res.b.error || '';
+        var cls = 'msg ' + (res.ok ? 'ok' : 'err');
+        if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
+        if (res.ok) {
+          return Promise.resolve(loadList()).then(function () {
+            if (text) {
+              var refreshedHost = document.querySelector('[data-msg="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
+              if (refreshedHost) { refreshedHost.textContent = text; refreshedHost.className = cls; }
+            }
+          });
+        }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not pause that just now — try again.'; msgHost.className = 'msg err'; } });
   }
@@ -2177,8 +2195,17 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
-        if (res.ok) { loadList(); }
+        var text = res.b.message || res.b.error || '';
+        var cls = 'msg ' + (res.ok ? 'ok' : 'err');
+        if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
+        if (res.ok) {
+          return Promise.resolve(loadList()).then(function () {
+            if (text) {
+              var refreshedHost = document.querySelector('[data-msg="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
+              if (refreshedHost) { refreshedHost.textContent = text; refreshedHost.className = cls; }
+            }
+          });
+        }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not resume that just now — try again.'; msgHost.className = 'msg err'; } });
   }
@@ -2224,8 +2251,17 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
-        if (res.ok) { loadList(); }
+        var text = res.b.message || res.b.error || '';
+        var cls = 'msg ' + (res.ok ? 'ok' : 'err');
+        if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
+        if (res.ok) {
+          return Promise.resolve(loadList()).then(function () {
+            if (text) {
+              var refreshedHost = document.querySelector('[data-msg="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
+              if (refreshedHost) { refreshedHost.textContent = text; refreshedHost.className = cls; }
+            }
+          });
+        }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not save that change just now — try again.'; msgHost.className = 'msg err'; } });
   }
