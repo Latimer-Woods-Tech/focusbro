@@ -34,7 +34,7 @@
 // ════════════════════════════════════════════════════════════
 
 import { isProUser } from './pro.js';
-import { isSmsOutboundEnabled, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from './sms-gate.js';
+import { isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from './sms-gate.js';
 
 /** How long after the escalation SMS went out a reply still answers its push check-in (FBQ-11c). */
 const ESCALATION_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -412,24 +412,22 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       ? String(text)
       : fitSingleSegmentSms(text, suffix, { normalizeTypographyIfNeeded: true });
 
-    if (!isOtp) {
-      if (opts && opts.inboundLoopGuard) {
-        const loop = await checkAndRecordReplyLoopGuard(env, {
-          phone: to,
-          checkinId: opts.checkinId || null,
-          isUnclear: Boolean(opts.isUnclear),
-          nowISO: opts.nowISO,
-        });
-        if (!loop.allowed) return false;
-      }
-      const cap = await reserveSmsSegments(env, {
-        scopeKey: (opts && opts.scopeKey) || to,
-        secondaryScopeKey: to,
-        segments: 1,
-        nowISO: opts && opts.nowISO,
+    if (!isOtp && opts && opts.inboundLoopGuard) {
+      const loop = await checkAndRecordReplyLoopGuard(env, {
+        phone: to,
+        checkinId: opts.checkinId || null,
+        isUnclear: Boolean(opts.isUnclear),
+        nowISO: opts.nowISO,
       });
-      if (!cap.allowed) return false;
+      if (!loop.allowed) return false;
     }
+    const cap = await reserveSmsSegments(env, {
+      scopeKey: (opts && opts.scopeKey) || to,
+      secondaryScopeKey: to,
+      segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1,
+      nowISO: opts && opts.nowISO,
+    });
+    if (!cap.allowed) return false;
 
     const res = await fetch('https://api.telnyx.com/v2/messages', {
       method: 'POST',
@@ -447,8 +445,8 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
 }
 
 /** Verification OTP sender used by phone-verify.js so OTP stays independent of campaign SMS gate. */
-export async function sendOtpSms(env, to, text, fromOverride) {
-  return sendSms(env, to, text, fromOverride, { bypassOutboundGate: 'otp' });
+export async function sendOtpSms(env, to, text, fromOverride, opts = {}) {
+  return sendSms(env, to, text, fromOverride, { ...opts, bypassOutboundGate: 'otp' });
 }
 
 // ── ROUTES ───────────────────────────────────────────────────

@@ -66,10 +66,21 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin', () => {
     expect(isSmsOutboundEnabled({ SMS_OUTBOUND_ENABLED: '1' })).toBe(true);
   });
 
-  it('sendOtpSms continues to work for phone verification even when SMS_OUTBOUND_ENABLED is "0"', async () => {
+  (DatabaseSync ? it : it.skip)('sendOtpSms works when SMS_OUTBOUND_ENABLED is "0" AND enforces per-phone/user + global 200/day & 2500/mo segment caps', async () => {
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
-    expect(await sendOtpSms({ ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '0' }, '+15557650001', 'FocusBro: Your code is 123456.')).toBe(true);
+    const db = makeMigratedD1();
+    const env = { ...TELNYX_BASE, DB: db, SMS_OUTBOUND_ENABLED: '0' };
+    expect(await sendOtpSms(env, '+15557650001', 'FocusBro: Your code is 123456.', undefined, { scopeKey: 'u-otp', nowISO: DAYTIME })).toBe(true);
+    expect(telnyxCalls(spy)).toHaveLength(1);
+
+    // Exhaust global daily (200/day) and monthly (2500/mo) caps: guest OTP sends must fail closed
+    db.sqlite.prepare(`UPDATE sms_send_counters SET segments = 200 WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = '2026-07-06'`).run();
+    expect(await sendOtpSms(env, '+15557650999', 'FocusBro: Your code is 654321.', undefined, { scopeKey: 'g999', nowISO: DAYTIME })).toBe(false);
+    expect(telnyxCalls(spy)).toHaveLength(1);
+    db.sqlite.prepare(`UPDATE sms_send_counters SET segments = 1 WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = '2026-07-06'`).run();
+    db.sqlite.prepare(`UPDATE sms_send_counters SET segments = 2500 WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = '2026-07'`).run();
+    expect(await sendOtpSms(env, '+15557650998', 'FocusBro: Your code is 111222.', undefined, { scopeKey: 'g998', nowISO: DAYTIME })).toBe(false);
     expect(telnyxCalls(spy)).toHaveLength(1);
   });
 });
@@ -115,17 +126,13 @@ describe('1-segment encoding-aware measurement & truncation', () => {
   });
 });
 
-realSuite('SMS_OUTBOUND_ENABLED default-off gate + Web Push fallback + STOP/HELP compliance', () => {
+realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP compliance & D1 billed-segment caps', () => {
   let db;
   beforeEach(() => {
     db = makeMigratedD1();
-    const s = db.sqlite;
-    s.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at)
-            VALUES ('u1', 'u1@example.com', 'x', '+15557650001', datetime('now'))`);
-    s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at)
-            VALUES ('pp1', 'u1', 'cs_1', 'paid', '2026-07-01T00:00:00Z')`);
-    s.exec(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at)
-            VALUES ('cc1', 'u1', 'text', 'granted', '+15557650001', 'UTC', '2026-07-01T00:00:00Z')`);
+    db.sqlite.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at) VALUES ('u1', 'u1@example.com', 'x', '+15557650001', datetime('now'));
+      INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'u1', 'cs_1', 'paid', '2026-07-01T00:00:00Z');
+      INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES ('cc1', 'u1', 'text', 'granted', '+15557650001', 'UTC', '2026-07-01T00:00:00Z');`);
   });
 
   it('cron check-in with SMS_OUTBOUND_ENABLED !== "1" makes ZERO Telnyx calls and falls back to Web Push when subscribed', async () => {
@@ -182,48 +189,28 @@ realSuite('SMS_OUTBOUND_ENABLED default-off gate + Web Push fallback + STOP/HELP
     vi.stubGlobal('fetch', spy);
     const envOff = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '0' };
 
-    // Non-STOP/HELP reply ('DONE') updates D1 to kept, returns 200, ZERO Telnyx calls
     const rKept = await postInbound(envOff, 'evt_kept', 'DONE');
     expect(rKept.status).toBe(200);
     expect(await rKept.json()).toMatchObject({ ok: true, action: 'checkin_kept' });
     expect(db.sqlite.prepare('SELECT status FROM commitment_checkins WHERE id = ?').get('ci1').status).toBe('kept');
     expect(telnyxCalls(spy)).toHaveLength(0);
 
-    // HELP while off IS allowed, <= 1 billed segment, counted in sms_send_counters
     const rHelp = await postInbound(envOff, 'evt_help', 'HELP');
     expect(rHelp.status).toBe(200);
     expect(telnyxCalls(spy)).toHaveLength(1);
-    const helpText = JSON.parse(telnyxCalls(spy)[0][1].body).text;
-    expect(measureSmsSegments(helpText).segments).toBe(1);
+    expect(measureSmsSegments(JSON.parse(telnyxCalls(spy)[0][1].body).text).segments).toBe(1);
 
-    // STOP while off IS allowed, revokes consent, <= 1 billed segment
     const rStop = await postInbound(envOff, 'evt_stop', 'STOP');
     expect(rStop.status).toBe(200);
     expect(telnyxCalls(spy)).toHaveLength(2);
-    const stopText = JSON.parse(telnyxCalls(spy)[1][1].body).text;
-    expect(measureSmsSegments(stopText).segments).toBe(1);
+    expect(measureSmsSegments(JSON.parse(telnyxCalls(spy)[1][1].body).text).segments).toBe(1);
     expect(db.sqlite.prepare('SELECT status FROM contact_consent WHERE id = ?').get('cc1').status).toBe('revoked');
 
-    // START while off updates D1 to granted, returns 200, ZERO new Telnyx calls
     const rStart = await postInbound(envOff, 'evt_start', 'START');
     expect(rStart.status).toBe(200);
     expect(await rStart.json()).toMatchObject({ ok: true, action: 'opted_in' });
     expect(db.sqlite.prepare('SELECT status FROM contact_consent WHERE id = ?').get('cc1').status).toBe('granted');
     expect(telnyxCalls(spy)).toHaveLength(2);
-  });
-});
-
-realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment caps', () => {
-  let db;
-  beforeEach(() => {
-    db = makeMigratedD1();
-    const s = db.sqlite;
-    s.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at)
-            VALUES ('u1', 'u1@example.com', 'x', '+15557650001', datetime('now'))`);
-    s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at)
-            VALUES ('pp1', 'u1', 'cs_1', 'paid', '2026-07-01T00:00:00Z')`);
-    s.exec(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at)
-            VALUES ('cc1', 'u1', 'text', 'granted', '+15557650001', 'UTC', '2026-07-01T00:00:00Z')`);
   });
 
   it('suppresses >=2nd unclear reply for the same open checkin_id and >3 replies per phone per 60m with sms_loop_guard_suppressed', async () => {
@@ -240,24 +227,14 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     const envOn = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
     const post = (id, text) => postInbound(envOn, id, text);
 
-    // 1st unclear reply on ci1 -> sends 1 SMS
-    const r1 = await post('e1', 'blargle');
-    expect(r1.status).toBe(200);
+    expect((await post('e1', 'blargle')).status).toBe(200);
     expect(telnyxCalls(spy)).toHaveLength(1);
-
-    // 2nd unclear reply on same ci1 -> suppressed! Still returns 200
-    const r2 = await post('e2', 'wibble');
-    expect(r2.status).toBe(200);
+    expect((await post('e2', 'wibble')).status).toBe(200);
     expect(telnyxCalls(spy)).toHaveLength(1);
-
-    // HELP #2 and HELP #3 within 60m -> allowed (total 3 outbound replies for this phone in 60m)
     await post('e3', 'HELP');
     await post('e4', 'HELP');
     expect(telnyxCalls(spy)).toHaveLength(3);
-
-    // 4th outbound reply within 60m -> suppressed by per-phone 60m cap (<=3)
-    const r5 = await post('e5', 'HELP');
-    expect(r5.status).toBe(200);
+    expect((await post('e5', 'HELP')).status).toBe(200);
     expect(telnyxCalls(spy)).toHaveLength(3);
 
     const allLogs = [...warnSpy.mock.calls, ...logSpy.mock.calls].flat().join(' ');
@@ -269,7 +246,6 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const env = { DB: db };
 
-    // 5/user/day cap
     for (let i = 0; i < 5; i++) {
       expect((await reserveSmsSegments(env, { scopeKey: 'u1', segments: 1, nowISO: DAYTIME })).allowed).toBe(true);
     }
@@ -277,7 +253,6 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     expect(sixth.allowed).toBe(false);
     expect(sixth.cap).toBe('user_daily');
 
-    // Next day works until 60/user/30d is hit
     db.sqlite.exec(`DELETE FROM sms_send_counters`);
     for (let d = 1; d <= 12; d++) {
       const iso = `2026-07-${String(d).padStart(2, '0')}T12:00:00.000Z`;
@@ -289,14 +264,12 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     expect(sixtyFirst.allowed).toBe(false);
     expect(sixtyFirst.cap).toBe('user_30d');
 
-    // 200/global/day cap
     db.sqlite.exec(`DELETE FROM sms_send_counters`);
     db.sqlite.exec(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07-06', 200)`);
     const gDay = await reserveSmsSegments(env, { scopeKey: 'u2', segments: 1, nowISO: DAYTIME });
     expect(gDay.allowed).toBe(false);
     expect(gDay.cap).toBe('global_daily');
 
-    // 2000/mo cap_warning and 2500/global/month cap_exhausted
     db.sqlite.exec(`DELETE FROM sms_send_counters`);
     db.sqlite.exec(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07', 1999)`);
     const at2000 = await reserveSmsSegments(env, { scopeKey: 'u2', segments: 1, nowISO: DAYTIME });
