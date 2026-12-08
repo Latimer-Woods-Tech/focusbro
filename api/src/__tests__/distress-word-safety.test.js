@@ -26,6 +26,7 @@ import {
   accountabilityCopySurface,
   registerAccountabilityRoutes,
 } from '../accountability.js';
+import { renderMePage } from '../me.js';
 import { deliverCheckin, runEscalations } from '../checkins-cron.js';
 import { makeMigratedD1 } from './helpers/real-d1.js';
 import { generateUUID } from '../middleware.js';
@@ -93,7 +94,9 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'I want to die',
       'I want to die tomorrow',
       'I want to die from this pain',
+      'I want to die because of this pain',
       'I want to die of this sadness',
+      'I want to end my life because nothing helps',
       'wanna die tonight',
       'end my life',
       'I want to end my life tomorrow',
@@ -139,6 +142,8 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'complete self-harm awareness workshop',
       'read about self-harm recovery',
       'research why people want to die',
+      'call my friend who is thinking about suicide',
+      'check on brother who is feeling suicidal',
       'write essay on suicide rates',
       'watch documentary about self-harm',
       'help a friend who is suicidal',
@@ -258,6 +263,84 @@ describe('POST /api/commitments — calm 988 support without blocking, hype, or 
       expect(body.message).not.toContain('988');
       expect(body.message).toContain(ordinary);
     }
+  });
+
+  it('POST /api/commitments/:id/edit returns calm 988 support and /me/ saveEdit(id) preserves the 988 message after loadList() refreshes the card DOM', async () => {
+    const db = makeMigratedD1();
+    const userId = 'u-safety-1';
+    await db.prepare(
+      `INSERT INTO users (id, email, password_hash, is_active) VALUES (?, 'edit@example.com', 'x', 1)`,
+    ).bind(userId).run();
+    await db.prepare(
+      `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, persona, status, timezone)
+       VALUES ('c-edit-1', ?, 'clean the kitchen', '2026-09-01T14:00:00.000Z', '2026-09-01T14:00:00.000Z', 'push', 'hype', 'active', 'UTC')`,
+    ).bind(userId).run();
+
+    const call = buildRouter(db);
+
+    // Extract the real saveEdit(id) implementation from renderMePage()
+    const meHtml = renderMePage();
+    const sig = 'function saveEdit(id)';
+    const start = meHtml.indexOf(sig);
+    expect(start).toBeGreaterThan(-1);
+    const open = meHtml.indexOf('{', start);
+    let depth = 0;
+    let end = open;
+    for (let i = open; i < meHtml.length; i++) {
+      if (meHtml[i] === '{') depth += 1;
+      else if (meHtml[i] === '}') {
+        depth -= 1;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+    const saveEditSrc = meHtml.slice(start, end);
+
+    let activeMsgNode = { textContent: '', className: 'msg' };
+    let listRefreshCount = 0;
+    const fakeForm = {
+      querySelector(sel) {
+        if (sel === '.e-title') return { value: 'I want to die because of this pain' };
+        if (sel === '.e-when') return { value: '2027-09-02T09:30' };
+        if (sel === '.e-repeat') return { value: 'none' };
+        return null;
+      },
+    };
+    const fakeDocument = {
+      querySelector(sel) {
+        if (sel.startsWith('[data-edit=')) return fakeForm;
+        if (sel.startsWith('[data-msg=')) return activeMsgNode;
+        return null;
+      },
+    };
+    // Simulate loadList() completely replacing the card DOM node (wiping the old activeMsgNode!)
+    const fakeLoadList = () => Promise.resolve().then(() => {
+      listRefreshCount += 1;
+      activeMsgNode = { textContent: '', className: 'msg' };
+    });
+    const fakeFetch = (url, init) => call(init.method, url, {
+      token: 'good',
+      body: JSON.parse(init.body),
+    });
+
+    const runSaveEdit = new Function(
+      'window', 'document', 'CSS', 'toISO', 'fetch', 'authHeaders', 'loadList',
+      `${saveEditSrc}\nreturn saveEdit('c-edit-1');`,
+    );
+    runSaveEdit(
+      {},
+      fakeDocument,
+      { escape: (s) => s },
+      (v) => `${v}:00.000Z`,
+      fakeFetch,
+      () => ({ 'Content-Type': 'application/json' }),
+      fakeLoadList,
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(listRefreshCount).toBe(1);
+    expect(activeMsgNode.textContent).toBe(`Saved. ${distressSupportCopy()}`);
+    expect(activeMsgNode.textContent).toContain('988');
+    expect(activeMsgNode.className).toBe('msg ok');
   });
 });
 
