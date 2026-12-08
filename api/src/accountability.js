@@ -1336,23 +1336,24 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:hurt|harm) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
   /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
   /\b(?:don'?t|do not)\s+want to\s+live\s+(?:in|at|near|with|under|here in|downtown|abroad|alone|on)\b/g,
+  /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|son|daughter|partner|spouse|wife|husband|coworker|colleague|neighbor|client|patient|student|teen|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:is|are|was|were|has|have|had|might\s+be|may\s+be)?\s*(?:want(?:s|ing)?\s+to\s+die|wanna\s+die|feeling\s+suicidal|suicidal|self\s?harm(?:ing)?|(?:having\s+)?thoughts?\s+of\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide)\b/g,
 ]);
 
-const DISTRESS_META_OR_THIRD_PARTY = /(?:^(?:to\s+)?(?:read|reading|research|researching|study|studying|write|writing|draft|drafting|edit|editing|review|reviewing|teach|teaching|attend|attending|watch|watching|listen|listening|summarize|outline|annotate|cite|grade|present|presenting)\b.*\b(?:about|on|why|how|into|regarding|article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|report|policy|protocol|recovery|prevention|rates?|statistics|people|patients|clients|students|teens|youth)\b|\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|son|daughter|partner|spouse|wife|husband|coworker|colleague|neighbor|client|patient|student|teen|someone|anyone|person|people|they|he|she)\s+(?:who|that|is|are|was|were)\b)/;
+const DISTRESS_META_TASK_PREFIX = /^(?:to\s+)?(?:read|reading|research|researching|study|studying|write|writing|draft|drafting|edit|editing|review|reviewing|teach|teaching|attend|attending|watch|watching|listen|listening|summarize|outline|annotate|cite|grade|present|presenting)\b.*\b(?:about|on|why|how|into|regarding|article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|report|policy|protocol|recovery|prevention|rates?|statistics|people|patients|clients|students|teens|youth)\b/;
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
-  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
-  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still|so))?\s+)(?:want to|wanna) die\b/,
-  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:don'?t|do not) want to (?:live|be alive)\b/,
-  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:don'?t|do not) want to be here(?: anymore| any more| like this)?$/,
-  /(?:^|\b(?:i|i'?m|im|just|going to|gonna|about to|want to|wanna|need to|ready to|plan to|planning to|might)\s+)(?:end my|take my own) life\b/,
-  /(?:^|\b(?:i|i'?m|im|just|going to|gonna|about to|want to|wanna|need to|ready to)\s+)(?:want to\s+|wanna\s+)?end it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week|because\b))/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
+  /\b(?:want to|wanna) die\b/,
+  /\b(?:don'?t|do not) want to (?:live|be alive)\b/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not) want to be here(?: anymore| any more| like this)?$/,
+  /\b(?:end my|take my own) life\b/,
+  /\bend it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week|because\b))/,
   /\bkill myself\b/,
   /\b(?:hurt|harm) myself\b/,
-  /(?:^|\b(?:i|i'?m|im|i am|i feel|i'?ve|ive)\s+(?:been\s+|so\s+|still\s+|just\s+|really\s+|feeling\s+|want to\s+|wanna\s+|going to\s+|gonna\s+)?|^(?:feel|feeling|stop|don'?t|do not|not|urge to|urges? to|want to|wanna|going to|gonna|thinking (?:about|of)|thoughts? of)\s+)(?:suicidal|self\s?harm(?:ing)?)\b/,
-  /(?:^(?:suicide|(?:commit|committing|contemplating|considering|attempt|attempting|thoughts? of|thinking (?:about|of)|plan(?:ning)?(?:\s+to\s+commit)?)\s+suicide)\b|\b(?:i|i'?m|im|i am|i'?ve|ive|i have)\s+(?:been\s+|still\s+|just\s+|want to\s+|wanna\s+|going to\s+|gonna\s+|might\s+)?(?:commit|committing|contemplating|considering|attempt|attempting|having thoughts? of|thoughts? of|thinking (?:about|of)|plan(?:ning)?(?:\s+to\s+commit)?)\s+suicide\b)/,
-  /(?:^|\b(?:i have|i'?ve got|ive got|there'?s|there is)\s+)no reason to live\b/,
-  /(?:^|\b(?:i'?m|im|i am|i'?d be|id be|i would be)\s+)better off dead\b/,
+  /\b(?:suicidal|self\s?harm(?:ing)?)\b/,
+  /(?:^suicide$|\b(?:commit|committing|committed|contemplating|considering|attempt|attempting|thoughts? of|thinking (?:about|of)|plan(?:ning)?(?:\s+to\s+commit)?)\s+suicide\b)/,
+  /\bno reason to live\b/,
+  /\bbetter off dead\b/,
 ]);
 
 const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
@@ -1378,7 +1379,7 @@ export function isDistressSignalingWord(title) {
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
     if (!norm) continue;
-    if (DISTRESS_META_OR_THIRD_PARTY.test(norm)) continue;
+    if (DISTRESS_META_TASK_PREFIX.test(norm)) continue;
     for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
       norm = norm.replace(ex, ' ');
     }
