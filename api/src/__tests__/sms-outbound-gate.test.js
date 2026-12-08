@@ -1717,13 +1717,34 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spyAbort)).toHaveLength(0);
   });
 
-  it('P1: never sends scheduled or escalation SMS for a commitment released after scan or during reserveSmsSegments', async () => {
+  it('P1: never sends scheduled or escalation SMS for a commitment released before claim, during reserveSmsSegments, or between post-meter SELECT and pre-fetch latch', async () => {
     const keys = await realPushKeys();
     db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps_rel', 'u1', 'https://fcm.googleapis.com/fcm/send/sub_rel', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
 
-    // (a1) Release commitment right AFTER runEscalations scan query (before escalation claim UPDATE) -> 0 escalation SMS
+    const wrapCountMeter = (innerDb, counterRef) => ({
+      prepare(sql) {
+        const stmt = innerDb.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          counterRef.calls++;
+        }
+        return innerDb.batch(stmts);
+      },
+    });
+
+    // (a1) Pre-claim escalation release: release right AFTER runEscalations scan query -> claim EXISTS blocks BEFORE metering!
     seedCm(db, { id: 'ci_esc_rel_scan', ch: 'push', status: 'sent', start: '2026-07-06T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
-    const releaseAfterEscScanDb = {
+    const meterEscPreClaim = { calls: 0 };
+    const releaseAfterEscScanDb = wrapCountMeter({
       prepare(sql) {
         const stmt = db.prepare(sql);
         if (/FROM commitment_checkins c[\s\S]*escalated_at IS NULL/i.test(sql)) {
@@ -1744,18 +1765,59 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
         return stmt;
       },
       batch: (stmts) => db.batch(stmts),
-    };
+    }, meterEscPreClaim);
     const spyEsc1 = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spyEsc1);
     const sEsc1 = await runEscalations({ DB: releaseAfterEscScanDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterEscPreClaim.calls).toBe(0);
+    expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_esc_rel_scan'`).get().escalated_at).toBeNull();
     expect(telnyxCalls(spyEsc1)).toHaveLength(0);
     expect(sEsc1.escalated).toBe(0);
 
-    // (a2) Release commitment AFTER escalation claim UPDATE — during reserveSmsSegments inside deliverText -> 0 escalation SMS
-    db.sqlite.exec(`UPDATE commitments SET status = 'active' WHERE id = 'cm1';
+    // (a2) Pre-claim scheduled release: release right AFTER runDueCheckins scan query -> claim EXISTS blocks BEFORE metering!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE commitments SET status = 'active' WHERE id = 'cm1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_due_rel_scan', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    const meterDuePreClaim = { calls: 0 };
+    const releaseAfterDueScanDb = wrapCountMeter({
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM commitment_checkins c[\s\S]*WHERE c\.status = 'pending'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const res = await bound.all();
+                  db.sqlite.exec(`UPDATE commitments SET status = 'released' WHERE id = 'cm1'`);
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    }, meterDuePreClaim);
+    const spyDue1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyDue1);
+    const sDue1 = await runDueCheckins({ DB: releaseAfterDueScanDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterDuePreClaim.calls).toBe(0);
+    expect(db.sqlite.prepare(`SELECT status, lease_until FROM commitment_checkins WHERE id = 'ci_due_rel_scan'`).get()).toEqual({
+      status: 'pending', lease_until: null,
+    });
+    expect(telnyxCalls(spyDue1)).toHaveLength(0);
+    expect(sDue1.sent).toBe(0);
+
+    // (b1) During-metering escalation release -> post-meter SELECT blocks with 0 escalation SMS
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE commitments SET status = 'active' WHERE id = 'cm1';
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
-        VALUES ('ci_esc_rel_meter', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');
-      UPDATE commitment_checkins SET escalated_at = '2026-07-06T15:45:00.000Z' WHERE id = 'ci_esc_rel_scan';`);
+        VALUES ('ci_esc_rel_meter', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    let meterCallsDuring = 0;
     const releaseDuringMeterDb = {
       prepare(sql) {
         const stmt = db.prepare(sql);
@@ -1771,6 +1833,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       async batch(stmts) {
         const res = await db.batch(stmts);
         if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          meterCallsDuring++;
           db.sqlite.exec(`UPDATE commitments SET status = 'released' WHERE id = 'cm1'`);
         }
         return res;
@@ -1779,18 +1842,345 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const spyEsc2 = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spyEsc2);
     const sEsc2 = await runEscalations({ DB: releaseDuringMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterCallsDuring).toBe(1);
     expect(telnyxCalls(spyEsc2)).toHaveLength(0);
     expect(sEsc2.escalated).toBe(0);
 
-    // (b) Release commitment during reserveSmsSegments on a due scheduled check-in -> 0 scheduled SMS AND 0 fallback Push calls!
-    db.sqlite.exec(`UPDATE commitments SET status = 'active' WHERE id = 'cm1';
+    // (b2) During-metering scheduled release -> post-meter SELECT blocks with 0 scheduled SMS AND 0 fallback Push!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE commitments SET status = 'active' WHERE id = 'cm1';
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
         VALUES ('ci_due_rel_meter', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
-    const spyDue = vi.fn(async () => ({ ok: true, status: 201 }));
-    vi.stubGlobal('fetch', spyDue);
-    const sDue = await runDueCheckins({ DB: releaseDuringMeterDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
-    expect(telnyxCalls(spyDue)).toHaveLength(0);
-    expect(spyDue).not.toHaveBeenCalled();
-    expect(sDue.sent).toBe(0);
+    const spyDue2 = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spyDue2);
+    const sDue2 = await runDueCheckins({ DB: releaseDuringMeterDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterCallsDuring).toBe(2);
+    expect(telnyxCalls(spyDue2)).toHaveLength(0);
+    expect(spyDue2).not.toHaveBeenCalled();
+    expect(sDue2.sent).toBe(0);
+
+    // (c) Between post-meter SELECT and pre-fetch latch UPDATE: inject commitment release right after LEFT JOIN contact_consent SELECT on BOTH scheduled and escalation!
+    const makeReleaseAfterPostMeterSelectDb = () => {
+      let released = false;
+      return {
+        didRelease: () => released,
+        db: {
+          prepare(sql) {
+            const stmt = db.prepare(sql);
+            if (/LEFT JOIN contact_consent/i.test(sql)) {
+              return {
+                bind(...args) {
+                  const bound = stmt.bind(...args);
+                  return {
+                    ...bound,
+                    async first() {
+                      const res = await bound.first();
+                      if (!released) {
+                        released = true;
+                        db.sqlite.exec(`UPDATE commitments SET status = 'released' WHERE id = 'cm1'`);
+                      }
+                      return res;
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          },
+          batch: (stmts) => db.batch(stmts),
+        },
+      };
+    };
+
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE commitments SET status = 'active' WHERE id = 'cm1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_due_rel_postselect', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    const relDueLatch = makeReleaseAfterPostMeterSelectDb();
+    const spyDue3 = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spyDue3);
+    const sDue3 = await runDueCheckins({ DB: relDueLatch.db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(relDueLatch.didRelease()).toBe(true);
+    expect(telnyxCalls(spyDue3)).toHaveLength(0);
+    expect(spyDue3).not.toHaveBeenCalled();
+    expect(sDue3.sent).toBe(0);
+
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE commitments SET status = 'active' WHERE id = 'cm1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_esc_rel_postselect', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const relEscLatch = makeReleaseAfterPostMeterSelectDb();
+    const spyEsc3 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc3);
+    const sEsc3 = await runEscalations({ DB: relEscLatch.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(relEscLatch.didRelease()).toBe(true);
+    expect(telnyxCalls(spyEsc3)).toHaveLength(0);
+    expect(sEsc3.escalated).toBe(0);
+  });
+
+  it('P1: folds verified phone, granted consent, and pinned quiet hours into pre-fetch latch AND synchronously re-checks clock after latch await', async () => {
+    // (a) STOP commits AFTER post-meter SELECT while pre-fetch latch awaits D1 -> 0 Telnyx calls on BOTH scheduled check-in and escalation!
+    const makeMutateAfterPostMeterSelectDb = (mutateFn) => {
+      let fired = false;
+      return {
+        didFire: () => fired,
+        db: {
+          prepare(sql) {
+            const stmt = db.prepare(sql);
+            if (/LEFT JOIN contact_consent/i.test(sql)) {
+              return {
+                bind(...args) {
+                  const bound = stmt.bind(...args);
+                  return {
+                    ...bound,
+                    async first() {
+                      const res = await bound.first();
+                      if (!fired) {
+                        fired = true;
+                        mutateFn();
+                      }
+                      return res;
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          },
+          batch: (stmts) => db.batch(stmts),
+        },
+      };
+    };
+
+    seedCm(db, { id: 'ci_stop_before_latch', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const stopSched = makeMutateAfterPostMeterSelectDb(() => {
+      db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = CURRENT_TIMESTAMP WHERE user_id = 'u1' AND channel = 'text'`);
+    });
+    const spyStopSched = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStopSched);
+    const sStopSched = await runDueCheckins({ DB: stopSched.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(stopSched.didFire()).toBe(true);
+    expect(telnyxCalls(spyStopSched)).toHaveLength(0);
+    expect(sStopSched.sent).toBe(0);
+
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_esc_stop_before_latch', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const stopEsc = makeMutateAfterPostMeterSelectDb(() => {
+      db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = CURRENT_TIMESTAMP WHERE user_id = 'u1' AND channel = 'text'`);
+    });
+    const spyStopEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStopEsc);
+    const sStopEsc = await runEscalations({ DB: stopEsc.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(stopEsc.didFire()).toBe(true);
+    expect(telnyxCalls(spyStopEsc)).toHaveLength(0);
+    expect(sStopEsc.escalated).toBe(0);
+
+    // (b) Quiet hours mutated AFTER post-meter SELECT before pre-fetch latch -> pinned quiet_start/quiet_end EXISTS rejects and defers with 0 Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', quiet_start = NULL, quiet_end = NULL, timezone = 'UTC', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_quiet_mut_before_latch', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    const quietMut = makeMutateAfterPostMeterSelectDb(() => {
+      db.sqlite.exec(`UPDATE contact_consent SET quiet_start = 15, quiet_end = 20, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text'`);
+    });
+    const spyQuietMut = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyQuietMut);
+    const sQuietMut = await runDueCheckins({ DB: quietMut.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(quietMut.didFire()).toBe(true);
+    expect(telnyxCalls(spyQuietMut)).toHaveLength(0);
+    expect(sQuietMut).toMatchObject({ sent: 0, deferred: 1 });
+
+    // (c) Wall clock crosses 21:00 night boundary (and quiet_start) DURING the pre-fetch latch UPDATE await -> synchronous post-latch clock check defers with 0 Telnyx calls!
+    const preNightNow = '2026-07-06T20:59:58.000Z';
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', quiet_start = NULL, quiet_end = NULL, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_clock_cross_during_latch', 'cm1', 'u1', '2026-07-06T20:55:00.000Z', 'text', 'pending');`);
+    let clockSchedMs = Date.parse(preNightNow);
+    let advancedDuringSchedLatch = false;
+    const clockCrossSchedDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'sent'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  clockSchedMs += 5000; // 20:59:58Z -> 21:00:03Z while pre-fetch latch awaited D1!
+                  advancedDuringSchedLatch = true;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const spyClockSched = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyClockSched);
+    const sClockSched = await runDueCheckins(
+      { DB: clockCrossSchedDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: preNightNow, clockMs: () => clockSchedMs },
+    );
+    expect(advancedDuringSchedLatch).toBe(true);
+    expect(telnyxCalls(spyClockSched)).toHaveLength(0);
+    expect(sClockSched).toMatchObject({ sent: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT status, delivered_at, attempts, lease_until, next_attempt_at FROM commitment_checkins WHERE id = 'ci_clock_cross_during_latch'`).get()).toEqual({
+      status: 'pending', delivered_at: null, attempts: 0, lease_until: null, next_attempt_at: '2026-07-07T08:00:00.000Z',
+    });
+
+    // Same clock-crossing during pre-fetch latch await on runEscalations (crosses quiet_start = 20:00Z while escalation pre-fetch latch awaits D1)
+    const preQuietEscNow = '2026-07-06T19:59:58.000Z';
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_esc_clock_cross_latch', 'cm1', 'u1', '2026-07-06T19:30:00.000Z', 'push', 'sent', '2026-07-06T19:30:00.000Z');`);
+    let clockEscMs = Date.parse(preQuietEscNow);
+    let advancedDuringEscLatch = false;
+    const clockCrossEscDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/UPDATE commitment_checkins[\s\S]*SET escalated_at = \?[\s\S]*WHERE id = \? AND status = 'sent' AND responded_at IS NULL AND escalated_at = \?/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  clockEscMs += 5000; // 19:59:58Z -> 20:00:03Z quiet hours while escalation pre-fetch latch awaited D1!
+                  advancedDuringEscLatch = true;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const spyClockEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyClockEsc);
+    const sClockEsc = await runEscalations(
+      { DB: clockCrossEscDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: preQuietEscNow, clockMs: () => clockEscMs },
+    );
+    expect(advancedDuringEscLatch).toBe(true);
+    expect(telnyxCalls(spyClockEsc)).toHaveLength(0);
+    expect(sClockEsc).toMatchObject({ escalated: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT escalated_at, escalation_retry_after FROM commitment_checkins WHERE id = 'ci_esc_clock_cross_latch'`).get()).toEqual({
+      escalated_at: null, escalation_retry_after: '2026-07-07T08:00:00.000Z',
+    });
+  });
+
+  it('P1: answering a recurring check-in occurrence during metering or before pre-fetch latch cancels escalation and scheduled send even though parent commitment stays active', async () => {
+    db.sqlite.exec(`INSERT INTO commitments (id, user_id, title, start_at, channel, recurrence, local_time, timezone, status)
+      VALUES ('cm_rec', 'u1', 'daily stretch', '2026-07-06T15:00:00.000Z', 'push', 'daily', '15:00', 'UTC', 'active')`);
+
+    // (a) Recurring escalation answered during reserveSmsSegments (parent commitments.status remains 'active') -> 0 Telnyx calls!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_rec_esc_meter', 'cm_rec', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    const answerDuringMeterDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          // Occurrence answered while parent commitment cm_rec stays 'active'!
+          db.sqlite.exec(`UPDATE commitment_checkins SET status = 'kept', responded_at = CURRENT_TIMESTAMP WHERE id = 'ci_rec_esc_meter'`);
+        }
+        return res;
+      },
+    };
+    const spyRec1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyRec1);
+    const sRec1 = await runEscalations({ DB: answerDuringMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(db.sqlite.prepare(`SELECT status FROM commitments WHERE id = 'cm_rec'`).get().status).toBe('active');
+    expect(telnyxCalls(spyRec1)).toHaveLength(0);
+    expect(sRec1.escalated).toBe(0);
+
+    // (b) Recurring escalation answered AFTER post-meter SELECT and BEFORE pre-fetch latch UPDATE -> 0 Telnyx calls!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_rec_esc_latch', 'cm_rec', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    let answeredBeforeLatch = false;
+    const answerBeforeLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/LEFT JOIN contact_consent/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!answeredBeforeLatch) {
+                    answeredBeforeLatch = true;
+                    db.sqlite.exec(`UPDATE commitment_checkins SET status = 'kept', responded_at = CURRENT_TIMESTAMP WHERE id = 'ci_rec_esc_latch'`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const spyRec2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyRec2);
+    const sRec2 = await runEscalations({ DB: answerBeforeLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(answeredBeforeLatch).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status FROM commitments WHERE id = 'cm_rec'`).get().status).toBe('active');
+    expect(telnyxCalls(spyRec2)).toHaveLength(0);
+    expect(sRec2.escalated).toBe(0);
+
+    // (c) Recurring scheduled text check-in answered during reserveSmsSegments -> 0 Telnyx calls and occurrence stays 'kept'!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+      VALUES ('ci_rec_due_meter', 'cm_rec', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending')`);
+    const answerDueMeterDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          db.sqlite.exec(`UPDATE commitment_checkins SET status = 'kept', responded_at = CURRENT_TIMESTAMP, lease_until = NULL WHERE id = 'ci_rec_due_meter'`);
+        }
+        return res;
+      },
+    };
+    const spyRec3 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyRec3);
+    const sRec3 = await runDueCheckins({ DB: answerDueMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyRec3)).toHaveLength(0);
+    expect(sRec3.sent).toBe(0);
+    expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_rec_due_meter'`).get().status).toBe('kept');
   });
 });

@@ -599,6 +599,8 @@ describe('checkins-cron real SMS & escalation delivery — fully neutral without
         title: distressTitle,
         persona: 'hype',
         channel: 'text',
+        scheduled_for: '2026-09-01T14:00:00.000Z',
+        _nowISO: nowISO,
       });
       expect(dueRes.status).toBe('sent');
 

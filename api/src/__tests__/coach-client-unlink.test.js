@@ -65,6 +65,7 @@ async function firstWord(env, client) {
   const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' }, {
     checkin_id: 'ci1', commitment_id: 'cm1', user_id: client.userId, channel: 'text',
     attempts: 0, title: 'start the taxes', persona: 'hype',
+    scheduled_for: '2026-07-06T14:00:00.000Z', _nowISO: '2026-07-06T14:00:00.000Z',
   });
   expect(out.status).toBe('sent');
   return JSON.parse(fetchSpy.mock.calls[0][1].body).text;

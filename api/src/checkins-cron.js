@@ -288,8 +288,10 @@ export async function deliverCheckin(env, row) {
       suffix: smsSuffix,
       nowISO: row._nowISO,
       expectedPhone: row._verifiedPhone || null,
+      checkinId: row.checkin_id || null,
       commitmentId: row.commitment_id || null,
       claimLeaseUntil: row._claimLeaseUntil || null,
+      latchMode: row._claimLeaseUntil ? 'scheduled' : null,
       clockMs: row._clockMs,
       startedAtMs: row._startedAtMs,
     });
@@ -524,76 +526,198 @@ async function deliverText(env, row, message, opts = {}) {
       : { status: 'failed', detail: 'refused_db_error', permanent: false };
   }
 
+  const checkinId = (opts && typeof opts.checkinId === 'string' && opts.checkinId.trim())
+    || (row && typeof row.checkin_id === 'string' && row.checkin_id.trim())
+    || null;
   const commitmentId = (opts && typeof opts.commitmentId === 'string' && opts.commitmentId.trim())
     || (row && typeof row.commitment_id === 'string' && row.commitment_id.trim())
     || null;
-  const fresh = await env.DB.prepare(
+  const latchMode = (opts && (opts.latchMode === 'scheduled' || opts.latchMode === 'escalation'))
+    ? opts.latchMode
+    : (!opts.isEscalation && opts.claimLeaseUntil && checkinId ? 'scheduled' : null);
+  const claimLeaseUntil = (opts && typeof opts.claimLeaseUntil === 'string' && opts.claimLeaseUntil) || null;
+  const claimedEscalatedAt = (opts && typeof opts.claimedEscalatedAt === 'string' && opts.claimedEscalatedAt) || null;
+
+  const readPostMeterState = () => env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
             c.status AS consent_status, c.phone AS consent_phone,
             c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
             CASE WHEN ? IS NULL THEN 'active'
                  ELSE (SELECT m.status FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
-            END AS commitment_status
+            END AS commitment_status,
+            CASE
+              WHEN ? = 'scheduled' THEN EXISTS (
+                SELECT 1 FROM commitment_checkins ck
+                 WHERE ck.id = ? AND ck.user_id = u.id
+                   AND ck.status = 'sending' AND ck.lease_until = ? AND ck.responded_at IS NULL
+              )
+              WHEN ? = 'escalation' THEN EXISTS (
+                SELECT 1 FROM commitment_checkins ck
+                 WHERE ck.id = ? AND ck.user_id = u.id
+                   AND ck.status = 'sent' AND ck.responded_at IS NULL AND ck.escalated_at = ?
+              )
+              ELSE 1
+            END AS occurrence_ok
        FROM users u
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
-  ).bind(commitmentId, commitmentId, row.user_id).first();
-  const freshTo = fresh && typeof fresh.phone === 'string' ? fresh.phone.trim() : '';
-  const freshConsentedPhone = fresh && typeof fresh.consent_phone === 'string' ? fresh.consent_phone.trim() : '';
-  if (!fresh || freshTo !== to || !hasVerifiedTextChannel(fresh) || (expectedPhone && freshTo !== expectedPhone)) {
-    return { status: 'skipped', detail: 'phone_unverified', fallbackToPush: true };
-  }
-  if (fresh.consent_status !== 'granted' || !freshConsentedPhone || freshConsentedPhone !== freshTo) {
-    return {
-      status: 'skipped',
-      detail: fresh.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
-      fallbackToPush: true,
-    };
-  }
-  if (commitmentId && fresh.commitment_status !== 'active') {
-    return { status: 'skipped', detail: 'commitment_inactive' };
-  }
+  ).bind(
+    commitmentId, commitmentId,
+    latchMode, checkinId, claimLeaseUntil,
+    latchMode, checkinId, claimedEscalatedAt,
+    row.user_id,
+  ).first();
+
   const baseNowISO = opts.nowISO || new Date().toISOString();
   const baseNowMs = Date.parse(baseNowISO);
-  const elapsedMs = Math.max(0, clockMs() - startedAtMs);
-  const finalNowISO = Number.isNaN(baseNowMs) ? new Date().toISOString() : new Date(baseNowMs + elapsedMs).toISOString();
+  const currentDeliveryNowISO = () => {
+    const elapsed = Math.max(0, clockMs() - startedAtMs);
+    return Number.isNaN(baseNowMs) ? new Date().toISOString() : new Date(baseNowMs + elapsed).toISOString();
+  };
   const scheduledTz = (row && typeof row.commitment_timezone === 'string' && row.commitment_timezone.trim())
     || (row && typeof row.timezone === 'string' && row.timezone.trim())
     || (row && typeof row._initialGuardTz === 'string' && row._initialGuardTz.trim())
     || 'UTC';
-  const recipientTz = (fresh.consent_timezone && String(fresh.consent_timezone).trim()) || scheduledTz;
-  const nightOpts = {
-    scheduledISO: row && row.scheduled_for,
-    scheduledTz,
-    recipientTz,
-    isEscalation: Boolean(opts && opts.isEscalation),
-  };
-  if (isBlockedByNightGuard(finalNowISO, nightOpts)) {
-    const until = nextInstantWhere(finalNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
-    return { status: 'deferred', detail: 'quiet_hours', until };
-  }
-  if (isWithinQuietHours(finalNowISO, recipientTz, fresh.quiet_start, fresh.quiet_end)) {
-    const until = nextInstantWhere(finalNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, fresh.quiet_start, fresh.quiet_end));
-    return { status: 'deferred', detail: 'quiet_hours', until };
-  }
 
+  const evaluateFreshState = (state, evalNowISO) => {
+    const stateTo = state && typeof state.phone === 'string' ? state.phone.trim() : '';
+    const stateConsentedPhone = state && typeof state.consent_phone === 'string' ? state.consent_phone.trim() : '';
+    if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
+      return { blocked: { status: 'skipped', detail: 'phone_unverified', fallbackToPush: !opts.isEscalation } };
+    }
+    if (state.consent_status !== 'granted' || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
+      return {
+        blocked: {
+          status: 'skipped',
+          detail: state.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
+          fallbackToPush: !opts.isEscalation,
+        },
+      };
+    }
+    if (commitmentId && state.commitment_status !== 'active') {
+      return { blocked: { status: 'skipped', detail: 'commitment_inactive' } };
+    }
+    if (latchMode && Number(state.occurrence_ok) !== 1) {
+      return { blocked: { status: 'superseded', detail: 'occurrence_answered_or_lost' } };
+    }
+    const pinnedConsentTz = (state.consent_timezone && String(state.consent_timezone).trim()) || '';
+    const recipientTz = pinnedConsentTz || scheduledTz;
+    const nightOpts = {
+      scheduledISO: row && row.scheduled_for,
+      scheduledTz,
+      recipientTz,
+      isEscalation: Boolean(opts && opts.isEscalation),
+    };
+    if (isBlockedByNightGuard(evalNowISO, nightOpts)) {
+      const until = nextInstantWhere(evalNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
+      return { blocked: { status: 'deferred', detail: 'quiet_hours', until } };
+    }
+    if (isWithinQuietHours(evalNowISO, recipientTz, state.quiet_start, state.quiet_end)) {
+      const until = nextInstantWhere(evalNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, state.quiet_start, state.quiet_end));
+      return { blocked: { status: 'deferred', detail: 'quiet_hours', until } };
+    }
+    return {
+      blocked: null,
+      recipientTz,
+      nightOpts,
+      pinnedQuietStart: state.quiet_start === null || state.quiet_start === undefined ? '' : String(state.quiet_start),
+      pinnedQuietEnd: state.quiet_end === null || state.quiet_end === undefined ? '' : String(state.quiet_end),
+      pinnedConsentTz,
+    };
+  };
+
+  const fresh = await readPostMeterState();
+  const finalNowISO = currentDeliveryNowISO();
+  const checked = evaluateFreshState(fresh, finalNowISO);
+  if (checked.blocked) return checked.blocked;
+
+  const { recipientTz, nightOpts, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz } = checked;
   let preLatchedAt = null;
-  if (!opts.isEscalation && opts.claimLeaseUntil && row && row.checkin_id) {
-    preLatchedAt = opts.nowISO || finalNowISO;
+  if (latchMode && checkinId) {
+    const consentAndParentExistsSql =
+      `AND EXISTS (
+         SELECT 1 FROM users u
+          INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
+          WHERE u.id = ?
+            AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
+            AND u.phone_verified_at IS NOT NULL
+            AND c.status = 'granted'
+            AND c.phone IS NOT NULL AND TRIM(c.phone) = ?
+            AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
+            AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
+            AND COALESCE(TRIM(c.timezone), '') = ?
+       )
+       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`;
+    const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz];
+
     let preLatch = null;
     try {
-      preLatch = await env.DB.prepare(
-        `UPDATE commitment_checkins
-            SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
-          WHERE id = ? AND status = 'sending' AND lease_until = ?
-            AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
-      ).bind(preLatchedAt, row.checkin_id, opts.claimLeaseUntil).run();
+      if (latchMode === 'scheduled') {
+        preLatchedAt = opts.nowISO || finalNowISO;
+        preLatch = await env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
+            WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL
+              ${consentAndParentExistsSql}`
+        ).bind(preLatchedAt, checkinId, claimLeaseUntil, ...consentBinds).run();
+      } else {
+        preLatch = await env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET escalated_at = ?
+            WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?
+              ${consentAndParentExistsSql}`
+        ).bind(claimedEscalatedAt, checkinId, claimedEscalatedAt, ...consentBinds).run();
+      }
     } catch {
       return { status: 'failed', detail: 'pre_send_latch_failed', permanent: false };
     }
+
     if (!changed(preLatch)) {
+      preLatchedAt = null;
+      const afterMissNowISO = currentDeliveryNowISO();
+      const afterMiss = await readPostMeterState().catch(() => null);
+      if (afterMiss) {
+        const rechecked = evaluateFreshState(afterMiss, afterMissNowISO);
+        if (rechecked.blocked) return rechecked.blocked;
+        if (
+          (afterMiss.quiet_start === null || afterMiss.quiet_start === undefined ? '' : String(afterMiss.quiet_start)) !== pinnedQuietStart
+          || (afterMiss.quiet_end === null || afterMiss.quiet_end === undefined ? '' : String(afterMiss.quiet_end)) !== pinnedQuietEnd
+          || ((afterMiss.consent_timezone && String(afterMiss.consent_timezone).trim()) || '') !== pinnedConsentTz
+        ) {
+          return { status: 'deferred', detail: 'quiet_hours', until: afterMissNowISO };
+        }
+      }
       return { status: 'superseded', detail: 'claim_or_commitment_lost' };
     }
+  }
+
+  // Synchronous post-latch clock re-check — ZERO awaits between this check and fetch(...)!
+  const postLatchNowISO = currentDeliveryNowISO();
+  let postLatchDeferredUntil = null;
+  if (isBlockedByNightGuard(postLatchNowISO, nightOpts)) {
+    postLatchDeferredUntil = nextInstantWhere(postLatchNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
+  } else if (isWithinQuietHours(postLatchNowISO, recipientTz, fresh.quiet_start, fresh.quiet_end)) {
+    postLatchDeferredUntil = nextInstantWhere(postLatchNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, fresh.quiet_start, fresh.quiet_end));
+  }
+  if (postLatchDeferredUntil !== null) {
+    let preLatchRollbackChanged = false;
+    if (preLatchedAt) {
+      try {
+        const rb = await env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET status = 'pending', delivered_at = NULL, attempts = CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END, next_attempt_at = ?, lease_until = NULL
+            WHERE id = ? AND status = 'sent' AND delivered_at = ? AND responded_at IS NULL`
+        ).bind(postLatchDeferredUntil || null, checkinId, preLatchedAt).run();
+        preLatchRollbackChanged = changed(rb);
+      } catch { /* best-effort rollback before any fetch */ }
+    }
+    return {
+      status: 'deferred',
+      detail: 'quiet_hours',
+      until: postLatchDeferredUntil,
+      preLatchRolledBack: Boolean(preLatchedAt),
+      preLatchRollbackChanged,
+    };
   }
 
   spendFetch(env);
@@ -931,13 +1055,18 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         if (changed(nextRes)) summary.materialized++;
         if (changed(res)) { summary.sent++; leftPending = true; } else summary.superseded++;
       } else if (outcome.status === 'deferred') {
-        const res = await env.DB.prepare(
-          `UPDATE commitment_checkins
-              SET status = 'pending', next_attempt_at = ?, lease_until = NULL
-            WHERE id = ? AND ${ours.sql}`
-        ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
-        if (!changed(res)) summary.superseded++;
-        else { summary.deferred++; page.held++; }
+        if (outcome.preLatchRolledBack) {
+          if (!outcome.preLatchRollbackChanged) summary.superseded++;
+          else { summary.deferred++; page.held++; }
+        } else {
+          const res = await env.DB.prepare(
+            `UPDATE commitment_checkins
+                SET status = 'pending', next_attempt_at = ?, lease_until = NULL
+              WHERE id = ? AND ${ours.sql}`
+          ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
+          if (!changed(res)) summary.superseded++;
+          else { summary.deferred++; page.held++; }
+        }
       } else if (outcome.status === 'skipped') {
         // Terminal park, no shame, no retry storm: either no channel is available
         // for this user, or the moment aged out (detail 'stale'). Both leave the
@@ -1143,7 +1272,10 @@ export async function runEscalations(rawEnv, opts = {}) {
             suffix: escSuffix,
             nowISO: now,
             expectedPhone: gate.verifiedPhone || null,
+            checkinId: row.checkin_id || null,
             commitmentId: row.commitment_id || null,
+            claimedEscalatedAt: now,
+            latchMode: 'escalation',
             isEscalation: true,
             clockMs,
             startedAtMs,
@@ -1194,7 +1326,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         userId: row.user_id, type: EVENTS.CHECKIN_ESCALATED,
         data: { commitment_id: row.commitment_id, from: 'push', to: 'text' },
       });
-    } else if (outcome.status === 'skipped') {
+    } else if (outcome.status === 'skipped' || outcome.status === 'superseded') {
       summary.skipped++;
     } else {
       summary.failed++;
@@ -1690,7 +1822,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
       await recordEvent(env, {
         userId: null, type: EVENTS.RETURN_NUDGE_SENT, data: { user_id: userId, channel },
       });
-    } else if (outcome.status === 'skipped') {
+    } else if (outcome.status === 'skipped' || outcome.status === 'superseded') {
       summary.skipped++;
     } else {
       summary.failed++;
