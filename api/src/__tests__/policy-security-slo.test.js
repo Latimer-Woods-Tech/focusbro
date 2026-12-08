@@ -400,4 +400,43 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(allArgs).not.toContain('private_login_name_secret');
     expect(allArgs).not.toContain('alice@focusbro.net');
   });
+
+  it('GET /health filters pre-existing legacy KV cron:last_summary stage_errors before cron runs, preserving stage and heartbeat', async () => {
+    const nowISO = new Date().toISOString();
+    const kvStore = new Map([
+      ['cron:last_tick', nowISO],
+      ['cron:stage_error_streak', '1'],
+      ['cron:last_summary', JSON.stringify({
+        at: nowISO,
+        delivery: { scanned: 1, sent: 1, failed: 0, retry: 0 },
+        stage_errors: [{
+          stage: 'retention_purge',
+          error: 'LegacyUnfilteredName_alice@focusbro.net_4155550144_legacy_kv_marker',
+        }],
+      })],
+    ]);
+    const legacyEnv = {
+      JWT_SECRET: 'test-secret',
+      BUILD_SHA: 'sha-legacy-read',
+      KV_CACHE: {
+        get: async (k) => (kvStore.has(k) ? kvStore.get(k) : null),
+        put: async (k, v) => { kvStore.set(k, v); },
+      },
+      DB: { prepare: () => stmt },
+    };
+
+    const res = await worker.fetch(new Request('https://focusbro.net/health'), legacyEnv, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const rawText = await res.text();
+    expect(rawText).not.toContain('legacy_kv_marker');
+    expect(rawText).not.toContain('LegacyUnfilteredName');
+    expect(rawText).not.toContain('alice@focusbro.net');
+    expect(rawText).not.toContain('4155550144');
+
+    const body = JSON.parse(rawText);
+    expect(body.cron.last_tick).toBe(nowISO);
+    expect(body.cron.stale).toBe(false);
+    expect(body.cron.stage_error_streak).toBe(1);
+    expect(body.cron.last_summary.stage_errors).toEqual([{ stage: 'retention_purge', error: 'Error' }]);
+  });
 });

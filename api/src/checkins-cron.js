@@ -40,6 +40,22 @@ export function safeErrorCategory(err) {
   return SAFE_ERROR_CATEGORIES.has(raw) ? raw : 'Error';
 }
 
+const SAFE_CRON_STAGE_LABELS = Object.freeze(new Set([
+  'delivery', 'escalation', 'return_nudge', 'retention_purge',
+]));
+
+export function sanitizeStageErrors(stageErrors) {
+  if (!Array.isArray(stageErrors)) return [];
+  return stageErrors.map((e) => {
+    const rawStage = e && typeof e.stage === 'string' ? e.stage : '';
+    const rawErr = e && typeof e.error === 'string' ? e.error : '';
+    return {
+      stage: SAFE_CRON_STAGE_LABELS.has(rawStage) ? rawStage : 'unknown',
+      error: SAFE_ERROR_CATEGORIES.has(rawErr) ? rawErr : 'Error',
+    };
+  });
+}
+
 // ════════════════════════════════════════════════════════════
 // PER-TICK SUBREQUEST BUDGET  (FBQ-09)
 // ════════════════════════════════════════════════════════════
@@ -1032,12 +1048,7 @@ export async function recordCronHealth(env, { nowISO, delivery = {}, escalation 
   try {
     // FBQ-09: what the tick did NOT do is part of the summary (budget, per-stage
     // skipped_for_budget inside each stage object, stage_errors), so /health shows it.
-    const safeStageErrors = Array.isArray(stageErrors)
-      ? stageErrors.map((e) => ({
-          stage: String((e && e.stage) || 'unknown'),
-          error: SAFE_ERROR_CATEGORIES.has(e && e.error) ? e.error : 'Error',
-        }))
-      : [];
+    const safeStageErrors = sanitizeStageErrors(stageErrors);
     await kv.put(CRON_HEALTH_KEYS.lastSummary, JSON.stringify({
       at: now, delivery, escalation, return_nudges: returnNudges, budget, stage_errors: safeStageErrors,
     }));
@@ -1073,7 +1084,17 @@ export async function readCronHealth(env, { nowMs, staleSeconds } = {}) {
   try { stageErrorStreak = kv ? (Number(await kv.get(CRON_HEALTH_KEYS.stageErrorStreak)) || 0) : 0; } catch { /* best-effort */ }
   try {
     const raw = kv ? await kv.get(CRON_HEALTH_KEYS.lastSummary) : null;
-    lastSummary = raw ? JSON.parse(raw) : null;
+    const parsedSummary = raw ? JSON.parse(raw) : null;
+    if (parsedSummary && typeof parsedSummary === 'object') {
+      lastSummary = {
+        ...parsedSummary,
+        ...(Object.prototype.hasOwnProperty.call(parsedSummary, 'stage_errors')
+          ? { stage_errors: sanitizeStageErrors(parsedSummary.stage_errors) }
+          : {}),
+      };
+    } else {
+      lastSummary = null;
+    }
   } catch { lastSummary = null; }
   const parsed = lastTick ? Date.parse(lastTick) : NaN;
   const ageSeconds = Number.isNaN(parsed) ? null : Math.round((at - parsed) / 1000);
