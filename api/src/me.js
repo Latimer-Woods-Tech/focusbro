@@ -2391,14 +2391,31 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       .catch(function (e) { var n = el('signinErr'); n.textContent = e.message || 'Sign in failed'; show(n); });
   });
 
-  function collectWordTitles() {
+  function collectWordEntries() {
     var ids = ['title', 'title2', 'title3'], out = [];
     for (var i = 0; i < ids.length; i++) {
       var node = el(ids[i]);
       var v = node && typeof node.value === 'string' ? node.value.trim() : '';
-      if (v) out.push(v);
+      if (v) out.push({ id: ids[i], title: v });
     }
     return out;
+  }
+
+  function collectWordTitles() {
+    var entries = collectWordEntries(), out = [];
+    for (var i = 0; i < entries.length; i++) out.push(entries[i].title);
+    return out;
+  }
+
+  function pushFocusLockOp(op) {
+    if (!window) return;
+    if (!Array.isArray(window.__focusLockOps)) window.__focusLockOps = [];
+    window.__focusLockOps.push(op);
+  }
+
+  function shiftFocusLockOp() {
+    if (!window || !Array.isArray(window.__focusLockOps) || !window.__focusLockOps.length) return null;
+    return window.__focusLockOps.shift();
   }
 
   function notifyMorningRoutineTicked(savedTitles, ok) {
@@ -2411,9 +2428,13 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var bridge = window && window.focusLockNative;
     if (!bridge || typeof bridge.postMessage !== 'function') return false;
     try {
+      pushFocusLockOp('ticked');
       bridge.postMessage(JSON.stringify({ op: 'ticked' }));
       return true;
-    } catch (e) { return false; }
+    } catch (e) {
+      if (window && Array.isArray(window.__focusLockOps) && window.__focusLockOps.length) window.__focusLockOps.pop();
+      return false;
+    }
   }
 
   // The word, given. Shared by the manual submit and the homepage-handoff auto-
@@ -2425,8 +2446,10 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
   function giveWord(opts) {
     var auto = !!(opts && opts.auto);
     hide(el('commitMsg')); hide(el('commitErr'));
-    var titles = collectWordTitles();
-    if (!titles.length) {
+    var entries = collectWordEntries();
+    var titles = [];
+    for (var ti = 0; ti < entries.length; ti++) titles.push(entries[ti].title);
+    if (!entries.length) {
       if (!auto) { var et = el('commitErr'); et.textContent = ${JSON.stringify(emptyWordTitlePromptCopy())}; show(et); }
       return Promise.resolve();
     }
@@ -2456,13 +2479,13 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     };
     return (ANONYMOUS ? startGuest() : Promise.resolve(null))
       .then(function () {
-        var saved = [], lastBody = null, firstErr = null;
+        var saved = [], savedIds = [], lastBody = null, firstErr = null;
         var chain = Promise.resolve();
-        for (var i = 0; i < titles.length; i++) {
-          (function (itemTitle) {
+        for (var i = 0; i < entries.length; i++) {
+          (function (entry) {
             chain = chain.then(function () {
-              var payload = {
-                title: itemTitle,
+              var itemPayload = {
+                title: entry.title,
                 when_text: whenText,
                 persona: persona,
                 channel: channel,
@@ -2470,27 +2493,44 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
-              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(payload) })
+              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload) })
                 .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
                 .then(function (stepRes) {
-                  if (stepRes.ok) { saved.push(itemTitle); lastBody = stepRes.b; }
+                  if (stepRes.ok) { saved.push(entry.title); savedIds.push(entry.id); lastBody = stepRes.b; }
                   else if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
                 });
             });
-          })(titles[i]);
+          })(entries[i]);
         }
-        return chain.then(function () { return { ok: saved.length > 0, saved: saved, b: lastBody || {}, error: firstErr }; });
+        return chain.then(function () {
+          return {
+            allOk: saved.length === entries.length && !firstErr,
+            anySaved: saved.length > 0,
+            saved: saved,
+            savedIds: savedIds,
+            b: lastBody || {},
+            error: firstErr
+          };
+        });
       })
       .then(function (res) {
-        if (!res.ok) { var e = el('commitErr'); e.textContent = res.error || 'Could not save that.'; show(e); return; }
+        for (var s = 0; s < res.savedIds.length; s++) {
+          var savedNode = el(res.savedIds[s]);
+          if (savedNode) savedNode.value = '';
+        }
+        if (res.anySaved) {
+          loadStreak(); loadList(); loadKept(); loadConsent();
+          if (payload.channel === 'push') ensurePush();
+        }
+        if (!res.allOk) {
+          var e = el('commitErr');
+          e.textContent = res.error || 'Could not save that.';
+          show(e);
+          return;
+        }
         notifyMorningRoutineTicked(res.saved, true);
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);
-        el('title').value = '';
-        if (el('title2')) el('title2').value = '';
-        if (el('title3')) el('title3').value = '';
         el('startAt').value = ''; hide(el('carryNote'));
-        loadStreak(); loadList(); loadKept(); loadConsent();
-        if (payload.channel === 'push') ensurePush();
       })
       .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
   }
@@ -2513,7 +2553,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var formEl = el('mrForm');
     var msgEl = el('mrMsg');
     var errEl = el('mrErr');
-    var awaitingSave = false;
+    var pendingSave = null;
     var lastEv = null;
     function pad2(n) { return n < 10 ? '0' + n : String(n); }
     function fmtStatus(st) {
@@ -2546,7 +2586,22 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       if (op !== 'status' && op !== 'setRoutine' && op !== 'ticked') return false;
       var json = JSON.stringify(payload);
       if (json.length > 4096 || byteLen(json) > 4096) return false;
-      bridge.postMessage(json);
+      pushFocusLockOp(op);
+      try {
+        bridge.postMessage(json);
+        return true;
+      } catch (e) {
+        if (window && Array.isArray(window.__focusLockOps) && window.__focusLockOps.length) window.__focusLockOps.pop();
+        return false;
+      }
+    }
+    function matchesPendingSave(msg, spec) {
+      if (!msg || !spec || msg.on !== true) return false;
+      if (msg.hour !== spec.hour || msg.minute !== spec.minute) return false;
+      if (!Array.isArray(msg.steps) || msg.steps.length !== spec.kinds.length) return false;
+      for (var i = 0; i < spec.kinds.length; i++) {
+        if (!msg.steps[i] || msg.steps[i].kind !== spec.kinds[i]) return false;
+      }
       return true;
     }
     function onMessage(ev) {
@@ -2558,27 +2613,38 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       var msg = null;
       try { msg = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
       if (!msg || typeof msg !== 'object') return;
+      var replyOp = shiftFocusLockOp();
       if (msg.error) {
-        awaitingSave = false;
-        hide(msgEl);
-        if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        if (replyOp === 'setRoutine' || !replyOp) {
+          pendingSave = null;
+          hide(msgEl);
+          if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        }
         return;
       }
       if (statusEl) statusEl.textContent = fmtStatus(msg);
-      if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
-        timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
-      }
-      if (todayEl && Array.isArray(msg.steps)) {
-        var hasToday = false;
-        for (var i = 0; i < msg.steps.length; i++) {
-          if (msg.steps[i] && msg.steps[i].kind === 'today-list') { hasToday = true; break; }
+      if (!pendingSave || replyOp === 'setRoutine') {
+        if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
+          timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
         }
-        todayEl.checked = hasToday;
+        if (todayEl && Array.isArray(msg.steps)) {
+          var hasToday = false;
+          for (var i = 0; i < msg.steps.length; i++) {
+            if (msg.steps[i] && msg.steps[i].kind === 'today-list') { hasToday = true; break; }
+          }
+          todayEl.checked = hasToday;
+        }
       }
-      if (awaitingSave) {
-        awaitingSave = false;
-        hide(errEl);
-        if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
+      if (replyOp === 'setRoutine' && pendingSave) {
+        var matched = matchesPendingSave(msg, pendingSave);
+        pendingSave = null;
+        if (matched) {
+          hide(errEl);
+          if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
+        } else {
+          hide(msgEl);
+          if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        }
       }
     }
     if (typeof bridge.addEventListener === 'function') bridge.addEventListener('message', onMessage);
@@ -2594,8 +2660,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (errEl) { errEl.textContent = 'Pick a wake-up time between 00:00 and 23:59.'; show(errEl); }
           return;
         }
-        var steps = [];
-        if (todayEl && todayEl.checked) steps.push({ kind: 'today-list', label: '' });
+        var steps = [], kinds = [];
+        if (todayEl && todayEl.checked) { steps.push({ kind: 'today-list', label: '' }); kinds.push('today-list'); }
         var rawInputs = [m1El ? m1El.value : '', m2El ? m2El.value : ''];
         for (var i = 0; i < rawInputs.length; i++) {
           var raw = String(rawInputs[i] == null ? '' : rawInputs[i]);
@@ -2606,14 +2672,15 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
             return;
           }
           steps.push({ kind: 'manual', label: clean });
+          kinds.push('manual');
         }
         if (steps.length < 1 || steps.length > 3) {
           if (errEl) { errEl.textContent = 'Pick 1 to 3 steps for your morning routine.'; show(errEl); }
           return;
         }
-        awaitingSave = true;
+        pendingSave = { hour: hour, minute: minute, kinds: kinds };
         if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps })) {
-          awaitingSave = false;
+          pendingSave = null;
           if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
         }
       });

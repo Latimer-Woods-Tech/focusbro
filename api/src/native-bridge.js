@@ -160,6 +160,17 @@ export function validateFocusLockPayload(payload) {
   return { ok: true, payload: normalized, json };
 }
 
+function pushFocusLockOp(win, op) {
+  if (!win) return;
+  if (!Array.isArray(win.__focusLockOps)) win.__focusLockOps = [];
+  win.__focusLockOps.push(op);
+}
+
+function shiftFocusLockOp(win) {
+  if (!win || !Array.isArray(win.__focusLockOps) || win.__focusLockOps.length === 0) return null;
+  return win.__focusLockOps.shift();
+}
+
 /** Validate and send one JSON message over window.focusLockNative.postMessage. */
 export function postFocusLockMessage(win, payload) {
   if (!hasFocusLockBridge(win)) {
@@ -167,8 +178,14 @@ export function postFocusLockMessage(win, payload) {
   }
   const checked = validateFocusLockPayload(payload);
   if (!checked.ok) return checked;
-  win.focusLockNative.postMessage(checked.json);
-  return checked;
+  pushFocusLockOp(win, checked.payload.op);
+  try {
+    win.focusLockNative.postMessage(checked.json);
+    return checked;
+  } catch {
+    if (Array.isArray(win.__focusLockOps) && win.__focusLockOps.length) win.__focusLockOps.pop();
+    return { ok: false, error: 'post-failed' };
+  }
 }
 
 /**
@@ -220,8 +237,15 @@ export function mountMorningRoutineCard(win) {
   const msgEl = byId('mrMsg');
   const errEl = byId('mrErr');
 
-  let awaitingSave = false;
+  let pendingSave = null;
   let lastEvent = null;
+
+  const matchesPendingSave = (msg, spec) => {
+    if (!msg || !spec || msg.on !== true) return false;
+    if (msg.hour !== spec.hour || msg.minute !== spec.minute) return false;
+    if (!Array.isArray(msg.steps) || msg.steps.length !== spec.kinds.length) return false;
+    return spec.kinds.every((kind, i) => msg.steps[i] && msg.steps[i].kind === kind);
+  };
 
   const onMessage = (ev) => {
     if (ev && typeof ev === 'object') {
@@ -236,36 +260,50 @@ export function mountMorningRoutineCard(win) {
       return;
     }
     if (!msg || typeof msg !== 'object') return;
+    const replyOp = shiftFocusLockOp(win);
     if (msg.error) {
-      awaitingSave = false;
-      hide(msgEl);
-      if (errEl) {
-        errEl.textContent = 'Could not update your morning routine right now — try again.';
-        show(errEl);
+      if (replyOp === 'setRoutine' || !replyOp) {
+        pendingSave = null;
+        hide(msgEl);
+        if (errEl) {
+          errEl.textContent = 'Could not update your morning routine right now — try again.';
+          show(errEl);
+        }
       }
       return;
     }
     if (statusEl) statusEl.textContent = formatMorningRoutineStatus(msg);
-    if (
-      timeEl &&
-      Number.isInteger(msg.hour) &&
-      Number.isInteger(msg.minute) &&
-      msg.hour >= 0 &&
-      msg.hour <= 23 &&
-      msg.minute >= 0 &&
-      msg.minute <= 59
-    ) {
-      timeEl.value = formatWakeTime(msg.hour, msg.minute);
+    if (!pendingSave || replyOp === 'setRoutine') {
+      if (
+        timeEl &&
+        Number.isInteger(msg.hour) &&
+        Number.isInteger(msg.minute) &&
+        msg.hour >= 0 &&
+        msg.hour <= 23 &&
+        msg.minute >= 0 &&
+        msg.minute <= 59
+      ) {
+        timeEl.value = formatWakeTime(msg.hour, msg.minute);
+      }
+      if (todayEl && Array.isArray(msg.steps)) {
+        todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
+      }
     }
-    if (todayEl && Array.isArray(msg.steps)) {
-      todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
-    }
-    if (awaitingSave) {
-      awaitingSave = false;
-      hide(errEl);
-      if (msgEl) {
-        msgEl.textContent = morningRoutineSavedCopy();
-        show(msgEl);
+    if (replyOp === 'setRoutine' && pendingSave) {
+      const matched = matchesPendingSave(msg, pendingSave);
+      pendingSave = null;
+      if (matched) {
+        hide(errEl);
+        if (msgEl) {
+          msgEl.textContent = morningRoutineSavedCopy();
+          show(msgEl);
+        }
+      } else {
+        hide(msgEl);
+        if (errEl) {
+          errEl.textContent = 'Could not update your morning routine right now — try again.';
+          show(errEl);
+        }
       }
     }
   };
@@ -312,7 +350,11 @@ export function mountMorningRoutineCard(win) {
         }
         return;
       }
-      awaitingSave = true;
+      pendingSave = {
+        hour: parsed.hour,
+        minute: parsed.minute,
+        kinds: steps.map((s) => s.kind),
+      };
       const res = postFocusLockMessage(win, {
         op: 'setRoutine',
         hour: parsed.hour,
@@ -320,7 +362,7 @@ export function mountMorningRoutineCard(win) {
         steps,
       });
       if (!res.ok) {
-        awaitingSave = false;
+        pendingSave = null;
         if (errEl) {
           errEl.textContent = 'Could not update your morning routine right now — try again.';
           show(errEl);

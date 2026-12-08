@@ -254,6 +254,8 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
   it('submits a valid setRoutine payload and displays a calm saved state when native replies', () => {
     const { win, els, sent, reply } = makeRitualDom({ withBridge: true });
     mountMorningRoutineCard(win);
+    // Drain initial startup { op: 'status' } reply in FIFO order before submitting setRoutine.
+    reply({ available: true, on: false });
     sent.length = 0;
 
     els.mrTime.value = '07:15';
@@ -273,7 +275,7 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
         { kind: 'manual', label: 'Stretch 2 min' },
       ],
     });
-    // Saved message waits for the status reply from native.
+    // Saved message waits for the setRoutine reply from native.
     expect(els.mrMsg.classList.contains('hidden')).toBe(true);
 
     reply({
@@ -290,6 +292,78 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
     });
     expect(els.mrMsg.classList.contains('hidden')).toBe(false);
     expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
+  });
+
+  it('never falsely acknowledges setRoutine on a delayed initial status reply before a setRoutine error or success (both mountMorningRoutineCard and inline /me/ script)', () => {
+    function runDelayedStatusScenario(mountFn) {
+      const { win, els, sent, reply } = makeRitualDom({ withBridge: true });
+      mountFn(win, els);
+      // Initial { op: 'status' } was sent, but its reply has NOT arrived yet.
+      expect(sent.map((s) => JSON.parse(s))).toEqual([{ op: 'status' }]);
+
+      // User edits wake-up time to 06:45 and submits setRoutine before initial status returns.
+      els.mrTime.value = '06:45';
+      els.mrTodayList.checked = true;
+      els.mrManual1.value = 'Drink water';
+      els.mrForm.dispatch('submit');
+      expect(sent.map((s) => JSON.parse(s).op)).toEqual(['status', 'setRoutine']);
+
+      // Delayed initial status reply arrives FIRST (even carrying an active routine):
+      // MUST NOT show "Saved" and MUST NOT clobber the user's in-flight 06:45 input.
+      reply({
+        available: true,
+        on: true,
+        hour: 7,
+        minute: 30,
+        steps: [{ kind: 'today-list', done: false }],
+        skipped: false,
+      });
+      expect(els.mrMsg.classList.contains('hidden')).toBe(true);
+      expect(els.mrTime.value).toBe('06:45');
+
+      // Now the actual setRoutine reply arrives with an error -> shows mrErr, never mrMsg!
+      reply({ available: true, error: 'invalid' });
+      expect(els.mrMsg.classList.contains('hidden')).toBe(true);
+      expect(els.mrErr.classList.contains('hidden')).toBe(false);
+
+      // Submit again; when the matching setRoutine reply arrives, mrMsg shows and mrErr hides.
+      els.mrForm.dispatch('submit');
+      reply({
+        available: true,
+        on: true,
+        hour: 6,
+        minute: 45,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: false },
+        ],
+        skipped: false,
+      });
+      expect(els.mrErr.classList.contains('hidden')).toBe(true);
+      expect(els.mrMsg.classList.contains('hidden')).toBe(false);
+      expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
+    }
+
+    // 1. Verify native-bridge.js mountMorningRoutineCard
+    runDelayedStatusScenario((win) => mountMorningRoutineCard(win));
+
+    // 2. Verify inline /me/ initMorningRoutine() rendered by renderMePage()
+    const html = renderMePage();
+    const pushOpSrc = extractFunction(html, 'pushFocusLockOp');
+    const shiftOpSrc = extractFunction(html, 'shiftFocusLockOp');
+    const initSrc = extractFunction(html, 'initMorningRoutine');
+    runDelayedStatusScenario((win, els) => {
+      const fn = new Function(
+        'window', 'el', 'show', 'hide',
+        `${pushOpSrc}\n${shiftOpSrc}\n(${initSrc})();`,
+      );
+      fn(
+        win,
+        (id) => els[id] || null,
+        (node) => node && node.classList.remove('hidden'),
+        (node) => node && node.classList.add('hidden'),
+      );
+    });
   });
 
   it('rejects invalid form inputs client-side without calling postMessage', () => {
@@ -445,60 +519,71 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
 
   it('real /me/ giveWord() flow emits { op: "ticked" } on >=1 saved commitment (single or multi-slot) and never on empty/failed saves', async () => {
     const html = renderMePage();
+    const collectEntriesSrc = extractFunction(html, 'collectWordEntries');
     const collectSrc = extractFunction(html, 'collectWordTitles');
+    const pushOpSrc = extractFunction(html, 'pushFocusLockOp');
     const notifySrc = extractFunction(html, 'notifyMorningRoutineTicked');
     const giveWordSrc = extractFunction(html, 'giveWord');
 
-    function harness({ withBridge = true, httpOk = true, titles = ['Start the taxes', '', ''], when = 'in 30 min' } = {}) {
+    function harness({ withBridge = true, httpOk = true, responses = null, titles = ['Start the taxes', '', ''], when = 'in 30 min' } = {}) {
       const sent = [];
       const fetches = [];
       const dom = {
-        title: { value: titles[0] ?? '' },
-        title2: { value: titles[1] ?? '' },
-        title3: { value: titles[2] ?? '' },
-        startAt: { value: when },
-        persona: { value: 'ally' },
-        channel: { value: 'text' },
-        repeat: { value: 'none' },
-        commitMsg: { textContent: '', classList: { add() {}, remove() {} } },
-        commitErr: { textContent: '', classList: { add() {}, remove() {} } },
-        carryNote: { classList: { add() {}, remove() {} } },
+        title: makeElement('title', 'input', { value: titles[0] ?? '' }),
+        title2: makeElement('title2', 'input', { value: titles[1] ?? '' }),
+        title3: makeElement('title3', 'input', { value: titles[2] ?? '' }),
+        startAt: makeElement('startAt', 'input', { value: when }),
+        persona: makeElement('persona', 'select', { value: 'ally' }),
+        channel: makeElement('channel', 'select', { value: 'text' }),
+        repeat: makeElement('repeat', 'select', { value: 'none' }),
+        commitMsg: makeElement('commitMsg', 'p', { classes: ['hidden'] }),
+        commitErr: makeElement('commitErr', 'p', { classes: ['hidden'] }),
+        carryNote: makeElement('carryNote', 'p', { classes: ['hidden'] }),
       };
       const win = withBridge
         ? { focusLockNative: { postMessage: (s) => sent.push(JSON.parse(s)) } }
         : {};
+      let callIdx = 0;
       const fakeFetch = vi.fn((url, init) => {
         fetches.push({ url, body: JSON.parse(init.body) });
+        const stepSpec = Array.isArray(responses) ? responses[callIdx] : null;
+        callIdx += 1;
+        const ok = stepSpec ? Boolean(stepSpec.ok) : httpOk;
+        const body = stepSpec && stepSpec.body
+          ? stepSpec.body
+          : (ok ? { message: 'Got it' } : { error: 'Server error' });
         return Promise.resolve({
-          ok: httpOk,
-          status: httpOk ? 201 : 500,
-          json: () => Promise.resolve(httpOk ? { message: 'Got it' } : { error: 'Server error' }),
+          ok,
+          status: ok ? 201 : 500,
+          json: () => Promise.resolve(body),
         });
       });
 
-      const run = new Function(
-        'window', 'el', 'show', 'hide', 'fetch', 'authHeaders',
-        'ANONYMOUS', 'startGuest', 'ATTRIBUTION',
-        'loadStreak', 'loadList', 'loadKept', 'loadConsent', 'ensurePush',
-        `${collectSrc}\n${notifySrc}\n${giveWordSrc}\nreturn giveWord();`,
-      );
-      const promise = run(
-        win,
-        (id) => dom[id] || null,
-        () => {},
-        () => {},
-        fakeFetch,
-        () => ({ 'Content-Type': 'application/json' }),
-        false,
-        () => Promise.resolve(),
-        {},
-        () => {},
-        () => {},
-        () => {},
-        () => {},
-        () => {},
-      );
-      return { promise, sent, fetches, dom };
+      const invoke = () => {
+        const run = new Function(
+          'window', 'el', 'show', 'hide', 'fetch', 'authHeaders',
+          'ANONYMOUS', 'startGuest', 'ATTRIBUTION',
+          'loadStreak', 'loadList', 'loadKept', 'loadConsent', 'ensurePush',
+          `${collectEntriesSrc}\n${collectSrc}\n${pushOpSrc}\n${notifySrc}\n${giveWordSrc}\nreturn giveWord();`,
+        );
+        return run(
+          win,
+          (id) => dom[id] || null,
+          (node) => node && node.classList.remove('hidden'),
+          (node) => node && node.classList.add('hidden'),
+          fakeFetch,
+          () => ({ 'Content-Type': 'application/json' }),
+          false,
+          () => Promise.resolve(),
+          {},
+          () => {},
+          () => {},
+          () => {},
+          () => {},
+          () => {},
+        );
+      };
+      return { promise: invoke(), invoke, sent, fetches, dom, setResponses: (next) => { responses = next; callIdx = 0; } };
     }
 
     // 1. Single commitment save -> 1 POST + 1 dateless { op: 'ticked' }
@@ -534,5 +619,35 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     await desktop.promise;
     expect(desktop.fetches).toHaveLength(1);
     expect(desktop.sent).toEqual([]);
+
+    // 6. Partial multi-slot failure (item A returns 201, item B returns 500):
+    // clears ONLY saved item A, preserves unsaved item B + startAt, shows commitErr,
+    // does NOT emit { op: 'ticked' } on partial failure, and retries ONLY B on resubmit.
+    const partial = harness({
+      titles: ['Drink water', 'Open tax folder', ''],
+      responses: [
+        { ok: true, body: { message: 'Got it' } },
+        { ok: false, body: { error: 'Temporary D1 failure' } },
+      ],
+    });
+    await partial.promise;
+    expect(partial.fetches.map((f) => f.body.title)).toEqual(['Drink water', 'Open tax folder']);
+    expect(partial.dom.title.value).toBe(''); // saved slot A cleared
+    expect(partial.dom.title2.value).toBe('Open tax folder'); // unsaved slot B preserved!
+    expect(partial.dom.startAt.value).toBe('in 30 min'); // whenText preserved for retry!
+    expect(partial.dom.commitErr.classList.contains('hidden')).toBe(false);
+    expect(partial.dom.commitErr.textContent).toBe('Temporary D1 failure');
+    expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(true);
+    expect(partial.sent).toEqual([]);
+
+    // Retry submits ONLY unsaved slot B; on 201, clears B, shows commitMsg, and emits { op: 'ticked' }
+    partial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
+    await partial.invoke();
+    expect(partial.fetches).toHaveLength(3);
+    expect(partial.fetches[2].body.title).toBe('Open tax folder');
+    expect(partial.dom.title2.value).toBe('');
+    expect(partial.dom.startAt.value).toBe('');
+    expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(false);
+    expect(partial.sent).toEqual([{ op: 'ticked' }]);
   });
 });
