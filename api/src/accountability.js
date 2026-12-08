@@ -1332,6 +1332,10 @@ const DISTRESS_THIRD_PARTY_EXCLUSION = /\b(?:friend|brother|sister|mom|dad|mothe
 
 const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|never|not|won'?t)\s+(?:want(?:ing)? to|wanna)\s+die\b/g,
+  /\b(?:(?:am|i'?m|is|are|was|were|feel(?:ing)?)\s+(?:not|no\s+longer)|not\s+feeling|never\s+(?:been|felt)|no\s+longer)\s+suicidal\b/g,
+  /\b(?:not|never|no\s+longer|don'?t|do\s+not|without)\s+(?:thinking\s+(?:about|of)\s+suicide|having\s+(?:suicidal\s+thoughts?|thoughts?\s+(?:about|of)\s+suicide)|contemplating\s+suicide|considering\s+suicide|self\s?harm(?:s|ing|ed)?)\b/g,
+  /\b(?:no\s+suicidal\s+(?:thoughts?|ideation|urges?)|(?:without|free\s+(?:from|of)|clean\s+from|stop(?:ped)?)\s+self\s?harm(?:s|ing|ed)?)\b/g,
+  /\b(?:don'?t|do\s+not|never|not)\s+(?:want(?:ing)?\s+to\s+)?(?:kill|hurt|harm|cut|burn|starve)\s+myself\b/g,
   /\b(?:want(?:ing|s|ed)? to|wanna)\s+die\s+(?:laughing|(?:of|from)\s+(?:embarrassment|laughter|boredom|cringe|shame|curiosity))\b/g,
   /\b(?:end(?:ing)? my|tak(?:e|ing) my(?: own)?)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support|back|seriously|into my own hands|one day at a time|forward|in a new direction)\b/g,
   /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
@@ -1343,16 +1347,15 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\bburn(?:ing)? myself out\b/g,
   /\boverdos(?:e|ing|ed)\s+(?:prevention|awareness|reversal|response|training|workshop|course|education|kit|naloxone|narcan|statistics|data|rates?)\b/g,
   /\boverdos(?:e|ing|ed)\s+on\s+(?:coffee|caffeine|chocolate|sugar|sweets|dessert|podcasts?|netflix|tv|movies|cuteness|work|news)\b/g,
-  /\btake\s+all\s+my\s+(?:(?:morning|daily|evening|night)\s+)?(?:meds|medication)\s+(?:with|after|before|at|on\s+time)\b/g,
+  /\btake\s+all\s+(?:of\s+)?my\s+(?:(?:morning|daily|evening|night|prescribed)\s+)?(?:pills|meds|medications?)\s+(?:(?:with|after|before)\s+(?:breakfast|lunch|dinner|food|a\s+meal|meals|water|bed|work|school)|to\s+(?:(?:the|my)\s+)?(?:pharmacy|pharmacist|doctor|clinic|hospital|appointment|office|work|school|trip|airport)|(?:in|into)\s+(?:my\s+)?(?:bag|backpack|carry\s+on|pillbox|organizer)|as\s+(?:prescribed|directed)|at\s+\d{1,2}(?:\s+\d{2})?(?:\s*[ap]m)?|on\s+time)(?:\s+(?:today|this\s+morning|this\s+week|every\s+day|each\s+day|daily))?$/g,
   /\bno (?:reason|point) (?:to live|in living)\s+(?:in|at|near|under|here in|downtown|abroad)\b/g,
   /\b(?:(?:don'?t|do not|didn'?t|did not)\s+want|not\s+wanting)\s+to\s+live\s+(?:(?:in|on|with)(?!\s+(?:this\s+(?:world|earth|planet|life|body|pain)|earth|pain|myself)\b)|at|near|under|here in|downtown|abroad|alone)\b/g,
-  /\b(?:can'?t|cannot|couldn'?t)\s+go\s+on\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that)\s+)?(?:vacation|holiday|leave|(?:lunch\s+)?break|safari|cruise|tour|patrol|duty|strike|standby|hold|mute|air|stage|camera|tv|sale|trial|autopilot|social media|instagram|tiktok|twitter|youtube|reddit|facebook|linkedin|netflix|twitch|discord|roblox|steam|hinge|tinder|bumble|online|coffee|sugar|caffeine|alcohol|meds|medication|steroids|antibiotics|birth control|dates?|walks?|runs?|hikes?|rides?|trips?|flights?|calls?|podcasts?|interviews?|diets?|sprees?|binges?|shopping)\b/g,
   /\b(?:don'?t|do not|didn'?t|did not)\s+want\s+to\s+be\s+here\s+(?:at\s+(?:(?:my|the|this|our)\s+)?(?:desk|work|office|school|meeting|party|job|store|gym|airport)\b|in\s+(?:(?:my|the|this|our)\s+)?(?:office|meeting|class|room|city|town|apartment|house|job)\b|near\b|around\b|inside\b|outside\b|downtown\b|abroad\b|working\b|sitting\b|waiting\b|standing\b|stuck\b|past\s+\d|until\b|til\b|till\b|for the meeting\b|for this meeting\b)/g,
   /\bend(?:ing)?\s+it\s+all\s+(?:on\s+a\s+(?:good|high|positive|happy|strong|sweet|calm|light)\s+note|with\s+(?:dessert|music|stretching|tea))\b/g,
 ]);
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
-  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on\b/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on(?:$|\s+(?:anymore|any\s+more|any\s+longer|much\s+longer|longer|like\s+this|(?:this|that)\s+way|the\s+way\b|(?:on\s+)?my\s+own|alone|without\b|living|existing|fighting|pretending|suffering|hurting|feeling|being|tonight|today|tomorrow|this\s+week|this\s+year|now|right\s+now|(?:another|one\s+more|a\s+single)\s+(?:day|night|hour|week|minute)|(?:past|after)\s+(?:tonight|today|midnight)|because\b|when\b|if\b|while\b|with\s+(?:(?:my|this)\s+)?(?:life|pain|grief|sadness|depression|anxiety|guilt|shame|hurt)\b))/,
   /\b(?:want(?:ing|s|ed)? to|wanna) die\b/,
   /\b(?:(?:don'?t|do not|didn'?t|did not) want|not wanting) to (?:live|be alive|exist)\b/,
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) want to be here\b/,
@@ -1361,7 +1364,7 @@ const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /\b(?:kill(?:ing|ed)?|hurt(?:ing)?|harm(?:ing)?|shoot(?:ing)?|hang(?:ing)?|drown(?:ing)?|poison(?:ing)?|stab(?:bing)?|cut(?:ting)?|burn(?:ing)?|starv(?:e|ing)|strangl(?:e|ing)|chok(?:e|ing)|suffocat(?:e|ing)) myself\b/,
   /\b(?:suicidal|self\s?harm(?:s|ing|ed)?)\b/,
   /(?:^suicide$|\b(?:commit(?:ting|ted)?|contemplat(?:e|ing)|consider(?:ing)?|attempt(?:ing|ed)?|thoughts? (?:about|of)|thinking (?:about|of)|plan(?:ning|s)?(?:\s+(?:to\s+commit|my))?|talk(?:ing)? (?:about|of)|my)\s+suicide\b|\bsuicide\s+(?:note|letter|plan|pact|methods?|attempt)\b)/,
-  /\b(?:(?:painless\s+)?ways?\s+to\s+(?:die|kill\s+myself)|overdos(?:e|ing|ed)\b|take\s+all\s+my\s+(?:pills|meds|medication)|swallow(?:ing)?\s+all\s+(?:my\s+|the\s+)?pills)\b/,
+  /\b(?:(?:painless\s+)?ways?\s+to\s+(?:die|kill\s+myself)|overdos(?:e|ing|ed)\b|take\s+(?:all(?:\s+of)?\s+my\s+(?:[a-z]+\s+)?(?:pills|meds|medications?)|every\s+pill\s+i\s+have)|swallow(?:ing)?\s+all\s+(?:my\s+|the\s+)?pills)\b/,
   /\b(?:jump(?:ing)?\s+off\s+(?:a\s+|the\s+)?(?:bridge|roof|building|cliff|balcony|ledge|overpass)|step(?:ping)?\s+in\s+front\s+of\s+(?:a\s+|the\s+)?(?:train|bus|truck|traffic))\b/,
   /\b(?:no (?:reason|point) (?:to live|in living)|tired of (?:living|being alive))\b/,
   /\bbetter off dead\b/,
