@@ -35,5 +35,8 @@ public class RoutineTest {
         assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", "   "})));
         assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", new String(new char[61]).replace('\0', 'a')})));
         assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", "line\nbreak"})));
+        assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", "sep\u2028line"})));
+        assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", "para\u2029sep"})));
+        assertThrows(IllegalArgumentException.class, () -> Routine.of(7, 0, steps(new String[] {"manual", "bidi\u202espoof"})));
     }
 }

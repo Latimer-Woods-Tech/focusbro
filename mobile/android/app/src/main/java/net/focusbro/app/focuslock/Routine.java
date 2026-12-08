@@ -65,11 +65,12 @@ public final class Routine {
 
     private static String label(String s) {
         if (s == null) throw new IllegalArgumentException("label");
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c > 0x7E) throw new IllegalArgumentException("label control char");
+        }
         String t = s.trim();
         if (t.isEmpty() || t.length() > MAX_LABEL) throw new IllegalArgumentException("label length");
-        for (int i = 0; i < t.length(); i++) {
-            if (Character.isISOControl(t.charAt(i))) throw new IllegalArgumentException("label control char");
-        }
         return t;
     }
 }
