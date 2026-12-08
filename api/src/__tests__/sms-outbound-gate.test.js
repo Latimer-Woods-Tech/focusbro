@@ -2333,17 +2333,79 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(sCeil3.escalated).toBe(0);
   });
 
-  it('P1: recovers active recurring commitment series on next healthy tick when post-latch quiet-hours rollback or post-send materialization fails', async () => {
+  it('P1: recovers active recurring commitment series (even with an older awaiting_time occurrence) and isolates the 1x post-latch rollback retry', async () => {
     db.sqlite.exec(`INSERT INTO commitments (id, user_id, title, start_at, channel, recurrence, local_time, timezone, status)
-      VALUES ('cm_rec_heal', 'u1', 'evening journal', '2026-07-06T19:55:00.000Z', 'text', 'daily', '19:55', 'UTC', 'active');
+      VALUES ('cm_rec_heal', 'u1', 'evening journal', '2026-07-05T19:55:00.000Z', 'text', 'daily', '19:55', 'UTC', 'active');
       UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_rec_retry_once', 'cm_rec_heal', 'u1', '2026-07-06T19:55:00.000Z', 'text', 'pending');`);
+
+    // (a) Isolate 1x post-latch rollback retry: fail ONLY the 1st rollback UPDATE attempt and let the 2nd succeed on the SAME tick!
+    const preQuietTick = '2026-07-06T19:59:58.000Z';
+    let clockRetryMs = Date.parse(preQuietTick);
+    let firstRetryAttempts = 0;
+    const failFirstRollbackOnlyDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'sent'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  clockRetryMs += 5000; // 19:59:58Z -> 20:00:03Z quiet hours!
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'pending', delivered_at = NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  firstRetryAttempts++;
+                  if (firstRetryAttempts === 1) throw new Error('transient_first_rollback_boom');
+                  return bound.run();
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyRetry = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyRetry);
+    const sRetry = await runDueCheckins(
+      { DB: failFirstRollbackOnlyDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: preQuietTick, clockMs: () => clockRetryMs },
+    );
+    expect(firstRetryAttempts).toBe(2);
+    expect(telnyxCalls(spyRetry)).toHaveLength(0);
+    expect(sRetry).toMatchObject({ sent: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT status, delivered_at, attempts, next_attempt_at FROM commitment_checkins WHERE id = 'ci_rec_retry_once'`).get()).toEqual({
+      status: 'pending', delivered_at: null, attempts: 0, next_attempt_at: '2026-07-07T08:00:00.000Z',
+    });
+
+    // (b) Both rollback attempts throw while an OLDER occurrence ('2026-07-05T19:55:00.000Z') sits in 'awaiting_time':
+    // Next healthy tick MUST NOT let the older 'awaiting_time' row suppress orphan recovery!
+    db.sqlite.exec(`DELETE FROM sms_send_counters;
+      DELETE FROM commitment_checkins WHERE commitment_id = 'cm_rec_heal';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_older_awaiting', 'cm_rec_heal', 'u1', '2026-07-05T19:55:00.000Z', 'text', 'awaiting_time', '2026-07-05T19:55:00.000Z');
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
         VALUES ('ci_rec_rollback_fail', 'cm_rec_heal', 'u1', '2026-07-06T19:55:00.000Z', 'text', 'pending');`);
 
-    // Tick 1: starts at 19:59:58Z; during preLatch await, clock crosses into 20:00:03Z quiet hours AND D1 fails the rollback UPDATE!
-    const preQuietTick = '2026-07-06T19:59:58.000Z';
     let clockMsVal = Date.parse(preQuietTick);
-    let rollbackFailed = false;
+    let rollbackFailedCount = 0;
     const failRollbackDb = {
       prepare(sql) {
         const stmt = db.prepare(sql);
@@ -2367,7 +2429,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
             bind() {
               return {
                 async run() {
-                  rollbackFailed = true;
+                  rollbackFailedCount++;
                   throw new Error('rollback_d1_write_boom');
                 },
               };
@@ -2385,15 +2447,16 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       { DB: failRollbackDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
       { now: preQuietTick, clockMs: () => clockMsVal },
     );
-    expect(rollbackFailed).toBe(true);
+    expect(rollbackFailedCount).toBe(2);
     expect(telnyxCalls(spyTick1)).toHaveLength(0);
 
-    // Tick 2 (next healthy D1 tick at 20:01:00Z): sends ZERO night/duplicate SMS AND self-heals the active recurring series by materializing tomorrow's 19:55Z pending occurrence!
+    // Tick 2 (next healthy D1 tick at 20:01:00Z): sends ZERO night/duplicate SMS AND self-heals the active recurring series despite ci_older_awaiting!
     const spyTick2 = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spyTick2);
     const sHeal = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T20:01:00.000Z' });
     expect(telnyxCalls(spyTick2)).toHaveLength(0);
     expect(sHeal.materialized).toBe(1);
+    expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_older_awaiting'`).get().status).toBe('awaiting_time');
     const openRows = db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE commitment_id = 'cm_rec_heal' AND status = 'pending'`).all();
     expect(openRows).toEqual([{ status: 'pending', scheduled_for: '2026-07-07T19:55:00.000Z' }]);
   });
@@ -2449,5 +2512,184 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spyBadCmTz)).toHaveLength(0);
     expect(sBadCmDue.sent).toBe(0);
     expect(sBadCmEsc.escalated).toBe(0);
+  });
+
+  it('P1: enforces active pro_purchases entitlement across scheduled and escalation post-meter SELECT and pre-fetch latches when Pro is refunded mid-tick', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps_pro_ref', 'u1', 'https://fcm.googleapis.com/fcm/send/sub_pro_ref', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    seedCm(db, { id: 'ci_pro_sched_meter', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    // (a1) Scheduled check-in: Pro purchase refunded during reserveSmsSegments -> 0 Telnyx SMS calls, falls back to Free Web Push!
+    let schedMeterCalls = 0;
+    const refundDuringMeterDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          schedMeterCalls++;
+          db.sqlite.exec(`UPDATE pro_purchases SET refunded_at = CURRENT_TIMESTAMP WHERE user_id = 'u1'`);
+        }
+        return res;
+      },
+    };
+    const spySched1 = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spySched1);
+    const sSched1 = await runDueCheckins({ DB: refundDuringMeterDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(schedMeterCalls).toBe(1);
+    expect(telnyxCalls(spySched1)).toHaveLength(0);
+    expect(spySched1.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(sSched1.sent).toBe(1);
+
+    // (a2) Scheduled check-in: Pro purchase refunded AFTER post-meter SELECT and BEFORE scheduled pre-fetch latch UPDATE -> 0 Telnyx SMS calls, falls back to Free Web Push!
+    db.sqlite.exec(`DELETE FROM sms_send_counters;
+      DELETE FROM commitment_checkins;
+      UPDATE pro_purchases SET refunded_at = NULL WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_pro_sched_latch', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    let schedRefundedBeforeLatch = false;
+    const refundBeforeLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/LEFT JOIN contact_consent/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!schedRefundedBeforeLatch) {
+                    schedRefundedBeforeLatch = true;
+                    db.sqlite.exec(`UPDATE pro_purchases SET refunded_at = CURRENT_TIMESTAMP WHERE user_id = 'u1'`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const spySched2 = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spySched2);
+    const sSched2 = await runDueCheckins({ DB: refundBeforeLatchDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(schedRefundedBeforeLatch).toBe(true);
+    expect(telnyxCalls(spySched2)).toHaveLength(0);
+    expect(spySched2.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(sSched2.sent).toBe(1);
+
+    // (b1) Escalation: Pro purchase refunded right after runEscalations scan query (before claim UPDATE) -> claim EXISTS blocks BEFORE metering!
+    db.sqlite.exec(`DELETE FROM sms_send_counters;
+      DELETE FROM commitment_checkins;
+      UPDATE pro_purchases SET refunded_at = NULL WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_pro_esc_claim', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    let escClaimMeter = 0;
+    const refundEscPreClaimDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        if (/FROM commitment_checkins c[\s\S]*escalated_at IS NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const res = await bound.all();
+                  db.sqlite.exec(`UPDATE pro_purchases SET refunded_at = CURRENT_TIMESTAMP WHERE user_id = 'u1'`);
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) escClaimMeter++;
+        return db.batch(stmts);
+      },
+    };
+    const spyEsc1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc1);
+    const sEsc1 = await runEscalations({ DB: refundEscPreClaimDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(escClaimMeter).toBe(0);
+    expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_pro_esc_claim'`).get().escalated_at).toBeNull();
+    expect(telnyxCalls(spyEsc1)).toHaveLength(0);
+    expect(sEsc1.escalated).toBe(0);
+
+    // (b2) Escalation: Pro purchase refunded during reserveSmsSegments -> post-meter SELECT blocks with 0 Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE pro_purchases SET refunded_at = NULL WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_pro_esc_meter', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const spyEsc2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc2);
+    const sEsc2 = await runEscalations({ DB: refundDuringMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(schedMeterCalls).toBe(2);
+    expect(telnyxCalls(spyEsc2)).toHaveLength(0);
+    expect(sEsc2.escalated).toBe(0);
+
+    // (b3) Escalation: Pro purchase refunded AFTER post-meter SELECT and BEFORE escalation pre-fetch latch UPDATE -> 0 Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE pro_purchases SET refunded_at = NULL WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_pro_esc_latch', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    schedRefundedBeforeLatch = false;
+    const spyEsc3 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc3);
+    const sEsc3 = await runEscalations({ DB: refundBeforeLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(schedRefundedBeforeLatch).toBe(true);
+    expect(telnyxCalls(spyEsc3)).toHaveLength(0);
+    expect(sEsc3.escalated).toBe(0);
+  });
+
+  it('P1: classifies upstream Telnyx 10DLC 40300/40310 carrier opt-out rejection as terminal opted_out (0 retries) and revokes stale D1 consent', async () => {
+    seedCm(db, { id: 'ci_carrier_40300', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spy40300 = vi.fn(async () => new Response(JSON.stringify({
+      errors: [{ code: '40300', title: 'Unable to send to unsubscribed recipient', detail: 'Recipient opted out via carrier STOP.' }],
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', spy40300);
+
+    const sDue = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy40300)).toHaveLength(1);
+    expect(sDue).toMatchObject({ sent: 0, retry: 0, failed: 0, skipped: 1 });
+    expect(db.sqlite.prepare(`SELECT status, delivered_at, last_error FROM commitment_checkins WHERE id = 'ci_carrier_40300'`).get()).toEqual({
+      status: 'skipped', delivered_at: null, last_error: 'opted_out',
+    });
+    expect(db.sqlite.prepare(`SELECT status, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'revoked', revoke_source: 'carrier_opt_out',
+    });
+
+    // Re-grant in D1 to simulate out-of-sync D1 state on sendSms (40310) -> sendSms returns false and revokes stale D1 consent!
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    const spy40310 = vi.fn(async () => new Response(JSON.stringify({
+      errors: [{ code: '40310', title: 'Opted-out destination' }],
+    }), { status: 422, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', spy40310);
+    const okSend = await sendSms({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, '+15557650001', 'Checked in.', undefined, { scopeKey: 'u1', nowISO: DAYTIME });
+    expect(okSend).toBe(false);
+    expect(db.sqlite.prepare(`SELECT status, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'revoked', revoke_source: 'carrier_opt_out',
+    });
   });
 });

@@ -25,7 +25,7 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, isValidIanaTimezone, isWithinQuietHours, localHour, nextInstantWhere } from './consent.js';
+import { evaluateContactGate, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, nextInstantWhere, revokeCarrierOptOutConsent } from './consent.js';
 import { hasVerifiedTextChannel } from './phone-verify.js';
 import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
@@ -562,10 +562,10 @@ async function deliverText(env, row, message, opts = {}) {
                  THEN COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = u.id), 'text')
                  ELSE 'text'
             END AS escalation_ceiling,
-            CASE WHEN ? = 'escalation'
+            CASE WHEN ? IN ('scheduled', 'escalation')
                  THEN EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = u.id AND pp.status = 'paid' AND pp.refunded_at IS NULL)
                  ELSE 1
-            END AS escalation_pro_ok
+            END AS pro_ok
        FROM users u
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
@@ -617,11 +617,14 @@ async function deliverText(env, row, message, opts = {}) {
     if (commitmentId && state.commitment_status !== 'active') {
       return { blocked: { status: 'skipped', detail: 'commitment_inactive' } };
     }
+    if (latchMode === 'scheduled' && Number(state.pro_ok) !== 1) {
+      return { blocked: { status: 'skipped', detail: 'text_is_pro', fallbackToPush: true } };
+    }
     if (latchMode === 'escalation') {
       if (state.escalation_ceiling === 'none') {
         return { blocked: { status: 'skipped', detail: 'ceiling_none' } };
       }
-      if (Number(state.escalation_pro_ok) !== 1) {
+      if (Number(state.pro_ok) !== 1) {
         return { blocked: { status: 'skipped', detail: 'not_pro' } };
       }
     }
@@ -675,7 +678,8 @@ async function deliverText(env, row, message, opts = {}) {
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
             AND COALESCE(TRIM(c.timezone), '') = ?
        )
-       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`;
+       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')
+       AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`;
     const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz];
 
     let preLatch = null;
@@ -694,8 +698,7 @@ async function deliverText(env, row, message, opts = {}) {
               SET escalated_at = ?
             WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?
               ${consentAndParentExistsSql}
-              AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'
-              AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
+              AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'`
         ).bind(claimedEscalatedAt, checkinId, claimedEscalatedAt, ...consentBinds).run();
       }
     } catch {
@@ -721,6 +724,16 @@ async function deliverText(env, row, message, opts = {}) {
     }
   }
 
+  // Distributed serialization & upstream carrier causality:
+  // `preLatch` above is the atomic SQLite serialization point in Cloudflare D1 (folding
+  // verified phone, granted consent, pinned quiet-hours/timezone, active Pro purchase,
+  // active commitment, and unanswered occurrence state into one D1 statement). Across D1
+  // and external api.telnyx.com there is no cross-vendor two-phase commit (every D1 call
+  // has non-zero RPC return flight after SQLite commits). Any opt-out committed in D1
+  // before `preLatch` is atomically rejected (`changes === 0`, 0 Telnyx calls); any
+  // carrier `STOP` texted by the recipient reaches Telnyx's 10DLC gateway (+17176070456)
+  // ahead of FocusBro's inbound webhook and is blocked upstream at Telnyx with `40300` /
+  // `40310` (handled below as terminal `opted_out` with immediate D1 consent convergence).
   // Synchronous post-latch clock re-check — ZERO awaits between this check and fetch(...)!
   const postLatchNowISO = currentDeliveryNowISO();
   let postLatchDeferredUntil = null;
@@ -767,11 +780,24 @@ async function deliverText(env, row, message, opts = {}) {
   }).catch((e) => ({ ok: false, status: 0, _netErr: e && e.message }));
 
   if (res.ok) return { status: 'sent', detail: 'text', preLatched: Boolean(preLatchedAt), preLatchedAt };
+  const status = Number(res.status) || 0;
+  if (!res._netErr && status >= 400 && status < 500 && typeof res.text === 'function') {
+    const errBody = await res.text().catch(() => '');
+    if (isTelnyxOptOutRejection(status, errBody)) {
+      await revokeCarrierOptOutConsent(env, { to, userId: row && row.user_id });
+      return {
+        status: 'skipped',
+        detail: 'opted_out',
+        carrierOptOut: true,
+        preLatched: Boolean(preLatchedAt),
+        preLatchedAt,
+      };
+    }
+  }
   // For scheduled SMS, only an explicit HTTP 4xx response (excluding 408 timeout)
   // proves Telnyx rejected the request prior to acceptance; network errors, 408,
   // and 5xx are uncertain and park fail-closed so lease sweep / retry never resends
   // a potentially queued SMS.
-  const status = Number(res.status) || 0;
   const uncertainAcceptance = Boolean(res._netErr) || status === 0 || status === 408 || status >= 500;
   const permanent = preLatchedAt
     ? (uncertainAcceptance || isPermanentDeliveryError(status))
@@ -823,18 +849,36 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = NULL, last_error = 'lease_expired'
         WHERE status = 'sending' AND (lease_until IS NULL OR lease_until < ?)`
     ).bind(now);
+    const orphanRecurringWhereSql =
+      `WHERE m.status = 'active'
+         AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
+         AND EXISTS (
+           SELECT 1 FROM commitment_checkins prev
+            WHERE prev.commitment_id = m.id
+              AND prev.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM commitment_checkins open_ck
+            WHERE open_ck.commitment_id = m.id
+              AND (
+                open_ck.status IN ('pending', 'sending')
+                OR (
+                  open_ck.status = 'awaiting_time'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM commitment_checkins newer
+                     WHERE newer.commitment_id = m.id
+                       AND newer.id <> open_ck.id
+                       AND newer.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+                       AND newer.scheduled_for >= open_ck.scheduled_for
+                  )
+                )
+              )
+         )`;
     const orphanProbeStmt = env.DB.prepare(
       `UPDATE commitments SET updated_at = updated_at
         WHERE id IN (
           SELECT m.id FROM commitments m
-           WHERE m.status = 'active'
-             AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
-             AND EXISTS (SELECT 1 FROM commitment_checkins prev WHERE prev.commitment_id = m.id)
-             AND NOT EXISTS (
-               SELECT 1 FROM commitment_checkins open_ck
-                WHERE open_ck.commitment_id = m.id
-                  AND open_ck.status IN ('pending', 'sending', 'awaiting_time')
-             )
+           ${orphanRecurringWhereSql}
            LIMIT 1
         )`
     );
@@ -860,11 +904,27 @@ export async function runDueCheckins(rawEnv, opts = {}) {
            FROM commitments m
           WHERE m.status = 'active'
             AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
-            AND EXISTS (SELECT 1 FROM commitment_checkins prev WHERE prev.commitment_id = m.id)
+            AND EXISTS (
+              SELECT 1 FROM commitment_checkins prev
+               WHERE prev.commitment_id = m.id
+                 AND prev.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+            )
             AND NOT EXISTS (
               SELECT 1 FROM commitment_checkins open_ck
                WHERE open_ck.commitment_id = m.id
-                 AND open_ck.status IN ('pending', 'sending', 'awaiting_time')
+                 AND (
+                   open_ck.status IN ('pending', 'sending')
+                   OR (
+                     open_ck.status = 'awaiting_time'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM commitment_checkins newer
+                        WHERE newer.commitment_id = m.id
+                          AND newer.id <> open_ck.id
+                          AND newer.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+                          AND newer.scheduled_for >= open_ck.scheduled_for
+                     )
+                   )
+                 )
             )
           LIMIT ?`
       ).bind(Math.min(limit, 25)).all();
@@ -1165,14 +1225,13 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         }
       } else if (outcome.status === 'skipped') {
         // Terminal park, no shame, no retry storm: either no channel is available
-        // for this user, or the moment aged out (detail 'stale'). Both leave the
-        // occupancy queue and, for a recurring commitment, let the next
-        // occurrence materialize below so the rhythm continues on-beat.
+        // for this user, carrier reported opt-out, or the moment aged out (detail 'stale').
+        const nextAttempts = (Number(row.attempts) || 0) + 1;
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = 'skipped', attempts = COALESCE(attempts,0) + 1, last_error = ?, lease_until = NULL
+              SET status = 'skipped', attempts = ?, last_error = ?, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
-        ).bind(outcome.detail, row.checkin_id, ...ours.binds).run();
+        ).bind(nextAttempts, outcome.detail, row.checkin_id, ...ours.binds).run();
         if (!changed(res)) summary.superseded++;
         else { if (outcome.detail === 'stale') summary.stale++; else summary.skipped++; leftPending = true; }
       } else {

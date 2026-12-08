@@ -428,6 +428,69 @@ export async function verifyTelnyxSignature(publicKeyB64, rawBody, timestamp, si
  * inbound reply so a text check-in is a real two-way conversation.
  * @returns {Promise<boolean>} true if the carrier accepted the message
  */
+/**
+ * True when a Telnyx 4xx HTTP response reports an upstream carrier / 10DLC opt-out
+ * rejection (`40300` / `40310` or unsubscribed/opted-out error detail).
+ */
+export function isTelnyxOptOutRejection(status, rawBody) {
+  const s = Number(status) || 0;
+  if (s < 400 || s >= 500 || !rawBody) return false;
+  const text = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody);
+  try {
+    const parsed = typeof rawBody === 'object' ? rawBody : JSON.parse(text);
+    const errors = parsed && Array.isArray(parsed.errors) ? parsed.errors : [];
+    for (const err of errors) {
+      const code = err && err.code != null ? String(err.code).trim() : '';
+      if (code === '40300' || code === '40310') return true;
+      const msg = `${(err && err.title) || ''} ${(err && err.detail) || ''}`;
+      if (/\b(?:unsubscribed|opted[\s-]*out)\b/i.test(msg)) return true;
+    }
+  } catch {
+    if (/"code"\s*:\s*"?(?:40300|40310)"?/.test(text)) return true;
+  }
+  return false;
+}
+
+/**
+ * Best-effort convergence when Telnyx rejects an outbound SMS with `40300`/`40310`
+ * because the recipient texted `STOP` at the carrier gateway ahead of webhook delivery.
+ */
+export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}) {
+  const trimmedTo = typeof to === 'string' ? to.trim() : '';
+  if (!env || !env.DB || !trimmedTo) return;
+  try {
+    if (userId) {
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = datetime('now'),
+                revoke_source = CASE
+                  WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
+                  THEN 'phone_changed'
+                  ELSE 'carrier_opt_out'
+                END,
+                updated_at = datetime('now')
+          WHERE user_id = ?1 AND channel = 'text' AND status = 'granted'
+            AND phone IS NOT NULL AND TRIM(phone) = ?2`
+      ).bind(userId, trimmedTo).run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = datetime('now'),
+                revoke_source = CASE
+                  WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
+                  THEN 'phone_changed'
+                  ELSE 'carrier_opt_out'
+                END,
+                updated_at = datetime('now')
+          WHERE channel = 'text' AND status = 'granted'
+            AND phone IS NOT NULL AND TRIM(phone) = ?1`
+      ).bind(trimmedTo).run();
+    }
+  } catch { /* best-effort D1 convergence */ }
+}
+
 export async function sendSms(env, to, text, fromOverride, opts = {}) {
   try {
     if (!env || !env.TELNYX_API_KEY || !(fromOverride || env.TELNYX_FROM_NUMBER)) return false;
@@ -464,7 +527,16 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       },
       body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text: outboundText }),
     }).catch(() => ({ ok: false }));
-    return !!(res && res.ok);
+    if (res && res.ok) return true;
+    const status = Number(res && res.status) || 0;
+    if (!isOtp && status >= 400 && status < 500 && res && typeof res.text === 'function') {
+      const errBody = await res.text().catch(() => '');
+      if (isTelnyxOptOutRejection(status, errBody)) {
+        const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
+        await revokeCarrierOptOutConsent(env, { to, userId: consentUserId });
+      }
+    }
+    return false;
   } catch (err) {
     console.error('[consent] sendSms error:', err && err.message);
     return false;

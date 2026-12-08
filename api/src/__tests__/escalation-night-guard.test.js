@@ -65,7 +65,7 @@ function makeDB(row) {
           if (/SELECT\s+timezone\s+FROM contact_consent/.test(sql)) {
             return { timezone: CONSENT_NO_QUIET.timezone };
           }
-          if (/LEFT JOIN contact_consent/.test(sql)) return { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00', consent_status: CONSENT_NO_QUIET.status, consent_phone: CONSENT_NO_QUIET.phone, quiet_start: CONSENT_NO_QUIET.quiet_start, quiet_end: CONSENT_NO_QUIET.quiet_end, consent_timezone: CONSENT_NO_QUIET.timezone, commitment_status: 'active', occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1 };
+          if (/LEFT JOIN contact_consent/.test(sql)) return { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00', consent_status: CONSENT_NO_QUIET.status, consent_phone: CONSENT_NO_QUIET.phone, quiet_start: CONSENT_NO_QUIET.quiet_start, quiet_end: CONSENT_NO_QUIET.quiet_end, consent_timezone: CONSENT_NO_QUIET.timezone, commitment_status: 'active', occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 };
           // evaluateContactGate's read.
           if (/FROM contact_consent/.test(sql)) return CONSENT_NO_QUIET;
           // deliverText's phone read.
