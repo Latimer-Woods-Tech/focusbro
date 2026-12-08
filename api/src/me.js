@@ -567,6 +567,140 @@ export function emptyWordTitlePromptCopy() {
   return 'What will you do? Pick at least one thing.';
 }
 
+/** Calm confirmation note shown when /me/ is pre-filled via ?import_title= (TB-4 / FB-MR-12). */
+export function importPrefillNoteCopy() {
+  return 'Review this check-in and save when you\u2019re ready.';
+}
+
+/**
+ * Convert a validated 24-hour `HH:MM` (`00:00`..`23:59`) clock string into an explicit
+ * 12-hour `h:mmam` / `h:mmpm` string that `parseWhenReply` accepts across all 24 hours
+ * (including `00:00`..`05:59`, where bare 24h small hours without explicit `am` are rejected).
+ *
+ * @param {string} hhmm
+ * @returns {string|null}
+ */
+export function format24hToMeridiem(hhmm) {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm == null ? '' : hhmm).trim());
+  if (!m) return null;
+  const h24 = Number(m[1]);
+  const mm = m[2];
+  const mer = h24 < 12 ? 'am' : 'pm';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${mm}${mer}`;
+}
+
+function stripAsciiControlChars(value) {
+  const s = String(value);
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) out += s[i];
+  }
+  return out;
+}
+
+function isValidCalendarDate(year, month, day) {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function parseImportAtValue(rawAt, nowMs) {
+  if (rawAt == null) return null;
+  const cleaned = stripAsciiControlChars(rawAt).trim();
+  if (!cleaned) return null;
+  if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(cleaned)) {
+    return cleaned;
+  }
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|([+-])(\d{2}):?(\d{2}))$/i.exec(
+    cleaned,
+  );
+  if (!isoMatch) return null;
+  const year = Number(isoMatch[1]);
+  const month = Number(isoMatch[2]);
+  const day = Number(isoMatch[3]);
+  const hour = Number(isoMatch[4]);
+  const minute = Number(isoMatch[5]);
+  const second = isoMatch[6] == null ? 0 : Number(isoMatch[6]);
+  if (!isValidCalendarDate(year, month, day)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (isoMatch[8]) {
+    const offH = Number(isoMatch[9]);
+    const offM = Number(isoMatch[10]);
+    if (offH > 23 || offM > 59) return null;
+  }
+  const ts = Date.parse(cleaned);
+  if (Number.isNaN(ts)) return null;
+  const minMs = nowMs + 60 * 1000;
+  const maxMs = nowMs + 365 * 24 * 60 * 60 * 1000;
+  if (ts < minMs || ts > maxMs) return null;
+  return cleaned;
+}
+
+/**
+ * Parse and validate consented `/me/?import_title=...&import_at=...` pre-fill parameters (TB-4 / FB-MR-12).
+ *
+ * @param {string|URL|URLSearchParams|Record<string, unknown>|null|undefined} searchOrParams
+ * @param {{ nowMs?: number }} [opts]
+ * @returns {{ title: string, at: string|null }|null}
+ */
+export function parseMeImportParams(searchOrParams, opts = {}) {
+  if (searchOrParams == null) return null;
+  let getter = null;
+  try {
+    if (searchOrParams instanceof URLSearchParams) {
+      getter = (k) => searchOrParams.get(k);
+    } else if (searchOrParams instanceof URL) {
+      getter = (k) => searchOrParams.searchParams.get(k);
+    } else if (typeof searchOrParams === 'string') {
+      const s = searchOrParams.trim();
+      const qIdx = s.indexOf('?');
+      let qs = '';
+      if (qIdx !== -1) {
+        const hIdx = s.indexOf('#', qIdx);
+        qs = hIdx === -1 ? s.slice(qIdx + 1) : s.slice(qIdx + 1, hIdx);
+      } else if (!/^https?:\/\//i.test(s)) {
+        const hIdx = s.indexOf('#');
+        qs = hIdx === -1 ? s : s.slice(0, hIdx);
+      }
+      const sp = new URLSearchParams(qs);
+      getter = (k) => sp.get(k);
+    } else if (typeof searchOrParams === 'object') {
+      if (typeof searchOrParams.get === 'function') {
+        getter = (k) => searchOrParams.get(k);
+      } else if (
+        typeof searchOrParams.search === 'string' &&
+        !Object.prototype.hasOwnProperty.call(searchOrParams, 'import_title')
+      ) {
+        const sp = new URLSearchParams(searchOrParams.search);
+        getter = (k) => sp.get(k);
+      } else {
+        getter = (k) => (searchOrParams[k] == null ? null : String(searchOrParams[k]));
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!getter) return null;
+
+  const rawTitle = getter('import_title');
+  if (rawTitle == null) return null;
+  const title = stripAsciiControlChars(rawTitle).replace(/\s+/g, ' ').trim();
+  if (title.length < 1 || title.length > 140) return null;
+
+  const nowMs =
+    opts && typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs)
+      ? opts.nowMs
+      : Date.now();
+  const at = parseImportAtValue(getter('import_at'), nowMs);
+  return { title, at };
+}
+
 /**
  * Every consumer-page string the design-LAW test scans. Kept in one place so a
  * new label can never slip onto the page without the banned-word gate seeing it.
@@ -696,16 +830,12 @@ export function meCopySurface() {
     optionalWordSlotLabelCopy(2),
     optionalWordSlotLabelCopy(3),
     emptyWordTitlePromptCopy(),
+    importPrefillNoteCopy(),
     ...COMMITMENT_STATUSES.map((s) => statusPresentation(s).label),
   ];
 }
 
-/**
- * Render the self-contained consumer accountability page (/me/).
- * No server state is needed — the page authenticates client-side and reads the
- * accountability API. Returns an HTML string.
- */
-export function renderMePage() {
+function buildMePageScript() {
   const A = checkinActionLabels();
   const KEPT_NOTE = keptWithNoteActionLabel();
   const KEPT_NOTE_PROMPT = keptNotePromptCopy();
@@ -720,310 +850,7 @@ export function renderMePage() {
   const VIEW = detailActionLabel();
   const NEXT_LABEL = listNextCheckinLabelCopy();
   const NEXT_WAITING = listNextCheckinWaitingCopy();
-  return `${pageHead({ title: 'Your word — FocusBro', description: 'Give your word, keep it, and watch your kept-word streak grow. FocusBro checks in — an ally, never a scold.', maxWidth: 720 })}
-<body>
-${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly report' }, { href: '/coach/', label: 'Coach view' }, { href: '/pro/', label: 'Pro', cls: 'pro-framing' }, { href: '/about.html', label: 'About' }])}
-<main>
-<h1>Your word</h1>
-<p class="intro">${mePageIntroCopy()}</p>
-
-<div id="signin" class="card hidden">
-  <h2 id="signinTitle">Sign in</h2>
-  <p class="muted">Give your word, keep it, and I’ll check in. Your streak lives with your account.</p>
-  <form id="signinForm">
-    <label for="email">Email</label>
-    <input id="email" type="email" placeholder="you@example.com" autocomplete="username" required />
-    <label for="password">Password</label>
-    <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
-    <div class="actions">
-      <button type="submit" id="signinSubmit">Sign in</button>
-      <button type="button" class="secondary" id="toggleMode">Create an account</button>
-    </div>
-  </form>
-  <p class="err hidden" id="signinErr"></p>
-</div>
-
-<div id="app" class="hidden">
-  <p class="muted"><a href="#" id="signout">Sign out</a></p>
-  <p class="muted hidden" id="anonNote">No account needed. Give your word and I’ll hold it in this browser. <a href="#" id="signinLink">Have an account? Sign in</a></p>
-  <div id="firstRun" class="card firstrun hidden">
-    <h2>${firstRunHeadingCopy()}</h2>
-    <p class="streakmsg">${firstRunBodyCopy()}</p>
-    <p class="muted" style="margin-bottom:6px;">${firstRunExamplesLabel()}</p>
-    <div class="seedrow" id="seedRow">${firstRunExamples()
-      .map((t) => `<button type="button" class="seed" data-seed="${t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}">${t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</button>`)
-      .join('')}</div>
-  </div>
-
-  <div id="reentry" class="card firstrun hidden">
-    <h2>${reentryHeadingCopy()}</h2>
-    <p class="streakmsg">${reentryBodyCopy()}</p>
-    <div class="actions"><button type="button" data-next-word>${nextWordActionLabel()}</button></div>
-  </div>
-
-  <div id="returnWelcome" class="card firstrun hidden">
-    <h2>${returnWelcomeHeadingCopy()}</h2>
-    <p class="streakmsg">${returnWelcomeBodyCopy()}</p>
-    <div class="actions"><button type="button" data-next-word>${nextWordActionLabel()}</button></div>
-  </div>
-
-  <div class="card">
-    <div class="streakwrap">
-      <div class="streak" id="streakNum">0<small>${streakHeadingCopy()}</small></div>
-      <div class="streakmsg" id="streakMsg"></div>
-    </div>
-    <div class="streakbest hidden" id="streakBest"></div>
-    <div class="streakmilestone hidden" id="streakMilestone"></div>
-    <div class="streaklandmark hidden" id="streakLandmark"></div>
-    <div class="streakrecord hidden" id="streakRecord"></div>
-  </div>
-
-  <div class="card hidden" id="morningRoutineCard" hidden>
-    <div class="commit">
-      <h2>${morningRoutineHeadingCopy()}</h2>
-      <span class="pill active" id="mrStatus"></span>
-    </div>
-    <p class="muted">${morningRoutineSubcopy()}</p>
-    <form id="mrForm">
-      <div class="row">
-        <div>
-          <label for="mrTime">${morningRoutineTimeLabelCopy()}</label>
-          <input id="mrTime" type="time" value="07:30" required />
-        </div>
-      </div>
-      <label style="display:flex; gap:8px; align-items:flex-start; margin-top:10px; width:100%;">
-        <input id="mrTodayList" type="checkbox" checked style="width:auto; margin-top:3px;" />
-        <span>${morningRoutineTodayListLabelCopy()}</span>
-      </label>
-      <p class="muted" id="mrTodayHint" style="margin:4px 0 8px; width:100%;">${morningRoutineTodayListHintCopy()}</p>
-      <div class="row" style="width:100%;">
-        <div>
-          <label for="mrManual1">${morningRoutineManualStepLabelCopy(1)}</label>
-          <input id="mrManual1" type="text" maxlength="60" placeholder="Drink a glass of water" autocomplete="off" />
-        </div>
-        <div>
-          <label for="mrManual2">${morningRoutineManualStepLabelCopy(2)}</label>
-          <input id="mrManual2" type="text" maxlength="60" placeholder="Stretch for two minutes" autocomplete="off" />
-        </div>
-      </div>
-      <div class="actions"><button type="submit" id="mrSave">${morningRoutineSaveButtonCopy()}</button></div>
-    </form>
-    <p class="ok hidden" id="mrMsg" role="status"></p>
-    <p class="err hidden" id="mrErr" role="alert"></p>
-  </div>
-
-  <div class="card">
-    <h2>${giveWordHeadingCopy()}</h2>
-    <p class="next-step hidden" id="carryNote">${carryOverNoteCopy()}</p>
-    <form id="commitForm">
-      <label for="title">What will you do?</label>
-      <input id="title" type="text" placeholder="start the taxes" maxlength="200" required />
-      <details id="moreWords" style="width:100%; margin-top:4px;">
-        <summary class="muted" style="cursor:pointer;">${optionalMoreWordsSummaryCopy()}</summary>
-        <label for="title2">${optionalWordSlotLabelCopy(2)}</label>
-        <input id="title2" type="text" placeholder="drink a glass of water" maxlength="200" />
-        <label for="title3">${optionalWordSlotLabelCopy(3)}</label>
-        <input id="title3" type="text" placeholder="stretch for two minutes" maxlength="200" />
-      </details>
-      <div class="row">
-        <div>
-          <label for="startAt">When?</label>
-          <input id="startAt" type="text" placeholder="${inAppWhenExamplesText()}" autocomplete="off" required />
-        </div>
-        <div>
-          <label for="persona">Companion tone</label>
-          <select id="persona">
-            <option value="ally">Calm ally</option>
-            <option value="hype">Hype</option>
-          </select>
-        </div>
-        <div>
-          <label for="channel">Check-in by</label>
-          <select id="channel">
-            <option value="push">Push notification</option>
-            <option value="text">Text</option>
-          </select>
-          <p class="muted hidden pro-framing" id="channelPro">${proChannelNoteCopy()} <a class="pro-buy" href="/pro/">See Pro</a></p>
-        </div>
-        <div>
-          <label for="repeat">Repeat</label>
-          <select id="repeat">
-            <option value="none">Just once</option>
-            <option value="daily">Every day</option>
-            <option value="weekdays">Weekdays</option>
-          </select>
-        </div>
-      </div>
-      <p class="muted" id="repeatHint">Pick a repeat and I’ll check in at the same time each day — the same warm nudge, on a rhythm.</p>
-      <div class="actions"><button type="submit">Give my word</button></div>
-    </form>
-    <p class="ok hidden" id="commitMsg"></p>
-    <p class="err hidden" id="commitErr"></p>
-  </div>
-
-  <div id="list"></div>
-
-  <div class="card hidden" id="momentumCard">
-    <h2>${momentumSelfHeadingCopy()}</h2>
-    <div id="momentum"></div>
-    <p class="latest-note hidden" id="latestNote"></p>
-  </div>
-
-  <div class="card hidden" id="powerHoursCard">
-    <h2>${powerHoursHeadingCopy()}</h2>
-    <p class="muted">${powerHoursIntroCopy()}</p>
-    <p class="powerhours" id="powerHours"></p>
-  </div>
-
-  <div class="card hidden" id="bestDayCard">
-    <h2>${bestDayHeadingCopy()}</h2>
-    <p class="muted">${bestDayIntroCopy()}</p>
-    <p class="bestday" id="bestDay"></p>
-  </div>
-
-  <div class="card hidden" id="keepingSinceCard">
-    <h2>${keepingSinceHeadingCopy()}</h2>
-    <p class="muted">${keepingSinceIntroCopy()}</p>
-    <p class="keepingsince" id="keepingSince"></p>
-  </div>
-
-  <div class="card hidden" id="showedUpDaysCard">
-    <h2>${showedUpDaysHeadingCopy()}</h2>
-    <p class="muted">${showedUpDaysIntroCopy()}</p>
-    <p class="showedupdays" id="showedUpDays"></p>
-  </div>
-
-  <div class="card hidden" id="powerDayCard">
-    <h2>${powerDayHeadingCopy()}</h2>
-    <p class="muted">${powerDayIntroCopy()}</p>
-    <p class="powerday" id="powerDay"></p>
-  </div>
-
-  <div class="card hidden" id="typicalDayCard">
-    <h2>${typicalDayHeadingCopy()}</h2>
-    <p class="muted">${typicalDayIntroCopy()}</p>
-    <p class="typicalday" id="typicalDay"></p>
-  </div>
-
-  <div class="card hidden" id="bestWeekCard">
-    <h2>${bestWeekHeadingCopy()}</h2>
-    <p class="muted">${bestWeekIntroCopy()}</p>
-    <p class="bestweek" id="bestWeek"></p>
-  </div>
-
-  <div class="card" id="keptLog">
-    <h2>${keptLogHeadingCopy()}</h2>
-    <p class="streakmsg" id="keptMsg"></p>
-    <div id="keptList"></div>
-  </div>
-
-  <div class="card" id="ceilingCard">
-    <h2>${escalationCeilingHeadingCopy()}</h2>
-    <p class="muted">${escalationCeilingIntroCopy()}</p>
-    <label for="ceiling">The most I’ll do</label>
-    <select id="ceiling">${escalationCeilingOptions()
-      .map((o) => `<option value="${o.value}">${o.label.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`)
-      .join('')}</select>
-    <p class="muted" id="ceilingDesc"></p>
-    <p class="muted hidden pro-framing" id="ceilingPro">${proCeilingNoteCopy()} <a class="pro-buy" href="/pro/">See Pro</a></p>
-    <p class="muted">${escalationCeilingVoiceSoonCopy()}</p>
-    <p class="ok hidden" id="ceilingMsg"></p>
-  </div>
-
-  <div class="card hidden" id="coachCard">
-    <h2>${coachCardHeadingCopy()}</h2>
-    <div id="coachRows"></div>
-    <p class="ok hidden" id="coachMsg" role="status"></p>
-  </div>
-
-  <div class="card" id="noteSharingCard">
-    <h2>${noteSharingHeadingCopy()}</h2>
-    <p class="muted">${noteSharingIntroCopy()}</p>
-    <label style="display:flex; gap:8px; align-items:flex-start;">
-      <input id="noteSharing" type="checkbox" style="width:auto; margin-top:3px;" />
-      <span>${noteSharingToggleLabelCopy()}</span>
-    </label>
-    <p class="ok hidden" id="noteSharingMsg"></p>
-  </div>
-
-  <div class="card hidden" id="claimCard">
-    <h2>Keep this word everywhere</h2>
-    <p class="muted">Your word lives in this browser for now. Add an email and a password and it follows you to any device — and I can email you a way back in.</p>
-    <form id="claimForm">
-      <label for="claimEmail">Email</label>
-      <input id="claimEmail" type="email" placeholder="you@example.com" autocomplete="email" required />
-      <label for="claimPassword">Password</label>
-      <input id="claimPassword" type="password" placeholder="at least 8 characters" autocomplete="new-password" minlength="8" required />
-      <div class="actions"><button type="submit" id="claimSubmit">Save my account</button></div>
-    </form>
-    <p class="err hidden" id="claimErr"></p>
-    <p class="next-step hidden" id="claimMsg"></p>
-  </div>
-
-  <div class="card" id="consentCard">
-    <h2>${consentPanelCopy().heading}</h2>
-    <p class="muted">${consentPanelCopy().intro}</p>
-    <form id="consentForm">
-      <label for="phone">${consentPanelCopy().phoneLabel}</label>
-      <input id="phone" type="tel" placeholder="+1 555 765 4321" autocomplete="tel" />
-      <div class="row">
-        <div>
-          <label for="quietStart">${consentPanelCopy().quietStartLabel}</label>
-          <select id="quietStart"><option value="">—</option></select>
-        </div>
-        <div>
-          <label for="quietEnd">${consentPanelCopy().quietEndLabel}</label>
-          <select id="quietEnd"><option value="">—</option></select>
-        </div>
-      </div>
-      <p class="muted" style="margin-top:6px;">${consentPanelCopy().quietHint}</p>
-      <label style="display:flex; gap:8px; align-items:flex-start; margin-top:12px;">
-        <input id="agree" type="checkbox" style="width:auto; margin-top:3px;" />
-        <span>${consentLanguage('text')}</span>
-      </label>
-      <p class="muted" style="margin-top:6px;">Read our <a href="/privacy.html" target="_blank" rel="noopener noreferrer">Privacy Policy</a> and <a href="/terms.html" target="_blank" rel="noopener noreferrer">Terms of Service</a>.</p>
-      <div class="actions">
-        <button type="submit" id="consentSave">${consentPanelCopy().saveButton}</button>
-        <button type="button" class="secondary" id="consentOptOut">${consentPanelCopy().optOutButton}</button>
-      </div>
-    </form>
-    <p class="ok hidden" id="consentMsg"></p>
-    <p class="err hidden" id="consentErr"></p>
-    <div class="hidden" id="verifyBox">
-      <p class="muted">${phoneVerifyCopy().prompt}</p>
-      <button type="button" class="secondary" id="verifySend">${phoneVerifyCopy().sendButton}</button>
-      <label for="verifyCode">${phoneVerifyCopy().codeLabel}</label>
-      <input id="verifyCode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" />
-      <button type="button" id="verifyConfirm">${phoneVerifyCopy().confirmButton}</button>
-    </div>
-  </div>
-
-  <div class="card hidden" id="founderMetrics">
-    <h2>Acquisition scorecard</h2>
-    <p class="muted">Which messages create accountability that lasts—not just traffic.</p>
-    <p id="founderMetricsSummary"></p>
-    <p id="founderDecisionSummary" class="muted"></p>
-    <div style="overflow-x:auto;">
-      <table style="width:100%; border-collapse:collapse; text-align:left;">
-        <thead>
-          <tr>
-            <th>Source / campaign / creative / challenge</th><th>Visits</th><th>Words</th><th>Activation</th>
-            <th>Delivered</th><th>Kept</th><th>D1</th><th>D7</th>
-          </tr>
-        </thead>
-        <tbody id="founderMetricsRows"></tbody>
-      </table>
-    </div>
-  </div>
-
-  ${renderMeDeleteSection()}
-</div>
-
-<p class="footnote">${mePageFootnoteCopy()}</p>
-
-</main>
-<script>
-(function () {
+  return `(function () {
   var TOKEN_KEY = 'focusbro_token';
   var mode = 'login'; // or 'register'
   var el = function (id) { return document.getElementById(id); };
@@ -1560,6 +1387,127 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     });
   }
 
+  var IMPORT_NOTE_COPY = ${JSON.stringify(importPrefillNoteCopy())};
+  function stripImportControls(val) {
+    var s = String(val == null ? '' : val), out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c > 0x1f && c !== 0x7f) out += s.charAt(i);
+    }
+    return out;
+  }
+  function format24hToMeridiemClient(hhmm) {
+    var m = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(String(hhmm == null ? '' : hhmm).trim());
+    if (!m) return null;
+    var h24 = Number(m[1]);
+    var mm = m[2];
+    var mer = h24 < 12 ? 'am' : 'pm';
+    var h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return h12 + ':' + mm + mer;
+  }
+  function parseIsoInstantMsClient(str) {
+    if (typeof str !== 'string') return null;
+    var s = str.trim();
+    var m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(Z|([+-])(\\d{2}):?(\\d{2}))$/i.exec(s);
+    if (!m) return null;
+    var yr = Number(m[1]), mo = Number(m[2]), dy = Number(m[3]), hr = Number(m[4]), mi = Number(m[5]);
+    var sc = m[6] == null ? 0 : Number(m[6]);
+    if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59) return null;
+    var cal = new Date(Date.UTC(yr, mo - 1, dy));
+    if (cal.getUTCFullYear() !== yr || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== dy) return null;
+    if (m[8] && (Number(m[9]) > 23 || Number(m[10]) > 59)) return null;
+    var ts = Date.parse(s);
+    return isNaN(ts) ? null : ts;
+  }
+  function parseImportAtClient(rawAt) {
+    if (rawAt == null) return null;
+    var cleaned = stripImportControls(rawAt).trim();
+    if (!cleaned) return null;
+    var merClock = format24hToMeridiemClient(cleaned);
+    if (merClock) return { kind: 'clock', raw: cleaned, display: merClock };
+    var ts = parseIsoInstantMsClient(cleaned);
+    if (ts === null) return null;
+    var now = Date.now();
+    if (ts < now + 60000 || ts > now + 365 * 86400000) return null;
+    return { kind: 'iso', iso: new Date(ts).toISOString() };
+  }
+  function formatIsoForInput(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso || '');
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        timeZone: tzGuess(),
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+      }).format(d);
+    } catch (e) {
+      return fmtWhen(iso);
+    }
+  }
+  var IMPORT_RAW_PRESENT = false;
+  var IMPORT_PREFILL = (function () {
+    try {
+      var q = new URLSearchParams(location.search || '');
+      IMPORT_RAW_PRESENT = q.has('import_title') || q.has('import_at');
+      var rawTitle = q.get('import_title');
+      if (rawTitle == null) return null;
+      var title = stripImportControls(rawTitle).replace(/\\s+/g, ' ').trim();
+      if (title.length < 1 || title.length > 140) return null;
+      return { title: title, atSpec: parseImportAtClient(q.get('import_at')) };
+    } catch (e) { return null; }
+  })();
+  var IMPORT_SCRUBBED = false;
+  function scrubImportParams() {
+    if (IMPORT_SCRUBBED || !IMPORT_RAW_PRESENT) return;
+    IMPORT_SCRUBBED = true;
+    try {
+      var q = new URLSearchParams(location.search || '');
+      q.delete('import_title');
+      q.delete('import_at');
+      var qs = q.toString();
+      var nextUrl = (location.pathname || '/me/') + (qs ? '?' + qs : '') + (location.hash || '');
+      history.replaceState(null, '', nextUrl);
+    } catch (e) {}
+  }
+  function applyImportPrefill() {
+    scrubImportParams();
+    if (!IMPORT_PREFILL) return;
+    var t = el('title');
+    if (t && !t.value) { t.value = IMPORT_PREFILL.title; }
+    var w = el('startAt');
+    if (w && IMPORT_PREFILL.atSpec && !w.value) {
+      if (IMPORT_PREFILL.atSpec.kind === 'iso') {
+        var disp = formatIsoForInput(IMPORT_PREFILL.atSpec.iso);
+        w.value = disp;
+        w._importIso = IMPORT_PREFILL.atSpec.iso;
+        w._importDisplay = disp;
+      } else if (IMPORT_PREFILL.atSpec.kind === 'clock') {
+        w.value = IMPORT_PREFILL.atSpec.display;
+        w._importIso = null;
+        w._importDisplay = '';
+      }
+    }
+    var note = el('importNote');
+    if (note) { note.textContent = IMPORT_NOTE_COPY; show(note); }
+    if (w && !w.value) { try { w.focus(); } catch (e) {} }
+  }
+  if (el('startAt')) {
+    var clearImportedIsoOnEdit = function () {
+      var node = el('startAt');
+      if (!node) return;
+      var cur = String(node.value || '').trim();
+      if (node._importIso && cur !== String(node._importDisplay || '').trim()) {
+        node._importIso = null;
+        node._importDisplay = '';
+      }
+    };
+    el('startAt').addEventListener('input', clearImportedIsoOnEdit);
+    el('startAt').addEventListener('change', clearImportedIsoOnEdit);
+  }
+
   // The pomodoro→word bridge (#76): the timer carries the "one thing" you were
   // focused on into ?task=. Prefill the title so a finished focus block lands one
   // tap from a kept word — never auto-committed; you still set the time and give
@@ -1616,6 +1564,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
   function maybeAutoGiveWord() {
     if (AUTO_WORD_TRIED) return;
     AUTO_WORD_TRIED = true;
+    if (IMPORT_RAW_PRESENT || IMPORT_PREFILL) return;
     var h = readWordHandoff();
     if (!h) return;
     // Only honor a token for the very word this page was opened for — never fire a
@@ -1693,8 +1642,9 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
   function enterAnonymous() {
     ANONYMOUS = true; GUEST = false;
     hide(el('signin')); show(el('app')); show(el('anonNote'));
-    hide(el('signout')); hide(el('consentCard')); hide(el('claimCard')); hide(el('founderMetrics'));
+    hide(el('signout')); hide(el('consentCard')); hide(el('claimCard')); clearFounderMetrics();
     updateFirstRun([]);
+    applyImportPrefill();
     applyPrefill();
     maybeAutoGiveWord();
   }
@@ -1770,12 +1720,21 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var reads = [loadHomecoming(), loadStreak(), loadList(), loadKept()];
     if (first) revealWhenSettled(reads);
     enterAppShell(session);
-    if (session && session.founder) loadFounderMetrics();
+    if (session && session.founder) loadFounderMetrics(); else clearFounderMetrics();
   }
-  function enterAppShell(session) { ANONYMOUS = false; GUEST = !!(session && session.guest); hide(el('signin')); show(el('app')); hide(el('anonNote')); show(el('signout')); show(el('consentCard')); if (GUEST) show(el('claimCard')); else hide(el('claimCard')); applyPrefill(); applyReturnWelcome(); loadConsent(); loadCeiling(); loadNoteSharing(); loadCoach(); maybeAutoGiveWord(); }
+  function enterAppShell(session) { ANONYMOUS = false; GUEST = !!(session && session.guest); hide(el('signin')); show(el('app')); hide(el('anonNote')); show(el('signout')); show(el('consentCard')); if (GUEST) show(el('claimCard')); else hide(el('claimCard')); applyImportPrefill(); applyPrefill(); applyReturnWelcome(); loadConsent(); loadCeiling(); loadNoteSharing(); loadCoach(); maybeAutoGiveWord(); }
 
   function metricRate(rate) {
     return rate == null ? '—' : Math.round(Number(rate) * 100) + '%';
+  }
+
+  function clearFounderMetrics() {
+    var host = el('founderMetrics');
+    if (!host) return;
+    host.innerHTML = '';
+    host.hidden = true;
+    host.setAttribute('hidden', '');
+    hide(host);
   }
 
   function loadFounderMetrics() {
@@ -1786,11 +1745,13 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       })
       .then(function (body) {
         if (!body || !body.metrics) return;
+        var host = el('founderMetrics');
+        if (!host) return;
         var m = body.metrics;
-        var summary = el('founderMetricsSummary');
-        summary.textContent =
-          (m.totals.commitments_created || 0) + ' words · ' +
-          (m.totals.checkins_delivered || 0) + ' check-ins · ' +
+        var totals = m.totals || {};
+        var summaryText =
+          (totals.commitments_created || 0) + ' words · ' +
+          (totals.checkins_delivered || 0) + ' check-ins · ' +
           metricRate(m.kept_word_rate) + ' kept · D1 ' +
           metricRate(m.retention && m.retention.d1 && m.retention.d1.rate) +
           ' · D7 ' + metricRate(m.retention && m.retention.d7 && m.retention.d7.rate);
@@ -1803,7 +1764,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
         var channelDelivery = (delivery.by_channel || []).map(function (row) {
           return row.channel + ' ' + metricRate(row.rate);
         }).join(', ');
-        el('founderDecisionSummary').textContent =
+        var decisionText =
           'Learning gates: delivery ' + metricRate(delivery.rate) + ' (' +
           Number(delivery.delivered || 0) + '/' + Number(delivery.attempted || 0) +
           (channelDelivery ? '; ' + channelDelivery : '') + ') · median ' +
@@ -1819,6 +1780,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (attribution.content) labelParts.push('creative: ' + attribution.content);
           if (attribution.challenge) labelParts.push('challenge: ' + attribution.challenge);
           var label = labelParts.join(' / ');
+          var retD1 = a.retention && a.retention.d1 && a.retention.d1.rate;
+          var retD7 = a.retention && a.retention.d7 && a.retention.d7.rate;
           return '<tr>' +
             '<td>' + esc(label) + '</td>' +
             '<td>' + Number(a.landing_visits || 0) + '</td>' +
@@ -1826,13 +1789,31 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
             '<td>' + metricRate(a.activation_rate) + '</td>' +
             '<td>' + Number(a.checkins_delivered || 0) + '</td>' +
             '<td>' + metricRate(a.kept_word_rate) + '</td>' +
-            '<td>' + metricRate(a.retention.d1.rate) + '</td>' +
-            '<td>' + metricRate(a.retention.d7.rate) + '</td>' +
+            '<td>' + metricRate(retD1) + '</td>' +
+            '<td>' + metricRate(retD7) + '</td>' +
             '</tr>';
         });
-        el('founderMetricsRows').innerHTML = rows.join('') ||
+        var rowsHtml = rows.join('') ||
           '<tr><td colspan="8" class="muted">No acquisition activity in this window yet.</td></tr>';
-        show(el('founderMetrics'));
+        var heading = (typeof body.title === 'string' && body.title.trim()) ? body.title.trim() : '';
+        var subtitle = (typeof body.subtitle === 'string' && body.subtitle.trim()) ? body.subtitle.trim() : '';
+        host.innerHTML =
+          (heading ? '<h2>' + esc(heading) + '</h2>' : '') +
+          (subtitle ? '<p class="muted">' + esc(subtitle) + '</p>' : '') +
+          '<p id="founderMetricsSummary">' + esc(summaryText) + '</p>' +
+          '<p id="founderDecisionSummary" class="muted">' + esc(decisionText) + '</p>' +
+          '<div style="overflow-x:auto;">' +
+            '<table style="width:100%; border-collapse:collapse; text-align:left;">' +
+              '<thead><tr>' +
+                '<th>Source / campaign / creative / challenge</th><th>Visits</th><th>Words</th><th>Activation</th>' +
+                '<th>Delivered</th><th>Kept</th><th>D1</th><th>D7</th>' +
+              '</tr></thead>' +
+              '<tbody id="founderMetricsRows">' + rowsHtml + '</tbody>' +
+            '</table>' +
+          '</div>';
+        host.hidden = false;
+        host.removeAttribute('hidden');
+        show(host);
       })
       .catch(function () {}); // Founder-only enhancement; never blocks the core loop.
   }
@@ -2097,7 +2078,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     });
   }
 
-  function toSignin() { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} show(el('signin')); hide(el('app')); }
+  function toSignin() { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} clearFounderMetrics(); show(el('signin')); hide(el('app')); }
 
   function resolve(id, outcome, extra) {
     var body = { outcome: outcome };
@@ -2504,7 +2485,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     // date all land here. The server runs the shared parseWhenReply; for a
     // repeating word it derives the same-time-each-day anchor from the resolved
     // instant, so no separate local_time here.
-    var whenText = el('startAt').value.trim();
+    var startNode = el('startAt');
+    var whenText = startNode.value.trim();
     if (!whenText) {
       if (!auto) { var e0 = el('commitErr'); e0.textContent = 'When do you want to start? Try something like ${inAppWhenExamplesText()}.'; show(e0); }
       return Promise.resolve();
@@ -2514,9 +2496,36 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var repeat = el('repeat').value;
     var persona = el('persona').value;
     var channel = el('channel').value;
+    var explicitStartAt = null;
+    if (startNode && startNode._importIso && whenText === String(startNode._importDisplay || '').trim()) {
+      explicitStartAt = startNode._importIso;
+    } else {
+      var isoM = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(Z|([+-])(\\d{2}):?(\\d{2}))$/i.exec(whenText);
+      if (isoM) {
+        var iYr = Number(isoM[1]), iMo = Number(isoM[2]), iDy = Number(isoM[3]), iHr = Number(isoM[4]), iMi = Number(isoM[5]);
+        var iSc = isoM[6] == null ? 0 : Number(isoM[6]);
+        var iCal = new Date(Date.UTC(iYr, iMo - 1, iDy));
+        var offOk = !isoM[8] || (Number(isoM[9]) <= 23 && Number(isoM[10]) <= 59);
+        if (iMo >= 1 && iMo <= 12 && iDy >= 1 && iDy <= 31 && iHr <= 23 && iMi <= 59 && iSc <= 59 &&
+            iCal.getUTCFullYear() === iYr && iCal.getUTCMonth() === iMo - 1 && iCal.getUTCDate() === iDy && offOk) {
+          var iTs = Date.parse(whenText);
+          if (!isNaN(iTs)) explicitStartAt = new Date(iTs).toISOString();
+        }
+      }
+    }
+    var normalizedWhenText = whenText;
+    if (!explicitStartAt) {
+      var hmM = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(whenText);
+      if (hmM) {
+        var h24 = Number(hmM[1]);
+        var h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+        normalizedWhenText = h12 + ':' + hmM[2] + (h24 < 12 ? 'am' : 'pm');
+      }
+    }
     var payload = {
       title: titles[0],
-      when_text: whenText,
+      start_at: explicitStartAt || undefined,
+      when_text: explicitStartAt ? undefined : normalizedWhenText,
       persona: persona,
       channel: channel,
       recurrence: repeat,
@@ -2532,7 +2541,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
             chain = chain.then(function () {
               var itemPayload = {
                 title: entry.title,
-                when_text: whenText,
+                start_at: explicitStartAt || undefined,
+                when_text: explicitStartAt ? undefined : normalizedWhenText,
                 persona: persona,
                 channel: channel,
                 recurrence: repeat,
@@ -2597,7 +2607,9 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (clearNode) clearNode.value = '';
         }
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);
-        el('startAt').value = ''; hide(el('carryNote'));
+        var sn = el('startAt');
+        if (sn) { sn._importIso = null; sn._importDisplay = ''; sn.value = ''; }
+        hide(el('carryNote')); hide(el('importNote'));
       })
       .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
   }
@@ -2865,7 +2877,306 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
   }
 
   restoreSession();
-})();
+})();`;
+}
+
+export const ME_PAGE_SCRIPT = buildMePageScript();
+
+/**
+ * Render the self-contained consumer accountability page (/me/).
+ * No server state is needed — the page authenticates client-side and reads the
+ * accountability API. Returns an HTML string.
+ */
+export function renderMePage() {
+  return `${pageHead({ title: 'Your word — FocusBro', description: 'Give your word, keep it, and watch your kept-word streak grow. FocusBro checks in — an ally, never a scold.', maxWidth: 720 })}
+<body>
+${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly report' }, { href: '/coach/', label: 'Coach view' }, { href: '/pro/', label: 'Pro', cls: 'pro-framing' }, { href: '/about.html', label: 'About' }])}
+<main>
+<h1>Your word</h1>
+<p class="intro">${mePageIntroCopy()}</p>
+
+<div id="signin" class="card hidden">
+  <h2 id="signinTitle">Sign in</h2>
+  <p class="muted">Give your word, keep it, and I’ll check in. Your streak lives with your account.</p>
+  <form id="signinForm">
+    <label for="email">Email</label>
+    <input id="email" type="email" placeholder="you@example.com" autocomplete="username" required />
+    <label for="password">Password</label>
+    <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
+    <div class="actions">
+      <button type="submit" id="signinSubmit">Sign in</button>
+      <button type="button" class="secondary" id="toggleMode">Create an account</button>
+    </div>
+  </form>
+  <p class="err hidden" id="signinErr"></p>
+</div>
+
+<div id="app" class="hidden">
+  <p class="muted"><a href="#" id="signout">Sign out</a></p>
+  <p class="muted hidden" id="anonNote">No account needed. Give your word and I’ll hold it in this browser. <a href="#" id="signinLink">Have an account? Sign in</a></p>
+  <div id="firstRun" class="card firstrun hidden">
+    <h2>${firstRunHeadingCopy()}</h2>
+    <p class="streakmsg">${firstRunBodyCopy()}</p>
+    <p class="muted" style="margin-bottom:6px;">${firstRunExamplesLabel()}</p>
+    <div class="seedrow" id="seedRow">${firstRunExamples()
+      .map((t) => `<button type="button" class="seed" data-seed="${t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}">${t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</button>`)
+      .join('')}</div>
+  </div>
+
+  <div id="reentry" class="card firstrun hidden">
+    <h2>${reentryHeadingCopy()}</h2>
+    <p class="streakmsg">${reentryBodyCopy()}</p>
+    <div class="actions"><button type="button" data-next-word>${nextWordActionLabel()}</button></div>
+  </div>
+
+  <div id="returnWelcome" class="card firstrun hidden">
+    <h2>${returnWelcomeHeadingCopy()}</h2>
+    <p class="streakmsg">${returnWelcomeBodyCopy()}</p>
+    <div class="actions"><button type="button" data-next-word>${nextWordActionLabel()}</button></div>
+  </div>
+
+  <div class="card">
+    <div class="streakwrap">
+      <div class="streak" id="streakNum">0<small>${streakHeadingCopy()}</small></div>
+      <div class="streakmsg" id="streakMsg"></div>
+    </div>
+    <div class="streakbest hidden" id="streakBest"></div>
+    <div class="streakmilestone hidden" id="streakMilestone"></div>
+    <div class="streaklandmark hidden" id="streakLandmark"></div>
+    <div class="streakrecord hidden" id="streakRecord"></div>
+  </div>
+
+  <div class="card hidden" id="morningRoutineCard" hidden>
+    <div class="commit">
+      <h2>${morningRoutineHeadingCopy()}</h2>
+      <span class="pill active" id="mrStatus"></span>
+    </div>
+    <p class="muted">${morningRoutineSubcopy()}</p>
+    <form id="mrForm">
+      <div class="row">
+        <div>
+          <label for="mrTime">${morningRoutineTimeLabelCopy()}</label>
+          <input id="mrTime" type="time" value="07:30" required />
+        </div>
+      </div>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-top:10px; width:100%;">
+        <input id="mrTodayList" type="checkbox" checked style="width:auto; margin-top:3px;" />
+        <span>${morningRoutineTodayListLabelCopy()}</span>
+      </label>
+      <p class="muted" id="mrTodayHint" style="margin:4px 0 8px; width:100%;">${morningRoutineTodayListHintCopy()}</p>
+      <div class="row" style="width:100%;">
+        <div>
+          <label for="mrManual1">${morningRoutineManualStepLabelCopy(1)}</label>
+          <input id="mrManual1" type="text" maxlength="60" placeholder="Drink a glass of water" autocomplete="off" />
+        </div>
+        <div>
+          <label for="mrManual2">${morningRoutineManualStepLabelCopy(2)}</label>
+          <input id="mrManual2" type="text" maxlength="60" placeholder="Stretch for two minutes" autocomplete="off" />
+        </div>
+      </div>
+      <div class="actions"><button type="submit" id="mrSave">${morningRoutineSaveButtonCopy()}</button></div>
+    </form>
+    <p class="ok hidden" id="mrMsg" role="status"></p>
+    <p class="err hidden" id="mrErr" role="alert"></p>
+  </div>
+
+  <div class="card">
+    <h2>${giveWordHeadingCopy()}</h2>
+    <p class="next-step hidden" id="carryNote">${carryOverNoteCopy()}</p>
+    <p class="next-step hidden" id="importNote" role="status">${importPrefillNoteCopy()}</p>
+    <form id="commitForm">
+      <label for="title">What will you do?</label>
+      <input id="title" type="text" placeholder="start the taxes" maxlength="200" required />
+      <details id="moreWords" style="width:100%; margin-top:4px;">
+        <summary class="muted" style="cursor:pointer;">${optionalMoreWordsSummaryCopy()}</summary>
+        <label for="title2">${optionalWordSlotLabelCopy(2)}</label>
+        <input id="title2" type="text" placeholder="drink a glass of water" maxlength="200" />
+        <label for="title3">${optionalWordSlotLabelCopy(3)}</label>
+        <input id="title3" type="text" placeholder="stretch for two minutes" maxlength="200" />
+      </details>
+      <div class="row">
+        <div>
+          <label for="startAt">When?</label>
+          <input id="startAt" type="text" placeholder="${inAppWhenExamplesText()}" autocomplete="off" required />
+        </div>
+        <div>
+          <label for="persona">Companion tone</label>
+          <select id="persona">
+            <option value="ally">Calm ally</option>
+            <option value="hype">Hype</option>
+          </select>
+        </div>
+        <div>
+          <label for="channel">Check-in by</label>
+          <select id="channel">
+            <option value="push">Push notification</option>
+            <option value="text">Text</option>
+          </select>
+          <p class="muted hidden pro-framing" id="channelPro">${proChannelNoteCopy()} <a class="pro-buy" href="/pro/">See Pro</a></p>
+        </div>
+        <div>
+          <label for="repeat">Repeat</label>
+          <select id="repeat">
+            <option value="none">Just once</option>
+            <option value="daily">Every day</option>
+            <option value="weekdays">Weekdays</option>
+          </select>
+        </div>
+      </div>
+      <p class="muted" id="repeatHint">Pick a repeat and I’ll check in at the same time each day — the same warm nudge, on a rhythm.</p>
+      <div class="actions"><button type="submit">Give my word</button></div>
+    </form>
+    <p class="ok hidden" id="commitMsg"></p>
+    <p class="err hidden" id="commitErr"></p>
+  </div>
+
+  <div id="list"></div>
+
+  <div class="card hidden" id="momentumCard">
+    <h2>${momentumSelfHeadingCopy()}</h2>
+    <div id="momentum"></div>
+    <p class="latest-note hidden" id="latestNote"></p>
+  </div>
+
+  <div class="card hidden" id="powerHoursCard">
+    <h2>${powerHoursHeadingCopy()}</h2>
+    <p class="muted">${powerHoursIntroCopy()}</p>
+    <p class="powerhours" id="powerHours"></p>
+  </div>
+
+  <div class="card hidden" id="bestDayCard">
+    <h2>${bestDayHeadingCopy()}</h2>
+    <p class="muted">${bestDayIntroCopy()}</p>
+    <p class="bestday" id="bestDay"></p>
+  </div>
+
+  <div class="card hidden" id="keepingSinceCard">
+    <h2>${keepingSinceHeadingCopy()}</h2>
+    <p class="muted">${keepingSinceIntroCopy()}</p>
+    <p class="keepingsince" id="keepingSince"></p>
+  </div>
+
+  <div class="card hidden" id="showedUpDaysCard">
+    <h2>${showedUpDaysHeadingCopy()}</h2>
+    <p class="muted">${showedUpDaysIntroCopy()}</p>
+    <p class="showedupdays" id="showedUpDays"></p>
+  </div>
+
+  <div class="card hidden" id="powerDayCard">
+    <h2>${powerDayHeadingCopy()}</h2>
+    <p class="muted">${powerDayIntroCopy()}</p>
+    <p class="powerday" id="powerDay"></p>
+  </div>
+
+  <div class="card hidden" id="typicalDayCard">
+    <h2>${typicalDayHeadingCopy()}</h2>
+    <p class="muted">${typicalDayIntroCopy()}</p>
+    <p class="typicalday" id="typicalDay"></p>
+  </div>
+
+  <div class="card hidden" id="bestWeekCard">
+    <h2>${bestWeekHeadingCopy()}</h2>
+    <p class="muted">${bestWeekIntroCopy()}</p>
+    <p class="bestweek" id="bestWeek"></p>
+  </div>
+
+  <div class="card" id="keptLog">
+    <h2>${keptLogHeadingCopy()}</h2>
+    <p class="streakmsg" id="keptMsg"></p>
+    <div id="keptList"></div>
+  </div>
+
+  <div class="card" id="ceilingCard">
+    <h2>${escalationCeilingHeadingCopy()}</h2>
+    <p class="muted">${escalationCeilingIntroCopy()}</p>
+    <label for="ceiling">The most I’ll do</label>
+    <select id="ceiling">${escalationCeilingOptions()
+      .map((o) => `<option value="${o.value}">${o.label.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`)
+      .join('')}</select>
+    <p class="muted" id="ceilingDesc"></p>
+    <p class="muted hidden pro-framing" id="ceilingPro">${proCeilingNoteCopy()} <a class="pro-buy" href="/pro/">See Pro</a></p>
+    <p class="muted">${escalationCeilingVoiceSoonCopy()}</p>
+    <p class="ok hidden" id="ceilingMsg"></p>
+  </div>
+
+  <div class="card hidden" id="coachCard">
+    <h2>${coachCardHeadingCopy()}</h2>
+    <div id="coachRows"></div>
+    <p class="ok hidden" id="coachMsg" role="status"></p>
+  </div>
+
+  <div class="card" id="noteSharingCard">
+    <h2>${noteSharingHeadingCopy()}</h2>
+    <p class="muted">${noteSharingIntroCopy()}</p>
+    <label style="display:flex; gap:8px; align-items:flex-start;">
+      <input id="noteSharing" type="checkbox" style="width:auto; margin-top:3px;" />
+      <span>${noteSharingToggleLabelCopy()}</span>
+    </label>
+    <p class="ok hidden" id="noteSharingMsg"></p>
+  </div>
+
+  <div class="card hidden" id="claimCard">
+    <h2>Keep this word everywhere</h2>
+    <p class="muted">Your word lives in this browser for now. Add an email and a password and it follows you to any device — and I can email you a way back in.</p>
+    <form id="claimForm">
+      <label for="claimEmail">Email</label>
+      <input id="claimEmail" type="email" placeholder="you@example.com" autocomplete="email" required />
+      <label for="claimPassword">Password</label>
+      <input id="claimPassword" type="password" placeholder="at least 8 characters" autocomplete="new-password" minlength="8" required />
+      <div class="actions"><button type="submit" id="claimSubmit">Save my account</button></div>
+    </form>
+    <p class="err hidden" id="claimErr"></p>
+    <p class="next-step hidden" id="claimMsg"></p>
+  </div>
+
+  <div class="card" id="consentCard">
+    <h2>${consentPanelCopy().heading}</h2>
+    <p class="muted">${consentPanelCopy().intro}</p>
+    <form id="consentForm">
+      <label for="phone">${consentPanelCopy().phoneLabel}</label>
+      <input id="phone" type="tel" placeholder="+1 555 765 4321" autocomplete="tel" />
+      <div class="row">
+        <div>
+          <label for="quietStart">${consentPanelCopy().quietStartLabel}</label>
+          <select id="quietStart"><option value="">—</option></select>
+        </div>
+        <div>
+          <label for="quietEnd">${consentPanelCopy().quietEndLabel}</label>
+          <select id="quietEnd"><option value="">—</option></select>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:6px;">${consentPanelCopy().quietHint}</p>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-top:12px;">
+        <input id="agree" type="checkbox" style="width:auto; margin-top:3px;" />
+        <span>${consentLanguage('text')}</span>
+      </label>
+      <p class="muted" style="margin-top:6px;">Read our <a href="/privacy.html" target="_blank" rel="noopener noreferrer">Privacy Policy</a> and <a href="/terms.html" target="_blank" rel="noopener noreferrer">Terms of Service</a>.</p>
+      <div class="actions">
+        <button type="submit" id="consentSave">${consentPanelCopy().saveButton}</button>
+        <button type="button" class="secondary" id="consentOptOut">${consentPanelCopy().optOutButton}</button>
+      </div>
+    </form>
+    <p class="ok hidden" id="consentMsg"></p>
+    <p class="err hidden" id="consentErr"></p>
+    <div class="hidden" id="verifyBox">
+      <p class="muted">${phoneVerifyCopy().prompt}</p>
+      <button type="button" class="secondary" id="verifySend">${phoneVerifyCopy().sendButton}</button>
+      <label for="verifyCode">${phoneVerifyCopy().codeLabel}</label>
+      <input id="verifyCode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" />
+      <button type="button" id="verifyConfirm">${phoneVerifyCopy().confirmButton}</button>
+    </div>
+  </div>
+
+  <div class="card hidden" id="founderMetrics" hidden></div>
+
+  ${renderMeDeleteSection()}
+</div>
+
+<p class="footnote">${mePageFootnoteCopy()}</p>
+
+</main>
+<script>
+${ME_PAGE_SCRIPT}
 </script>
 <script src="/account-delete.js" defer></script>
 <script src="/native-bridge.js" defer></script>
