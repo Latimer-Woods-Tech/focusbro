@@ -195,7 +195,7 @@ async function checkRateLimit(request, env, endpoint) {
       message: 'Too many attempts. Please try again in a few minutes.',
     };
   } catch (e) {
-    console.warn('Rate limit check failed (allowing request):', e.message);
+    console.warn('Rate limit check failed (allowing request):', (e && e.name) || 'Error');
     return { limited: false };
   }
 }
@@ -230,7 +230,7 @@ async function spendLoginAttempt(env, keys) {
     await refundLimit(env, [keys.accountNetwork, keys.account, keys.network]);
     return retryAfterSeconds(over);
   } catch (error) {
-    console.warn('[AUTH] Login limit unavailable (allowing request):', error.message);
+    console.warn('[AUTH] Login limit unavailable (allowing request):', (error && error.name) || 'Error');
     return 0;
   }
 }
@@ -240,7 +240,7 @@ async function settleSuccessfulLogin(env, keys) {
     await clearLimits(env, keys.account);
     await refundLimit(env, [keys.network]);
   } catch (error) {
-    console.warn('[AUTH] Login limit reset unavailable:', error.message);
+    console.warn('[AUTH] Login limit reset unavailable:', (error && error.name) || 'Error');
   }
 }
 
@@ -1087,7 +1087,7 @@ async function verifyToken(token, jwtSecret, env = null) {
     const session = await findActiveSession(env, token, payload);
     return session ? payload : null;
   } catch (error) {
-    console.error('[AUTH] Session validation failed:', error.message);
+    console.error('[AUTH] Session validation failed:', (error && error.name) || 'Error');
     return null;
   }
 }
@@ -1197,7 +1197,7 @@ router.post('/auth/register', async (request, env) => {
         console.warn(`[AUTH] Registration verification email not delivered: ${delivery.reason}`);
       }
     } catch (deliveryError) {
-      console.error('[AUTH] Registration verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Registration verification setup failed:', (deliveryError && deliveryError.name) || 'Error');
     }
     
     return responseWithCookie(new Response(JSON.stringify({
@@ -1211,7 +1211,7 @@ router.post('/auth/register', async (request, env) => {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
     }), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Registration error:', error.message);
+    console.error('[AUTH] Registration error:', (error && error.name) || 'Error');
     return new Response(JSON.stringify({ error: 'Registration failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1259,7 +1259,7 @@ router.post('/auth/guest', async (request, env) => {
       session_id: sessionId
     }, 201), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Guest start error:', error.message);
+    console.error('[AUTH] Guest start error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Could not start' }, 500);
   }
 });
@@ -1301,11 +1301,11 @@ router.post('/auth/claim', async (request, env) => {
       const delivery = await deliverEmailVerification(env, user.id, email);
       if (!delivery.delivered) console.warn(`[AUTH] Claim verification email not delivered: ${delivery.reason}`);
     } catch (deliveryError) {
-      console.error('[AUTH] Claim verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Claim verification setup failed:', (deliveryError && deliveryError.name) || 'Error');
     }
     return jsonResponse({ success: true, user_id: user.id, email, email_verified: false, guest: false }, 200);
   } catch (error) {
-    console.error('[AUTH] Claim error:', error.message);
+    console.error('[AUTH] Claim error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Could not save the account' }, 500);
   }
 });
@@ -1379,7 +1379,7 @@ router.post('/auth/login', async (request, env) => {
       session_id: sessionId
     }, 200), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Login error:', error.message);
+    console.error('[AUTH] Login error:', (error && error.name) || 'Error');
     return new Response(JSON.stringify({ error: 'Login failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1466,7 +1466,7 @@ router.post('/auth/refresh', async (request, env) => {
       session_id: session.session_id
     }, 200), sessionCookie(newToken));
   } catch (error) {
-    console.error('[AUTH] Refresh endpoint error:', error.message);
+    console.error('[AUTH] Refresh endpoint error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Refresh failed' }, 500);
   }
 });
@@ -1513,7 +1513,7 @@ router.post('/auth/logout', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout error:', error.message);
+    console.error('[AUTH] Logout error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
@@ -1545,7 +1545,7 @@ router.post('/auth/logout-all', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout-all error:', error.message);
+    console.error('[AUTH] Logout-all error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
@@ -1605,7 +1605,7 @@ router.post('/auth/exchange', async (request, env) => {
       sessionCookie(newToken)
     );
   } catch (error) {
-    console.error('[AUTH] Bearer exchange error:', error.message);
+    console.error('[AUTH] Bearer exchange error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Exchange failed' }, 500);
   }
 });
@@ -1644,7 +1644,7 @@ router.get('/auth/session', async (request, env) => {
       founder: !guest && (await authorizeMetricsRequest(request, env).catch(() => null))?.authorized === true
     }, 200);
   } catch (error) {
-    console.error('[AUTH] Session status error:', error.message);
+    console.error('[AUTH] Session status error:', (error && error.name) || 'Error');
     return jsonResponse({ error: 'Session check temporarily unavailable' }, 503);
   }
 });
@@ -3307,7 +3307,7 @@ async function stampNativeApp(response, request) {
 const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|(?:\+1[\s.-]?|\b1[\s.-]?|\b)(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b)/g;
+const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|\b0\d{1,4}[\s.-]\d{3,7}(?:[\s.-]\d{3,6})?\b|(?:\+1[\s.-]?|\b1[\s.-]?|\b)(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b|\b\d{10,12}\b)/g;
 
 const SENTRY_STATIC_PATH_SEGMENTS = new Set([
   '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',

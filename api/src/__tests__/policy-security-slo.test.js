@@ -153,7 +153,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
   it('scrubSentryPii redacts emails, E.164/US phones, JWTs, and Bearer tokens', () => {
     expect(typeof scrubSentryPii).toBe('function');
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
-    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 us11 14155550166 intl +44 20 7946 0958 token Bearer secret_tok_99 jwt ${jwt}`;
+    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 us11 14155550166 ukIntl +44 20 7946 0958 ukDom 07911 123456 token Bearer secret_tok_99 jwt ${jwt}`;
     const clean = scrubSentryPii(dirty);
     expect(clean).not.toContain('alice.smith');
     expect(clean).not.toContain('+15551234567');
@@ -161,6 +161,8 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(clean).not.toContain('4155550177');
     expect(clean).not.toContain('14155550166');
     expect(clean).not.toContain('7946 0958');
+    expect(clean).not.toContain('07911 123456');
+    expect(clean).not.toContain('123456');
     expect(clean).not.toContain('secret_tok_99');
     expect(clean).not.toContain('eyJhbGciOiJIUzI1NiJ9');
     expect(clean).toContain('[REDACTED_EMAIL]');
@@ -189,7 +191,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     const waited = [];
     const ctx = { waitUntil: (p) => waited.push(p) };
     const dsn = 'https://pubKey123@o42.ingest.sentry.io/98765';
-    const err = new Error('SMS failed for bob@example.com at +14155550199 and bare 4155550188 with Bearer my_secret_token');
+    const err = new Error('SMS failed for bob@example.com at +14155550199 bare10 4155550188 bare11 14155550166 ukIntl +44 20 7946 0958 ukDom 07911 654321 with Bearer my_secret_token');
     const req = new Request('https://focusbro.net/api/commitments/cm_secret_42/edit?token=secret&title=take+meds', {
       method: 'POST',
       body: JSON.stringify({ title: 'take my private meds at 8am' }),
@@ -204,6 +206,11 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].body).not.toContain('bob@example.com');
     expect(payloads[0].body).not.toContain('+14155550199');
     expect(payloads[0].body).not.toContain('4155550188');
+    expect(payloads[0].body).not.toContain('14155550166');
+    expect(payloads[0].body).not.toContain('+44 20 7946 0958');
+    expect(payloads[0].body).not.toContain('7946 0958');
+    expect(payloads[0].body).not.toContain('07911 654321');
+    expect(payloads[0].body).not.toContain('654321');
     expect(payloads[0].body).not.toContain('my_secret_token');
     expect(payloads[0].body).not.toContain('take my private meds');
     expect(payloads[0].body).not.toContain('token=secret');
@@ -336,5 +343,40 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(fetchErrLines).not.toContain('private_fetch_detail');
     expect(fetchErrLines).not.toContain('Uncaught crash');
     expect(fetchErrLines).not.toContain('secret_invite_tok');
+  });
+
+  it('POST /auth/login 500 logs fixed [AUTH] Login error label and zero phone or private-text markers across every console argument with DSN set and unset', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    for (const dsn of ['https://pubKey123@o42.ingest.sentry.io/98765', '']) {
+      const loginEnv = {
+        JWT_SECRET: 'test-secret',
+        ...(dsn ? { SENTRY_DSN: dsn } : {}),
+        KV_CACHE: { get: async () => null, put: async () => {} },
+        DB: {
+          prepare() {
+            throw new Error('D1 login crash 14155550166 +44 20 7946 0958 07911 654321 private_login_secret');
+          },
+        },
+      };
+      const res = await worker.fetch(new Request('https://focusbro.net/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@focusbro.net', password: 'Password123!' }),
+      }), loginEnv, { waitUntil() {} });
+      expect(res.status).toBe(500);
+    }
+
+    const allArgs = [...errSpy.mock.calls, ...logSpy.mock.calls, ...warnSpy.mock.calls].flat().map(String).join(' ');
+    expect(allArgs).toContain('[AUTH] Login error:');
+    expect(allArgs).not.toContain('14155550166');
+    expect(allArgs).not.toContain('7946 0958');
+    expect(allArgs).not.toContain('07911 654321');
+    expect(allArgs).not.toContain('654321');
+    expect(allArgs).not.toContain('private_login_secret');
+    expect(allArgs).not.toContain('alice@focusbro.net');
   });
 });
