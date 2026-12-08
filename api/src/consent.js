@@ -427,11 +427,11 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
       const stillConsented = consentUserId
         ? await env.DB.prepare(
-            `SELECT 1 AS ok FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' AND phone IS NOT NULL AND TRIM(phone) = ? LIMIT 1`
-          ).bind(consentUserId, trimmedTo).first()
+            `SELECT 1 AS ok FROM contact_consent c INNER JOIN users u ON u.id = c.user_id WHERE c.user_id = ? AND c.channel = 'text' AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL LIMIT 1`
+          ).bind(consentUserId, trimmedTo, trimmedTo).first()
         : await env.DB.prepare(
-            `SELECT 1 AS ok FROM contact_consent WHERE channel = 'text' AND status = 'granted' AND TRIM(phone) = ? LIMIT 1`
-          ).bind(trimmedTo).first();
+            `SELECT 1 AS ok FROM contact_consent c INNER JOIN users u ON u.id = c.user_id WHERE c.channel = 'text' AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL LIMIT 1`
+          ).bind(trimmedTo, trimmedTo).first();
       if (!stillConsented) return false;
     }
 
@@ -541,18 +541,14 @@ export function registerConsentRoutes(router, ctx) {
       const now = new Date().toISOString();
       const consentText = consentLanguage(channel);
 
-      // Store the phone on the user (the text channel needs it).
+      // Store the phone on the user and upsert the consent record in one atomic batch.
       // A CHANGED number is unverified until a code sent to it is confirmed (FBQ-12).
-      await env.DB.prepare(
+      const id = generateUUID();
+      const updateUserStmt = env.DB.prepare(
         `UPDATE users SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
                 phone = ?1, updated_at = datetime('now') WHERE id = ?2`,
-      ).bind(phone, auth.userId).run();
-      const mine = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(auth.userId).first();
-      const verified = hasVerifiedTextChannel(mine);
-
-      // Upsert the consent record. Re-granting clears any prior opt-out.
-      const id = generateUUID();
-      await env.DB.prepare(
+      ).bind(phone, auth.userId);
+      const upsertConsentStmt = env.DB.prepare(
         `INSERT INTO contact_consent
            (id, user_id, channel, status, consent_text, consent_version, phone,
             quiet_start, quiet_end, timezone, granted_at, revoked_at, revoke_source, updated_at)
@@ -570,7 +566,15 @@ export function registerConsentRoutes(router, ctx) {
            revoke_source = NULL,
            updated_at = datetime('now')`
       ).bind(id, auth.userId, channel, consentText, CONSENT_VERSION, phone,
-             quietStart, quietEnd, timezone, now).run();
+             quietStart, quietEnd, timezone, now);
+      if (typeof env.DB.batch === 'function') {
+        await env.DB.batch([updateUserStmt, upsertConsentStmt]);
+      } else {
+        await updateUserStmt.run();
+        await upsertConsentStmt.run();
+      }
+      const mine = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(auth.userId).first();
+      const verified = hasVerifiedTextChannel(mine);
       // New quiet hours / timezone: release any hold computed under the old ones
       // so the next tick re-evaluates against what was just saved (FBQ-06).
       await clearHeldCheckins(env, auth.userId);

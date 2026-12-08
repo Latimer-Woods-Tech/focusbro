@@ -546,23 +546,20 @@ async function deliverText(env, row, message, opts = {}) {
   const baseNowMs = Date.parse(baseNowISO);
   const elapsedMs = Math.max(0, clockMs() - startedAtMs);
   const finalNowISO = Number.isNaN(baseNowMs) ? new Date().toISOString() : new Date(baseNowMs + elapsedMs).toISOString();
-  const effectiveTz = (fresh.consent_timezone && String(fresh.consent_timezone).trim())
-    || (row && (row.commitment_timezone || row.timezone))
+  const scheduledTz = (row && typeof row.commitment_timezone === 'string' && row.commitment_timezone.trim())
+    || (row && typeof row.timezone === 'string' && row.timezone.trim())
+    || (row && typeof row._initialGuardTz === 'string' && row._initialGuardTz.trim())
     || 'UTC';
-  if (opts && opts.isEscalation && !withinUnscheduledDaytime(finalNowISO, effectiveTz)) {
-    const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, effectiveTz));
-    return { status: 'deferred', detail: 'quiet_hours', until };
-  }
-  if (!(opts && opts.isEscalation) && row && row.scheduled_for) {
-    const schedHour = localHour(row.scheduled_for, effectiveTz);
-    const schedWasDaytime = schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
-    if (schedWasDaytime && !withinUnscheduledDaytime(finalNowISO, effectiveTz)) {
-      const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, effectiveTz));
+  const recipientTz = (fresh.consent_timezone && String(fresh.consent_timezone).trim()) || scheduledTz;
+  const wasScheduledDaytime = Boolean(row && row.scheduled_for && withinUnscheduledDaytime(row.scheduled_for, scheduledTz));
+  if ((opts && opts.isEscalation) || wasScheduledDaytime) {
+    if (!withinUnscheduledDaytime(finalNowISO, recipientTz)) {
+      const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, recipientTz));
       return { status: 'deferred', detail: 'quiet_hours', until };
     }
   }
-  if (isWithinQuietHours(finalNowISO, effectiveTz, fresh.quiet_start, fresh.quiet_end)) {
-    const until = nextInstantWhere(finalNowISO, (iso) => !isWithinQuietHours(iso, effectiveTz, fresh.quiet_start, fresh.quiet_end));
+  if (isWithinQuietHours(finalNowISO, recipientTz, fresh.quiet_start, fresh.quiet_end)) {
+    const until = nextInstantWhere(finalNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, fresh.quiet_start, fresh.quiet_end));
     return { status: 'deferred', detail: 'quiet_hours', until };
   }
 
@@ -751,7 +748,9 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // check-in is parked no-shame, not deferred toward forever.
     if (!outcome && row.channel === 'text') {
       const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
-      const schedHour = localHour(row.scheduled_for, guardTz);
+      row = { ...row, _initialGuardTz: guardTz };
+      const schedTz = (row.timezone && String(row.timezone).trim()) || guardTz;
+      const schedHour = localHour(row.scheduled_for, schedTz);
       const schedWasDaytime =
         schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
       if (schedWasDaytime && !withinUnscheduledDaytime(now, guardTz)) {

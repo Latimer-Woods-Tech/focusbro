@@ -124,6 +124,35 @@ function splitInlineAssignments(body) {
   return parts;
 }
 
+function splitTomlDottedKey(rawKey) {
+  const segs = [];
+  let cur = '';
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < rawKey.length; i++) {
+    const ch = rawKey[i];
+    if (inDouble) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < rawKey.length) cur += rawKey[++i];
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true; cur += ch;
+    } else if (ch === "'") {
+      inSingle = true; cur += ch;
+    } else if (ch === '.') {
+      segs.push(decodeTomlToken(cur).value);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) segs.push(decodeTomlToken(cur).value);
+  return segs;
+}
+
 function parseAssignmentPair(expr) {
   let inDouble = false;
   let inSingle = false;
@@ -139,29 +168,44 @@ function parseAssignmentPair(expr) {
     } else if (ch === "'") {
       inSingle = true;
     } else if (ch === '=') {
-      return { key: decodeTomlToken(expr.slice(0, i)).value, rhs: expr.slice(i + 1).trim() };
+      const keyPath = splitTomlDottedKey(expr.slice(0, i).trim());
+      if (!keyPath.length) return null;
+      return { keyPath, rhs: expr.slice(i + 1).trim() };
     }
   }
   return null;
 }
 
+function collectBindingsFromExpr(baseSegments, expr, bindings) {
+  const pair = parseAssignmentPair(expr);
+  if (!pair) return;
+  const prefix = pair.keyPath.slice(0, -1);
+  const leaf = pair.keyPath[pair.keyPath.length - 1];
+  const tableSegs = [...baseSegments, ...prefix];
+  if (pair.rhs.startsWith('{') && pair.rhs.endsWith('}')) {
+    const nextBase = [...tableSegs, leaf];
+    for (const item of splitInlineAssignments(pair.rhs.slice(1, -1))) {
+      collectBindingsFromExpr(nextBase, item, bindings);
+    }
+  } else if (leaf === 'SMS_OUTBOUND_ENABLED') {
+    const fullTable = tableSegs.join('.') || '<root>';
+    bindings.push({
+      section: fullTable,
+      fullTable,
+      inVarsTable: fullTable === 'vars' || fullTable.endsWith('.vars'),
+      ...decodeTomlToken(pair.rhs),
+    });
+  }
+}
+
 function extractSmsOutboundBindings(toml) {
   const bindings = [];
   for (const [section, lines] of parseTomlSections(toml).entries()) {
-    const sectionIsVars = section === 'vars' || section.endsWith('.vars');
+    const baseSegments = section === '<root>' ? [] : splitTomlDottedKey(section);
     for (const raw of lines) {
-      const pair = parseAssignmentPair(stripTomlComment(raw).trim());
-      if (!pair) continue;
-      if (pair.key === 'vars' && pair.rhs.startsWith('{') && pair.rhs.endsWith('}')) {
-        for (const item of splitInlineAssignments(pair.rhs.slice(1, -1))) {
-          const inner = parseAssignmentPair(item);
-          if (inner && inner.key === 'SMS_OUTBOUND_ENABLED') {
-            bindings.push({ section, inVarsTable: true, ...decodeTomlToken(inner.rhs) });
-          }
-        }
-      } else if (pair.key === 'SMS_OUTBOUND_ENABLED') {
-        bindings.push({ section, inVarsTable: sectionIsVars, ...decodeTomlToken(pair.rhs) });
-      }
+      const cleaned = stripTomlComment(raw).trim();
+      if (!cleaned) continue;
+      collectBindingsFromExpr(baseSegments, cleaned, bindings);
     }
   }
   return bindings;
@@ -170,17 +214,17 @@ function extractSmsOutboundBindings(toml) {
 function findEnabledSmsSections(toml) {
   const enabled = new Set();
   for (const b of extractSmsOutboundBindings(toml)) {
-    if (/^(?:1|true)$/i.test(String(b.value).trim())) enabled.add(b.section);
+    if (/^(?:1|true)$/i.test(String(b.value).trim())) enabled.add(b.fullTable);
   }
   return [...enabled];
 }
 
 function isProductionOnlySmsToml(toml) {
   const bindings = extractSmsOutboundBindings(toml);
-  const prodBindings = bindings.filter((b) => b.section === 'env.production' || b.section === 'env.production.vars');
+  const prodBindings = bindings.filter((b) => b.fullTable === 'env.production' || b.fullTable.startsWith('env.production.'));
   if (prodBindings.length === 0) return false;
-  if (!prodBindings.every((b) => b.inVarsTable && b.isString && b.value === '1')) return false;
-  const nonProdBindings = bindings.filter((b) => b.section !== 'env.production' && b.section !== 'env.production.vars');
+  if (!prodBindings.every((b) => b.fullTable === 'env.production.vars' && b.isString && b.value === '1')) return false;
+  const nonProdBindings = bindings.filter((b) => b.fullTable !== 'env.production' && !b.fullTable.startsWith('env.production.'));
   return nonProdBindings.every((b) => !/^(?:1|true)$/i.test(String(b.value).trim()));
 }
 
@@ -198,8 +242,12 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     }
     expect(cleanSections.has('env.production')).toBe(true);
     expect(isProductionOnlySmsToml(toml)).toBe(true);
-    expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production']);
+    expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production.vars']);
     expect(findEnabledSmsSections('[env.development]\n"SMS_OUTBOUND_ENABLED" = "\\u0031"')).toEqual(['env.development']);
+    // Rejects dotted key paths in non-production sections and top-level scope
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars.SMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('env.development.vars.SMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
+    expect(isProductionOnlySmsToml('env.development."vars"."SMS_OUTBOUND_ENABLED" = "\\u0031"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
     // Rejects top-level SMS_OUTBOUND_ENABLED = "1" placed directly under [env.production] outside vars
     expect(isProductionOnlySmsToml('[env.production]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
@@ -1027,5 +1075,118 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       expect(sEsc.escalated).toBe(0);
       expect(sEsc.skipped).toBe(1);
     }
+  });
+
+  it('P1: sendSms post-meter check joins users and aborts when users.phone changes to unverified B during reserveSmsSegments', async () => {
+    const postInbound = makeInboundPoster();
+    seedCm(db, { id: 'ci_done_user_phone_race', status: 'sent', start: '2026-07-06T15:00:00.000Z', delivered: '2026-07-06T15:00:00.000Z' });
+
+    const userPhoneRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          // users.phone updates to unverified B while contact_consent still says granted on A
+          db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = NULL WHERE id = 'u1'`);
+        }
+        return res;
+      },
+    };
+
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const r = await postInbound({ DB: userPhoneRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_done_uphone_race', 'DONE', '+15557650001');
+    expect(r.status).toBe(200);
+    expect(telnyxCalls(spy)).toHaveLength(0);
+  });
+
+  it('P1: runDueCheckins evaluates daytime scheduling intent in commitment timezone and defers when consent_timezone mutates to nighttime Asia/Tokyo during reserveSmsSegments', async () => {
+    // 15:59 UTC is daytime in commitment timezone ('UTC'), but 00:59 JST in Asia/Tokyo!
+    // Mutating contact_consent.timezone to 'Asia/Tokyo' (quiet_start = NULL) during reserveSmsSegments at 16:00 UTC (01:00 JST) must DEFER with ZERO Telnyx calls.
+    seedCm(db, { id: 'ci_sched_tz_race', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    const schedTzRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          db.sqlite.exec(`UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL, timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+        }
+        return res;
+      },
+    };
+
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const s = await runDueCheckins({ DB: schedTzRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(s).toMatchObject({ sent: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT status, next_attempt_at FROM commitment_checkins WHERE id = 'ci_sched_tz_race'`).get()).toEqual({
+      status: 'pending', next_attempt_at: '2026-07-06T23:00:00.000Z',
+    });
+  });
+
+  it('P1: OTP verification alone never backfills phone onto a legacy NULL-phone granted contact_consent row; revokes instead', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    db.sqlite.exec(`UPDATE users SET phone = NULL, phone_verified_at = NULL WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = NULL, revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+
+    const handlers = {};
+    let lastOtp = null;
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+      sendVerificationSms: async (_env, _phone, msg) => {
+        const m = String(msg).match(/\b(\d{6})\b/);
+        lastOtp = m ? m[1] : null;
+        return true;
+      },
+    });
+    const envOn = { DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' };
+
+    const rCode = await handlers['POST /api/consent/phone/code'](new Request('https://focusbro.net/api/consent/phone/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: '+15557650009' }),
+    }), envOn);
+    expect(rCode.status).toBe(200);
+    const rVer = await handlers['POST /api/consent/phone/verify'](new Request('https://focusbro.net/api/consent/phone/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: lastOtp }),
+    }), envOn);
+    expect(rVer.status).toBe(200);
+
+    expect(db.sqlite.prepare(`SELECT status, phone, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'revoked', phone: null, revoke_source: 'phone_changed',
+    });
+
+    seedCm(db, { id: 'ci_legacy_null_backfill' });
+    const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spy);
+    const s = await runDueCheckins(envOn, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(s.sent).toBe(1);
   });
 });

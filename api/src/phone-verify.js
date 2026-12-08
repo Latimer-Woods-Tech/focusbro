@@ -153,39 +153,16 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
             SET status = 'revoked', phone = NULL, revoked_at = datetime('now'),
                 revoke_source = 'phone_changed', updated_at = datetime('now')
           WHERE user_id = ?2 AND channel IN ('text', 'voice')
-            AND (
-              (phone IS NOT NULL AND TRIM(phone) != '' AND TRIM(phone) != ?1)
-              OR (
-                (phone IS NULL OR TRIM(phone) = '')
-                AND EXISTS (
-                  SELECT 1 FROM users u
-                   WHERE u.id = ?2
-                     AND u.phone IS NOT NULL AND TRIM(u.phone) != ''
-                     AND TRIM(u.phone) != ?1
-                )
-              )
-            )`,
-      ).bind(row.phone, auth.userId);
-      const backfillSamePhoneStmt = env.DB.prepare(
-        `UPDATE contact_consent
-            SET phone = ?1
-          WHERE user_id = ?2 AND channel = 'text' AND status = 'granted'
-            AND (phone IS NULL OR TRIM(phone) = '')
-            AND EXISTS (
-              SELECT 1 FROM users u
-               WHERE u.id = ?2
-                 AND (u.phone IS NULL OR TRIM(u.phone) = '' OR TRIM(u.phone) = ?1)
-            )`,
+            AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) != ?1)`,
       ).bind(row.phone, auth.userId);
       const updateUserStmt = env.DB.prepare(
         `UPDATE users SET phone = ?1, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2`,
       ).bind(row.phone, auth.userId);
       try {
         if (typeof env.DB.batch === 'function') {
-          await env.DB.batch([revokeMismatchedConsentStmt, backfillSamePhoneStmt, updateUserStmt]);
+          await env.DB.batch([revokeMismatchedConsentStmt, updateUserStmt]);
         } else {
           await revokeMismatchedConsentStmt.run();
-          await backfillSamePhoneStmt.run();
           await updateUserStmt.run();
         }
       } catch (err) {
