@@ -1330,6 +1330,8 @@ const DISTRESS_STUDY_OBJECT_EXCLUSION = /\b(?:articles?|books?|papers?|essays?|c
 
 const DISTRESS_THIRD_PARTY_EXCLUSION = /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|kid|son|daughter|partner|spouse|wife|husband|boyfriend|girlfriend|roommate|coworker|colleague|neighbor|client|patient|student|teen|character|hero|protagonist|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:(?:is|are|was|were|has|have|had|might\s+be|may\s+be)\s+)?(?:(?:now|still|currently|lately|recently|really|very|so|just|been|also|acutely|deeply)\s+)*(?:want(?:s|ed|ing)?\s+to\s+die|wanna\s+die|(?:feeling|feels?|felt)\s+suicidal|suicidal|self\s?harm(?:s|ing|ed)?|(?:having\s+)?thoughts?\s+(?:about|of)\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide|attempt(?:s|ed|ing)?\s+suicide)\b/g;
 
+const DISTRESS_ATTRIBUTIVE_THIRD_PARTY_EXCLUSION = /\b(?:suicidal|self\s?harm(?:s|ing|ed)?)\s+(?:friends?|brothers?|sisters?|moms?|dads?|mothers?|fathers?|parents?|children|child|kids?|sons?|daughters?|partners?|spouses?|wives|wife|husbands?|boyfriends?|girlfriends?|roommates?|coworkers?|colleagues?|neighbors?|clients?|patients?|students?|teens?|teenagers?|youth|veterans?|adults?|men|women|boys?|girls?|characters?|heroes|hero|protagonists?|someone|anyone|person|people|folks|loved\s+ones?|family\s+members?|relatives?)\b/g;
+
 const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|never|not|won'?t)\s+(?:want(?:ing)? to|wanna)\s+die\b/g,
   /\b(?:(?:am|i'?m|is|are|was|were|feel(?:ing)?)\s+(?:not|no\s+longer)|not\s+feeling|never\s+(?:been|felt)|no\s+longer)\s+suicidal\b/g,
@@ -1397,25 +1399,26 @@ export function isDistressSignalingWord(title) {
     if (!norm) continue;
     norm = norm.replace(DISTRESS_STUDY_OBJECT_EXCLUSION, (match, offset, str) => {
       const before = str.slice(0, offset);
-      const after = str.slice(offset + match.length)
-        .replace(/^\s*(?:for|in)\s+my\s+(?:class|classes|course|courses|exam|exams|test|tests|homework|assignment|assignments|degree|school|patients?|clients?|students?)\b/, ' ');
+      const after = str.slice(offset + match.length);
       if (/\b(?:my\s*$|my\s+(?:diary|journal|notes?|life)\b|myself\b|about\s+me\b)/.test(before)) return match;
-      if (/\b(?:i|i'?m|i'?ve|i'?d|i'?ll|me|my|myself)\b/.test(after)) {
+      if (/(?:^\s*(?:(?:that|which)\s+)?i\s+(?:have|had|keep\s+having|am\s+having|feel|felt|experience|experienced|get|got|deal\s+with|struggle\s+with)(?!\s+(?:a|an|the|to|my)\b)\b|\bbecause\s+i(?:'?m|\s+am|\s+feel|\s+have\s+been|\s+keep)?\s+(?:struggling|hurting|suffering|depressed|hopeless|lost|broken|falling\s+apart|in\s+pain|crying|spiraling|breaking\s+down|at\s+my\s+limit)\b|\b(?:myself|about\s+me|of\s+mine|my\s+own)\b)/.test(after)) {
         return match;
       }
       return ' ';
     });
-    norm = norm.replace(DISTRESS_THIRD_PARTY_EXCLUSION, (match, offset, str) => {
+    const stripThirdParty = (match, offset, str) => {
       const before = str.slice(0, offset);
       const after = str.slice(offset + match.length);
-      if (/\b(?:i\s+am|i'?m)(?:\s+(?:a|an|the|just|kind\s+of|the\s+kind\s+of))?\s*$/.test(before)) {
+      if (/\b(?:i\s+am|i'?m|i\s+feel\s+like)(?:\s+(?:a|an|the|just|kind\s+of|the\s+kind\s+of))?\s*$/.test(before)) {
         return match;
       }
       if (/^\s+and\s+so\s+(?:am|do)\s+i\b/.test(after)) {
         return match;
       }
       return ' ';
-    });
+    };
+    norm = norm.replace(DISTRESS_THIRD_PARTY_EXCLUSION, stripThirdParty);
+    norm = norm.replace(DISTRESS_ATTRIBUTIVE_THIRD_PARTY_EXCLUSION, stripThirdParty);
     for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
       norm = norm.replace(ex, ' ');
     }
