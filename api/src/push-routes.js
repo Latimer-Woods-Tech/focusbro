@@ -16,7 +16,7 @@ import { isAllowedPushEndpoint } from './webpush.js';
 /** Max ACTIVE browser subscriptions per user; a newer one retires the oldest (FBQ-08 R2). */
 export const MAX_ACTIVE_SUBSCRIPTIONS = 5;
 /** Max registered mobile FCM tokens retained per user. */
-export const MAX_MOBILE_DEVICES_PER_USER = 10;
+export const MAX_MOBILE_DEVICES_PER_USER = 3;
 export const MIN_DEVICE_TOKEN_LEN = 20;
 export const MAX_DEVICE_TOKEN_LEN = 4096;
 export const ALLOWED_MOBILE_PLATFORMS = Object.freeze(['android', 'ios']);
@@ -162,7 +162,7 @@ export function registerPushRoutes(router, ctx) {
       return jsonResponse({ error: 'Invalid device token' }, 400);
     }
 
-    const sessionHash = await sha256Hex(auth.sessionId || auth.authToken);
+    const sessionHash = await sha256Hex(auth.authToken);
 
     try {
       await env.DB.prepare(
@@ -210,10 +210,9 @@ export function registerPushRoutes(router, ctx) {
         ).bind(auth.userId, deviceToken).run();
       } else {
         const tokHash = await sha256Hex(auth.authToken);
-        const sidHash = auth.sessionId ? await sha256Hex(auth.sessionId) : tokHash;
         await env.DB.prepare(
-          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND (session_hash = ? OR session_hash = ?)`
-        ).bind(auth.userId, sidHash, tokHash).run();
+          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_hash = ?`
+        ).bind(auth.userId, tokHash).run();
       }
     } catch {
       return jsonResponse({ error: 'Failed to remove device' }, 500);

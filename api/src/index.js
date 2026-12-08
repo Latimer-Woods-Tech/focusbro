@@ -1467,6 +1467,16 @@ router.post('/auth/refresh', async (request, env) => {
       return jsonResponse({ error: 'Invalid token' }, 401);
     }
 
+    try {
+      await env.DB.prepare(
+        `UPDATE mobile_push_tokens
+            SET session_hash = ?, updated_at = datetime('now')
+          WHERE user_id = ? AND session_hash = ?`
+      ).bind(newTokenHash, session.user_id, tokenHash).run();
+    } catch (rotErr) {
+      if (!isMissingMobilePushTableError(rotErr)) throw rotErr;
+    }
+
     return responseWithCookie(jsonResponse({
       success: true,
       user_id: session.user_id,
@@ -1479,6 +1489,10 @@ router.post('/auth/refresh', async (request, env) => {
 });
 
 // ── SESSION REVOCATION ──
+function isMissingMobilePushTableError(err) {
+  return String((err && err.message) || '').includes('no such table: mobile_push_tokens');
+}
+
 async function authenticatedSession(request, env) {
   const token = getAuthToken(request);
   if (!token) {
@@ -1518,26 +1532,26 @@ router.post('/auth/logout', async (request, env) => {
         expiredSessionCookie()
       );
     }
+    let logoutBody = null;
+    try { logoutBody = await request.json(); } catch { logoutBody = null; }
+    const rawDeviceToken = typeof logoutBody?.token === 'string' ? logoutBody.token.trim() : '';
+    const tokHash = await hashSessionCredential(auth.token);
     try {
-      let logoutBody = null;
-      try { logoutBody = await request.json(); } catch { logoutBody = null; }
-      const rawDeviceToken = typeof logoutBody?.token === 'string' ? logoutBody.token.trim() : '';
-      const tokHash = await hashSessionCredential(auth.token);
-      const sidHash = auth.session?.session_id
-        ? await hashSessionCredential(String(auth.session.session_id))
-        : tokHash;
-      if (rawDeviceToken) {
-        await env.DB.prepare(
-          `DELETE FROM mobile_push_tokens
-            WHERE user_id = ? AND (session_hash = ? OR session_hash = ? OR token = ?)`
-        ).bind(auth.payload.sub, sidHash, tokHash, rawDeviceToken).run();
-      } else {
-        await env.DB.prepare(
-          `DELETE FROM mobile_push_tokens
-            WHERE user_id = ? AND (session_hash = ? OR session_hash = ?)`
-        ).bind(auth.payload.sub, sidHash, tokHash).run();
+      const delRes = rawDeviceToken
+        ? await env.DB.prepare(
+            `DELETE FROM mobile_push_tokens
+              WHERE user_id = ? AND (session_hash = ? OR token = ?)`
+          ).bind(auth.payload.sub, tokHash, rawDeviceToken).run()
+        : await env.DB.prepare(
+            `DELETE FROM mobile_push_tokens
+              WHERE user_id = ? AND session_hash = ?`
+          ).bind(auth.payload.sub, tokHash).run();
+      if (!delRes || delRes.success === false) {
+        throw new Error('mobile_push_tokens_purge_failed');
       }
-    } catch { /* non-fatal on pre-0021 mock DBs */ }
+    } catch (purgeErr) {
+      if (!isMissingMobilePushTableError(purgeErr)) throw purgeErr;
+    }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
     console.error('[AUTH] Logout error:', safeErrorCategory(error));
@@ -1571,10 +1585,15 @@ router.post('/auth/logout-all', async (request, env) => {
       );
     }
     try {
-      await env.DB.prepare(
+      const delRes = await env.DB.prepare(
         `DELETE FROM mobile_push_tokens WHERE user_id = ?`
       ).bind(auth.payload.sub).run();
-    } catch { /* non-fatal on pre-0021 mock DBs */ }
+      if (!delRes || delRes.success === false) {
+        throw new Error('mobile_push_tokens_purge_failed');
+      }
+    } catch (purgeErr) {
+      if (!isMissingMobilePushTableError(purgeErr)) throw purgeErr;
+    }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
     console.error('[AUTH] Logout-all error:', safeErrorCategory(error));

@@ -1,14 +1,20 @@
 /**
  * TB-4 (FB-MR1 wire-fcm-cross-device-push): Cross-device FCM mobile push intake,
- * RS256 Google OAuth2 bearer minting/caching, cron fan-out alongside Web Push,
- * distress-word copy safety, stale token pruning, and session/account revocation.
+ * RS256 Google OAuth2 bearer minting/caching, privacy-safe generic FCM wake-up
+ * payloads (zero commitment text, zero reply ticket), active-session INNER JOIN,
+ * password-reset / logout / logout-all / account-delete / retention revocation,
+ * 3-device per-user cap, and 50-subrequest tick budget safety.
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import worker from '../index.js';
+import worker, { hashPassword } from '../index.js';
 import { D1_SCHEMA_VERSION } from '../config.js';
-import { runDueCheckins } from '../checkins-cron.js';
+import { confirmPasswordReset, createAuthActionToken } from '../account-recovery.js';
+import { makeTickBudget, runDueCheckins } from '../checkins-cron.js';
+import { scanDesignLaw } from '../design-law.js';
+import { MAX_MOBILE_DEVICES_PER_USER } from '../push-routes.js';
+import { runRetentionPurge } from '../retention-purge.js';
 import { b64ToBytes, bytesToB64url } from '../webpush.js';
 import {
   fcmConfigured,
@@ -123,6 +129,30 @@ async function createGuestSession(env) {
   return { cookie, userId: json.user_id };
 }
 
+async function registerEmailUser(env, email, password = 'correct-horse-battery') {
+  const res = await worker.fetch(
+    makeReq('POST', '/auth/register', { body: { email, password } }),
+    env,
+    CTX
+  );
+  expect(res.status).toBe(201);
+  const cookie = (res.headers.get('Set-Cookie') || '').split(';')[0];
+  const json = await res.json();
+  return { cookie, userId: json.user_id, email, password };
+}
+
+async function loginEmailUser(env, email, password = 'correct-horse-battery') {
+  const res = await worker.fetch(
+    makeReq('POST', '/auth/login', { body: { email, password } }),
+    env,
+    CTX
+  );
+  expect(res.status).toBe(200);
+  const cookie = (res.headers.get('Set-Cookie') || '').split(';')[0];
+  const json = await res.json();
+  return { cookie, userId: json.user_id, sessionId: json.session_id };
+}
+
 describe('0021_mobile_push_tokens migration & schema version', () => {
   it('bumps D1_SCHEMA_VERSION to 0021_mobile_push_tokens and documents reversible rollback', () => {
     expect(D1_SCHEMA_VERSION).toBe('0021_mobile_push_tokens');
@@ -165,7 +195,6 @@ describe('FCM Web Crypto RS256 OAuth2 token minting & caching (unit)', () => {
     expect(tok1).toBe('oauth-tok-1');
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
-    // Verify RS256 signature with Web Crypto subtle.verify
     const [hB64, pB64, sB64] = assertions[0].split('.');
     const validSig = await crypto.subtle.verify(
       'RSASSA-PKCS1-v1_5',
@@ -181,27 +210,44 @@ describe('FCM Web Crypto RS256 OAuth2 token minting & caching (unit)', () => {
       scope: 'https://www.googleapis.com/auth/firebase.messaging',
     });
 
-    // Cached 1s before the (3600 - 60)s refresh boundary
     clockMs += 3539 * 1000;
     const tokCached = await getFcmAccessToken(serviceAccount, { fetch: mockFetch, now: () => clockMs });
     expect(tokCached).toBe('oauth-tok-1');
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
-    // Refreshes at/past 60s before expiry
     clockMs += 2 * 1000;
     const tokRefreshed = await getFcmAccessToken(serviceAccount, { fetch: mockFetch, now: () => clockMs });
     expect(tokRefreshed).toBe('oauth-tok-2');
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it('fails open when FCM env credentials are absent', async () => {
+  it('fails open when FCM env credentials are absent and never forwards reply tickets in data', async () => {
     expect(fcmConfigured({})).toBe(false);
     const res = await sendFcmPush({}, { token: 'a'.repeat(32), platform: 'android' }, { title: 'FocusBro', body: 'Ready?' });
     expect(res).toMatchObject({ ok: false, skipped: true, error: 'fcm_not_configured' });
+
+    const { jsonString } = await makeRsaServiceAccount('focusbro-strip-reply');
+    let sentBody = null;
+    const mockFetch = vi.fn(async (url, init) => {
+      if (String(url).includes('oauth2.googleapis.com')) {
+        return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
+      }
+      sentBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
+    });
+    const okRes = await sendFcmPush(
+      { FCM_SERVICE_ACCOUNT_JSON: jsonString },
+      { token: 'b'.repeat(32), platform: 'android' },
+      { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/', reply: 'secret-ticket' } },
+      { fetch: mockFetch }
+    );
+    expect(okRes.ok).toBe(true);
+    expect(sentBody.message.data).toEqual({ url: '/me/' });
+    expect(sentBody.message.data).not.toHaveProperty('reply');
   });
 });
 
-suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () => {
+suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-out', () => {
   beforeEach(() => {
     resetFcmTokenCache();
   });
@@ -211,7 +257,8 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     vi.restoreAllMocks();
   });
 
-  it('POST /api/push/device registers Android & iOS tokens, hashes session binding, caps per-user devices at 10, and never echoes raw token', async () => {
+  it('POST /api/push/device registers Android & iOS tokens bound to sessions.token_hash, caps per-user devices at 3, survives /auth/refresh, and never echoes raw token', async () => {
+    expect(MAX_MOBILE_DEVICES_PER_USER).toBe(3);
     const env = makeEnv();
     const { cookie, userId } = await createGuestSession(env);
     const androidToken = 'fcm_android_device_token_00000000000001';
@@ -240,35 +287,67 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     );
     expect(r2.status).toBe(200);
 
+    const sessionRow = env.DB.sqlite
+      .prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
+      .get(userId);
     const rows = env.DB.sqlite
       .prepare('SELECT user_id, token, platform, session_hash FROM mobile_push_tokens ORDER BY id ASC')
       .all();
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ user_id: userId, token: androidToken, platform: 'android' });
-    expect(rows[1]).toMatchObject({ user_id: userId, token: iosToken, platform: 'ios' });
-    // Session hash is a 64-hex SHA-256 digest, never the raw cookie JWT
-    expect(rows[0].session_hash).toMatch(/^[a-f0-9]{64}$/);
-    expect(cookie).not.toContain(rows[0].session_hash);
+    expect(rows[0]).toMatchObject({
+      user_id: userId,
+      token: androidToken,
+      platform: 'android',
+      session_hash: sessionRow.token_hash,
+    });
+    expect(rows[1]).toMatchObject({
+      user_id: userId,
+      token: iosToken,
+      platform: 'ios',
+      session_hash: sessionRow.token_hash,
+    });
 
-    // Cap per-user tokens at 10 devices
-    for (let i = 0; i < 11; i += 1) {
+    // Rotating the session credential via POST /auth/refresh rotates mobile_push_tokens.session_hash in lockstep
+    const refreshRes = await worker.fetch(makeReq('POST', '/auth/refresh', { cookie }), env, CTX);
+    expect(refreshRes.status).toBe(200);
+    const rotatedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
+    const rotatedSession = env.DB.sqlite
+      .prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
+      .get(userId);
+    expect(rotatedSession.token_hash).not.toBe(sessionRow.token_hash);
+    const afterRefreshHashes = env.DB.sqlite
+      .prepare('SELECT DISTINCT session_hash FROM mobile_push_tokens WHERE user_id = ?')
+      .all(userId)
+      .map((r) => r.session_hash);
+    expect(afterRefreshHashes).toEqual([rotatedSession.token_hash]);
+
+    // Cap per-user tokens at 3 devices
+    for (let i = 0; i < 4; i += 1) {
       const tok = `fcm_extra_device_token_${String(i).padStart(20, '0')}`;
       const res = await worker.fetch(
-        makeReq('POST', '/api/push/device', { cookie, body: { platform: 'android', token: tok } }),
+        makeReq('POST', '/api/push/device', {
+          cookie: rotatedCookie,
+          body: { platform: 'android', token: tok },
+        }),
         env,
         CTX
       );
       expect(res.status).toBe(200);
     }
     const remaining = env.DB.sqlite
-      .prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?')
-      .get(userId);
-    expect(remaining.n).toBe(10);
+      .prepare('SELECT token FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
+      .all(userId)
+      .map((r) => r.token);
+    expect(remaining).toEqual([
+      `fcm_extra_device_token_${String(1).padStart(20, '0')}`,
+      `fcm_extra_device_token_${String(2).padStart(20, '0')}`,
+      `fcm_extra_device_token_${String(3).padStart(20, '0')}`,
+    ]);
 
     // Explicit DELETE /api/push/device removes a single token
-    const latestTok = `fcm_extra_device_token_${String(10).padStart(20, '0')}`;
+    const latestTok = `fcm_extra_device_token_${String(3).padStart(20, '0')}`;
     const delRes = await worker.fetch(
-      makeReq('DELETE', '/api/push/device', { cookie, body: { token: latestTok } }),
+      makeReq('DELETE', '/api/push/device', { cookie: rotatedCookie, body: { token: latestTok } }),
       env,
       CTX
     );
@@ -283,7 +362,6 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const validToken = 'fcm_valid_length_token_1234567890abcdef';
 
-    // Unauthenticated POST & DELETE -> 401
     const unauthPost = await worker.fetch(
       makeReq('POST', '/api/push/device', { body: { platform: 'android', token: validToken } }),
       env,
@@ -325,7 +403,7 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     }
   });
 
-  it('checkins-cron delivers FCM HTTP v1 alongside Web Push, respects distress-word calm copy, and prunes 404/UNREGISTERED tokens', async () => {
+  it('checkins-cron sends ONLY a generic privacy-safe wake-up over FCM (zero commitment text, zero reply ticket) alongside E2EE Web Push, and prunes 404/UNREGISTERED tokens', async () => {
     const { jsonString: fcmJson, publicKey: rsaPub } = await makeRsaServiceAccount('focusbro-prod-test');
     const wp = await makeWebPushFixtures();
     const env = makeEnv({
@@ -339,7 +417,6 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     const liveAndroid = 'fcm_live_android_token_11111111111111111';
     const staleIos = 'fcm_stale_ios_token_22222222222222222222';
 
-    // Register mobile devices through the real Worker route
     expect(
       (await worker.fetch(
         makeReq('POST', '/api/push/device', { cookie, body: { platform: 'android', token: liveAndroid } }),
@@ -355,7 +432,6 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
       )).status
     ).toBe(200);
 
-    // Also register a browser Web Push subscription for the same user
     env.DB.sqlite
       .prepare(
         `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
@@ -363,14 +439,14 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
       )
       .run(userId, wp.sub.endpoint, wp.sub.p256dh, wp.sub.auth);
 
-    // Seed a due check-in with a distress-signaling word + hype persona to verify distress safety
     const now = '2026-12-08T15:00:00.000Z';
+    const sensitiveTitle = 'stop panic spiraling about secret medical bill';
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitments (id, user_id, title, persona, start_at, status)
-         VALUES ('c-distress-1', ?, 'stop panic spiraling', 'hype', '2026-12-08T14:55:00.000Z', 'active')`
+         VALUES ('c-distress-1', ?, ?, 'hype', '2026-12-08T14:55:00.000Z', 'active')`
       )
-      .run(userId);
+      .run(userId, sensitiveTitle);
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
@@ -421,26 +497,29 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
 
     const summary = await runDueCheckins(env, { now });
     expect(summary.sent).toBe(1);
-    expect(calls.oauth).toBe(1); // OAuth token minted once and reused across both FCM sends
+    expect(calls.oauth).toBe(1);
     expect(calls.webpush).toBe(1);
     expect(calls.fcm).toHaveLength(2);
 
-    // Cryptographically verify RS256 assertion minted during cron execution
     const [h, p, s] = capturedAssertion.split('.');
     expect(
       await crypto.subtle.verify('RSASSA-PKCS1-v1_5', rsaPub, b64ToBytes(s), ENC.encode(`${h}.${p}`))
     ).toBe(true);
 
-    // Distress-word safety & deep-link check on FCM payload
+    // FCM payload MUST carry zero user commitment text and zero 72h reply bearer ticket
     const liveMsg = calls.fcm.find((m) => m.token === liveAndroid);
-    expect(liveMsg.notification.title).toBe('FocusBro');
-    expect(liveMsg.notification.body).not.toMatch(/crush|beast|let's gooo|hype|fire/i);
-    expect(liveMsg.data).toMatchObject({
-      type: 'checkin',
-      commitment_id: 'c-distress-1',
-      checkin_id: 'ck-distress-1',
-      url: '/me/?word=c-distress-1',
+    expect(liveMsg.notification).toEqual({
+      title: 'FocusBro',
+      body: 'Time for your check-in.',
     });
+    expect(scanDesignLaw(liveMsg.notification.body)).toEqual([]);
+    const serializedFcm = JSON.stringify(liveMsg);
+    expect(serializedFcm).not.toContain('panic');
+    expect(serializedFcm).not.toContain('medical');
+    expect(serializedFcm).not.toContain('c-distress-1');
+    expect(serializedFcm).not.toContain('ck-distress-1');
+    expect(liveMsg.data).toEqual({ type: 'checkin', url: '/me/' });
+    expect(liveMsg.data).not.toHaveProperty('reply');
 
     // Stale 404/UNREGISTERED token pruned from D1; live token preserved
     const tokensLeft = env.DB.sqlite
@@ -450,70 +529,317 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
     expect(tokensLeft).toEqual([liveAndroid]);
   });
 
-  it('negative (revoked-session-clears-push-token-v1): sign-out and /api/account/delete purge mobile_push_tokens so subsequent cron sends zero FCM requests', async () => {
-    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-revoke-test');
-    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+  it('privacy policy (/privacy.html and public/privacy.html) truthfully discloses Firebase Cloud Messaging generic wake-up alerts in lockstep', async () => {
+    const env = makeEnv();
+    const res = await worker.fetch(new Request(ORIGIN + '/privacy.html'), env, CTX);
+    expect(res.status).toBe(200);
+    const servedPrivacy = await res.text();
+    const staticPrivacy = readFileSync(
+      fileURLToPath(new URL('../../../public/privacy.html', import.meta.url)),
+      'utf8'
+    );
 
-    // Session 1 registers a mobile push token, then signs out via POST /auth/logout
-    const s1 = await createGuestSession(env);
-    const tok1 = 'fcm_revoked_session_token_11111111111111';
+    for (const doc of [servedPrivacy, staticPrivacy]) {
+      expect(doc).toContain('local notifications');
+      expect(doc).toContain('Firebase Cloud Messaging');
+      expect(doc).toContain('never includes your commitment text');
+      expect(doc).not.toContain('not sent through any third-party push service');
+    }
+
+    const extractNotifications = (html) => {
+      const start = html.indexOf('<h2>Notifications</h2>');
+      const end = html.indexOf('<h2>Coaches</h2>');
+      expect(start).toBeGreaterThan(0);
+      expect(end).toBeGreaterThan(start);
+      return html.slice(start, end).trim();
+    };
+    expect(extractNotifications(servedPrivacy)).toBe(extractNotifications(staticPrivacy));
+  });
+
+  it('P1: password reset atomically deletes all mobile_push_tokens for the user in D1', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-pwreset-test');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const user = await registerEmailUser(env, 'resetme@example.com');
+    const secondLogin = await loginEmailUser(env, 'resetme@example.com');
+
     expect(
       (await worker.fetch(
-        makeReq('POST', '/api/push/device', { cookie: s1.cookie, body: { platform: 'android', token: tok1 } }),
+        makeReq('POST', '/api/push/device', {
+          cookie: user.cookie,
+          body: { platform: 'android', token: 'fcm_pwreset_device_111111111111111111' },
+        }),
         env,
         CTX
       )).status
     ).toBe(200);
     expect(
-      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(s1.userId).n
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: secondLogin.cookie,
+          body: { platform: 'ios', token: 'fcm_pwreset_device_222222222222222222' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(user.userId).n
+    ).toBe(2);
+
+    const resetToken = await createAuthActionToken(env, user.userId, 'password_reset', 900);
+    const resetResult = await confirmPasswordReset(env, resetToken, 'brand-new-password-99', hashPassword);
+    expect(resetResult).toEqual({ ok: true, userId: user.userId });
+
+    // Table itself MUST be empty immediately after confirmPasswordReset
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(user.userId).n
+    ).toBe(0);
+  });
+
+  it('P3: expired session row in sessions immediately blocks FCM delivery (active-session INNER JOIN) and runRetentionPurge sweeps orphaned mobile_push_tokens', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-expired-test');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const { cookie, userId } = await createGuestSession(env);
+
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie,
+          body: { platform: 'android', token: 'fcm_expired_session_token_111111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userId).n
     ).toBe(1);
 
-    const logoutRes = await worker.fetch(makeReq('POST', '/auth/logout', { cookie: s1.cookie, body: {} }), env, CTX);
-    expect(logoutRes.status).toBe(200);
-    expect(
-      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(s1.userId).n
-    ).toBe(0);
+    // Expire the session in D1 (before retention purge has run)
+    env.DB.sqlite
+      .prepare("UPDATE sessions SET expires_at = '2026-12-08 14:00:00' WHERE user_id = ?")
+      .run(userId);
 
-    // Session 2 registers a mobile push token, then deletes account via POST /api/account/delete
-    const s2 = await createGuestSession(env);
-    const tok2 = 'fcm_deleted_account_token_22222222222222';
-    expect(
-      (await worker.fetch(
-        makeReq('POST', '/api/push/device', { cookie: s2.cookie, body: { platform: 'ios', token: tok2 } }),
-        env,
-        CTX
-      )).status
-    ).toBe(200);
-    const delAcctRes = await worker.fetch(
-      makeReq('POST', '/api/account/delete', { cookie: s2.cookie, body: { confirm: 'DELETE' } }),
-      env,
-      CTX
-    );
-    expect(delAcctRes.status).toBe(200);
-    expect(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens').get().n).toBe(0);
-
-    // Seed a due check-in for s1 (signed out) and confirm cron makes ZERO FCM/OAuth requests
-    const now = '2026-12-08T16:00:00.000Z';
+    const now = '2026-12-08T15:00:00.000Z';
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitments (id, user_id, title, start_at, status)
-         VALUES ('c-after-logout', ?, 'read 10 pages', '2026-12-08T15:55:00.000Z', 'active')`
+         VALUES ('c-exp-1', ?, 'journal 5 min', '2026-12-08T14:55:00.000Z', 'active')`
       )
-      .run(s1.userId);
+      .run(userId);
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
-         VALUES ('ck-after-logout', 'c-after-logout', ?, '2026-12-08T15:59:00.000Z', 'push', 'pending')`
+         VALUES ('ck-exp-1', 'c-exp-1', ?, '2026-12-08T14:59:00.000Z', 'push', 'pending')`
       )
-      .run(s1.userId);
+      .run(userId);
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      throw new Error('fetch should not be called after session revocation');
+      throw new Error('FCM must not fire for an expired session');
     });
 
     const summary = await runDueCheckins(env, { now });
     expect(summary.skipped).toBe(1);
     expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Once past SESSION_GRACE (-1 day), runRetentionPurge deletes both the expired session and mobile_push_tokens row
+    env.DB.sqlite
+      .prepare("UPDATE sessions SET expires_at = datetime('now', '-3 days') WHERE user_id = ?")
+      .run(userId);
+    const purged = await runRetentionPurge(env);
+    expect(purged.sessions).toBe(1);
+    expect(purged.mobile_push_tokens).toBe(1);
+    expect(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens').get().n).toBe(0);
+  });
+
+  it('P2: /auth/logout, /auth/logout-all, and /api/account/delete directly purge mobile_push_tokens and fail closed (500) on D1 delete errors', async () => {
+    const env = makeEnv();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // Multi-session user A + unrelated user B
+    const userA1 = await registerEmailUser(env, 'multi@example.com');
+    const userA2 = await loginEmailUser(env, 'multi@example.com');
+    const userB = await createGuestSession(env);
+
+    for (const [sess, tok] of [
+      [userA1, 'fcm_logout_all_a1_token_11111111111111'],
+      [userA2, 'fcm_logout_all_a2_token_22222222222222'],
+      [userB, 'fcm_logout_all_b1_token_33333333333333'],
+    ]) {
+      expect(
+        (await worker.fetch(
+          makeReq('POST', '/api/push/device', { cookie: sess.cookie, body: { platform: 'android', token: tok } }),
+          env,
+          CTX
+        )).status
+      ).toBe(200);
+    }
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userA1.userId).n
+    ).toBe(2);
+
+    // If D1 fails while purging mobile_push_tokens, /auth/logout and /auth/logout-all fail closed with 500
+    env.DB.sqlite.exec(
+      "CREATE TRIGGER block_mpt_del BEFORE DELETE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'mpt_locked'); END;"
+    );
+    const blockedLogout = await worker.fetch(
+      makeReq('POST', '/auth/logout', { cookie: userA2.cookie, body: {} }),
+      env,
+      CTX
+    );
+    expect(blockedLogout.status).toBe(500);
+
+    // Re-login a fresh session for userA so we can also prove /auth/logout-all fails closed with 500 when trigger is active
+    const userA3 = await loginEmailUser(env, 'multi@example.com');
+    const blockedLogoutAll = await worker.fetch(
+      makeReq('POST', '/auth/logout-all', { cookie: userA3.cookie, body: {} }),
+      env,
+      CTX
+    );
+    expect(blockedLogoutAll.status).toBe(500);
+    env.DB.sqlite.exec('DROP TRIGGER block_mpt_del;');
+
+    // Now with working D1, /auth/logout-all directly deletes ALL mobile_push_tokens rows for userA, leaving userB intact
+    const userA4 = await loginEmailUser(env, 'multi@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userA4.cookie,
+          body: { platform: 'ios', token: 'fcm_logout_all_a4_token_44444444444444' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    const logoutAllOk = await worker.fetch(
+      makeReq('POST', '/auth/logout-all', { cookie: userA4.cookie, body: {} }),
+      env,
+      CTX
+    );
+    expect(logoutAllOk.status).toBe(200);
+    // Direct table assertion: fails if /auth/logout-all omits DELETE FROM mobile_push_tokens
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userA1.userId).n
+    ).toBe(0);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userB.userId).n
+    ).toBe(1);
+
+    // Single-session /auth/logout and /api/account/delete also clear userB / userC tokens
+    const logoutB = await worker.fetch(
+      makeReq('POST', '/auth/logout', { cookie: userB.cookie, body: {} }),
+      env,
+      CTX
+    );
+    expect(logoutB.status).toBe(200);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userB.userId).n
+    ).toBe(0);
+
+    const userC = await createGuestSession(env);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userC.cookie,
+          body: { platform: 'ios', token: 'fcm_delete_acct_c1_token_5555555555555' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/account/delete', { cookie: userC.cookie, body: { confirm: 'DELETE' } }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens').get().n).toBe(0);
+  });
+
+  it('P3: cron query enforces LIMIT 3 FCM devices and stays strictly inside a 50-subrequest budget with Web Push + OAuth + FCM + pruning', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-budget-test');
+    const wp = await makeWebPushFixtures();
+    const env = makeEnv({
+      FCM_SERVICE_ACCOUNT_JSON: fcmJson,
+      VAPID_PUBLIC_KEY: wp.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: wp.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: wp.VAPID_SUBJECT,
+    });
+
+    const user = await registerEmailUser(env, 'budget@example.com');
+    // Seed 5 Web Push subscriptions + 5 active sessions & mobile_push_tokens directly in D1 to prove cron LIMIT 3
+    for (let i = 0; i < 5; i += 1) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
+           VALUES (?, ?, ?, ?, ?, 1)`
+        )
+        .run(`ps-b-${i}`, user.userId, `https://fcm.googleapis.com/fcm/send/sub-${i}`, wp.sub.p256dh, wp.sub.auth);
+
+      const sessHash = `${String(i).repeat(64)}`;
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO sessions (id, user_id, token, token_hash, is_active, expires_at)
+           VALUES (?, ?, '', ?, 1, datetime('now', '+10 days'))`
+        )
+        .run(`sess-b-${i}`, user.userId, sessHash);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash)
+           VALUES (?, ?, 'android', ?)`
+        )
+        .run(user.userId, `fcm_budget_token_${String(i).padStart(20, '0')}`, sessHash);
+    }
+
+    const now = '2026-12-08T18:00:00.000Z';
+    for (let r = 0; r < 4; r += 1) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitments (id, user_id, title, start_at, status)
+           VALUES (?, ?, 'walk 10 min', '2026-12-08T17:50:00.000Z', 'active')`
+        )
+        .run(`c-bud-${r}`, user.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+           VALUES (?, ?, ?, '2026-12-08T17:55:00.000Z', 'push', 'pending')`
+        )
+        .run(`ck-bud-${r}`, `c-bud-${r}`, user.userId);
+    }
+
+    let fcmCalls = 0;
+    let returnUnregistered = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.budget', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmCalls += 1;
+        if (returnUnregistered) {
+          return new Response(
+            JSON.stringify({ error: { status: 'NOT_FOUND', errorCode: 'UNREGISTERED' } }),
+            { status: 404 }
+          );
+        }
+        return new Response(JSON.stringify({ name: 'projects/focusbro-budget-test/messages/1' }), { status: 200 });
+      }
+      return new Response('', { status: 201 });
+    });
+
+    // Single check-in row with 5 active tokens in D1 sends at most 3 FCM requests (LIMIT 3)
+    const singleSummary = await runDueCheckins(env, { now, limit: 1 });
+    expect(singleSummary.sent).toBe(1);
+    expect(fcmCalls).toBe(3);
+
+    // Free-tier 50-subrequest budget: across remaining rows with 5 Web Push + cold OAuth + 3 FCM + stale pruning, budget.used stays <= 50
+    resetFcmTokenCache();
+    returnUnregistered = true;
+    const budget = makeTickBudget(50);
+    const budgetSummary = await runDueCheckins(env, { now, budget });
+    expect(budgetSummary.sent).toBeGreaterThanOrEqual(1);
+    expect(budget.used).toBeLessThanOrEqual(50);
   });
 
   it('fails open when FCM_SERVICE_ACCOUNT_JSON is unset without breaking Web Push delivery', async () => {
@@ -522,7 +848,6 @@ suite('Cross-device FCM mobile push routes, revocation, and cron fan-out', () =>
       VAPID_PUBLIC_KEY: wp.VAPID_PUBLIC_KEY,
       VAPID_PRIVATE_KEY: wp.VAPID_PRIVATE_KEY,
       VAPID_SUBJECT: wp.VAPID_SUBJECT,
-      // Intentionally omit FCM_SERVICE_ACCOUNT_JSON and FCM_* bindings
     });
 
     const { cookie, userId } = await createGuestSession(env);

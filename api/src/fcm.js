@@ -226,6 +226,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
     const stringData = {};
     if (payload && payload.data && typeof payload.data === 'object') {
       for (const [k, v] of Object.entries(payload.data)) {
+        if (k === 'reply') continue;
         if (v !== undefined && v !== null) stringData[k] = String(v);
       }
     }

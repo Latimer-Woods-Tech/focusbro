@@ -358,6 +358,10 @@ export async function confirmPasswordReset(env, token, newPassword, hashPassword
        WHERE user_id = ? AND is_active = 1`,
     ).bind(consumed.user_id),
     env.DB.prepare(
+      `DELETE FROM mobile_push_tokens
+       WHERE user_id = ?`,
+    ).bind(consumed.user_id),
+    env.DB.prepare(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
        VALUES (?, 'password_reset', 'all_sessions_revoked', datetime('now'))`,
     ).bind(consumed.user_id),
