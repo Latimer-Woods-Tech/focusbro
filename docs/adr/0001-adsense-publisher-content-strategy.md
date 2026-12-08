@@ -2,6 +2,8 @@
 last_updated: "2026-07-04"
 ---
 
+> **Superseded (#371):** AdSense was retired in #371 and FocusBro shows no ads.
+
 # ADR-0001: Win AdSense via a genuine content layer, not checklist cosmetics
 
 - **Status:** Accepted

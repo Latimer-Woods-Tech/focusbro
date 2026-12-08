@@ -30,6 +30,32 @@ import { isProUser } from './pro.js';
 import { generateUUID } from './middleware.js';
 import { recordEvent, EVENTS } from './events.js';
 
+export const SAFE_ERROR_CATEGORIES = Object.freeze(new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+  'URIError', 'EvalError', 'AggregateError', 'DOMException',
+]));
+
+export function safeErrorCategory(err) {
+  const raw = err && typeof err.name === 'string' ? err.name : '';
+  return SAFE_ERROR_CATEGORIES.has(raw) ? raw : 'Error';
+}
+
+const SAFE_CRON_STAGE_LABELS = Object.freeze(new Set([
+  'delivery', 'escalation', 'return_nudge', 'retention_purge',
+]));
+
+export function sanitizeStageErrors(stageErrors) {
+  if (!Array.isArray(stageErrors)) return [];
+  return stageErrors.map((e) => {
+    const rawStage = e && typeof e.stage === 'string' ? e.stage : '';
+    const rawErr = e && typeof e.error === 'string' ? e.error : '';
+    return {
+      stage: SAFE_CRON_STAGE_LABELS.has(rawStage) ? rawStage : 'unknown',
+      error: SAFE_ERROR_CATEGORIES.has(rawErr) ? rawErr : 'Error',
+    };
+  });
+}
+
 // ════════════════════════════════════════════════════════════
 // PER-TICK SUBREQUEST BUDGET  (FBQ-09)
 // ════════════════════════════════════════════════════════════
@@ -201,7 +227,7 @@ async function holdUntil(env, checkinId, until) {
       `UPDATE commitment_checkins SET next_attempt_at = ? WHERE id = ? AND status = 'pending'`
     ).bind(until, checkinId).run();
   } catch (err) {
-    console.error('[checkins-cron] hold failed:', err && err.message);
+    console.error('[checkins-cron] hold failed:', safeErrorCategory(err));
   }
 }
 
@@ -471,7 +497,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     ).bind(now).run();
     summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
   } catch (err) {
-    console.error('[checkins-cron] lease sweep failed:', err && err.message);
+    console.error('[checkins-cron] lease sweep failed:', safeErrorCategory(err));
   }
 
   // FBQ-06: a held row (next_attempt_at in the future) is outside the scan, and
@@ -617,7 +643,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             WHERE id = ? AND status = 'pending' AND scheduled_for <= ?`
         ).bind(leaseUntil, row.checkin_id, now).run();
       } catch (err) {
-        console.error('[checkins-cron] claim failed:', err && err.message);
+        console.error('[checkins-cron] claim failed:', safeErrorCategory(err));
         summary.retry++;
         continue;
       }
@@ -694,7 +720,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             })]);
             batchedNext = true;
           } catch (err) {
-            console.error('[checkins-cron] finish batch failed, writing alone:', err && err.message);
+            console.error('[checkins-cron] finish batch failed, writing alone:', safeErrorCategory(err));
           }
         }
         if (!res) res = await upd.run();
@@ -730,7 +756,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
-      console.error('[checkins-cron] status update failed:', err && err.message);
+      console.error('[checkins-cron] status update failed:', safeErrorCategory(err));
     }
 
     // Once this occurrence is off the pending queue, keep a recurring
@@ -740,7 +766,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       try {
         if (await materializeNextOccurrence(env, row, now)) summary.materialized++;
       } catch (err) {
-        console.error('[checkins-cron] materialize failed:', err && err.message);
+        console.error('[checkins-cron] materialize failed:', safeErrorCategory(err));
       }
     }
   }
@@ -796,7 +822,7 @@ async function holdEscalation(env, checkinId, until) {
       `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND escalated_at IS NULL`
     ).bind(until, checkinId).run();
   } catch (err) {
-    console.error('[checkins-cron] escalation hold failed:', err && err.message);
+    console.error('[checkins-cron] escalation hold failed:', safeErrorCategory(err));
   }
 }
 
@@ -934,7 +960,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ?`
       ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
     } catch (err) {
-      console.error('[checkins-cron] escalation latch failed:', err && err.message);
+      console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
     }
 
     if (outcome.status === 'sent') {
@@ -1022,8 +1048,9 @@ export async function recordCronHealth(env, { nowISO, delivery = {}, escalation 
   try {
     // FBQ-09: what the tick did NOT do is part of the summary (budget, per-stage
     // skipped_for_budget inside each stage object, stage_errors), so /health shows it.
+    const safeStageErrors = sanitizeStageErrors(stageErrors);
     await kv.put(CRON_HEALTH_KEYS.lastSummary, JSON.stringify({
-      at: now, delivery, escalation, return_nudges: returnNudges, budget, stage_errors: stageErrors,
+      at: now, delivery, escalation, return_nudges: returnNudges, budget, stage_errors: safeStageErrors,
     }));
   } catch { /* best-effort */ }
   // STAGE ERRORS get their OWN streak. fail_streak means "deliveries are failing"
@@ -1057,7 +1084,17 @@ export async function readCronHealth(env, { nowMs, staleSeconds } = {}) {
   try { stageErrorStreak = kv ? (Number(await kv.get(CRON_HEALTH_KEYS.stageErrorStreak)) || 0) : 0; } catch { /* best-effort */ }
   try {
     const raw = kv ? await kv.get(CRON_HEALTH_KEYS.lastSummary) : null;
-    lastSummary = raw ? JSON.parse(raw) : null;
+    const parsedSummary = raw ? JSON.parse(raw) : null;
+    if (parsedSummary && typeof parsedSummary === 'object') {
+      lastSummary = {
+        ...parsedSummary,
+        ...(Object.prototype.hasOwnProperty.call(parsedSummary, 'stage_errors')
+          ? { stage_errors: sanitizeStageErrors(parsedSummary.stage_errors) }
+          : {}),
+      };
+    } else {
+      lastSummary = null;
+    }
   } catch { lastSummary = null; }
   const parsed = lastTick ? Date.parse(lastTick) : NaN;
   const ageSeconds = Number.isNaN(parsed) ? null : Math.round((at - parsed) / 1000);

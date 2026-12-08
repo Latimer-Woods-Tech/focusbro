@@ -34,7 +34,7 @@ import {
 } from './account-recovery.js';
 import { spendLimits, refundLimit, clearLimits, retryAfterSeconds } from './rate-limit.js';
 import { runRetentionPurge } from './retention-purge.js';
-import { runDueCheckins, runEscalations, runReturnNudges, recordCronHealth, readCronHealth, makeTickBudget } from './checkins-cron.js';
+import { runDueCheckins, runEscalations, runReturnNudges, recordCronHealth, readCronHealth, makeTickBudget, safeErrorCategory } from './checkins-cron.js';
 import { computeLoopMetrics, clampSinceDays, recordAcquisitionVisit, recordWordOffered, recordGuideView, recordEvent, EVENTS } from './events.js';
 import config, { D1_SCHEMA_VERSION, GUEST_EMAIL_DOMAIN } from './config.js';
 import { isFeatureEnabled } from './features.js';
@@ -195,7 +195,7 @@ async function checkRateLimit(request, env, endpoint) {
       message: 'Too many attempts. Please try again in a few minutes.',
     };
   } catch (e) {
-    console.warn('Rate limit check failed (allowing request):', e.message);
+    console.warn('Rate limit check failed (allowing request):', safeErrorCategory(e));
     return { limited: false };
   }
 }
@@ -230,7 +230,7 @@ async function spendLoginAttempt(env, keys) {
     await refundLimit(env, [keys.accountNetwork, keys.account, keys.network]);
     return retryAfterSeconds(over);
   } catch (error) {
-    console.warn('[AUTH] Login limit unavailable (allowing request):', error.message);
+    console.warn('[AUTH] Login limit unavailable (allowing request):', safeErrorCategory(error));
     return 0;
   }
 }
@@ -240,7 +240,7 @@ async function settleSuccessfulLogin(env, keys) {
     await clearLimits(env, keys.account);
     await refundLimit(env, [keys.network]);
   } catch (error) {
-    console.warn('[AUTH] Login limit reset unavailable:', error.message);
+    console.warn('[AUTH] Login limit reset unavailable:', safeErrorCategory(error));
   }
 }
 
@@ -1087,7 +1087,7 @@ async function verifyToken(token, jwtSecret, env = null) {
     const session = await findActiveSession(env, token, payload);
     return session ? payload : null;
   } catch (error) {
-    console.error('[AUTH] Session validation failed:', error.message);
+    console.error('[AUTH] Session validation failed:', safeErrorCategory(error));
     return null;
   }
 }
@@ -1197,7 +1197,7 @@ router.post('/auth/register', async (request, env) => {
         console.warn(`[AUTH] Registration verification email not delivered: ${delivery.reason}`);
       }
     } catch (deliveryError) {
-      console.error('[AUTH] Registration verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Registration verification setup failed:', safeErrorCategory(deliveryError));
     }
     
     return responseWithCookie(new Response(JSON.stringify({
@@ -1211,7 +1211,7 @@ router.post('/auth/register', async (request, env) => {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
     }), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Registration error:', error.message);
+    console.error('[AUTH] Registration error:', safeErrorCategory(error));
     return new Response(JSON.stringify({ error: 'Registration failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1259,7 +1259,7 @@ router.post('/auth/guest', async (request, env) => {
       session_id: sessionId
     }, 201), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Guest start error:', error.message);
+    console.error('[AUTH] Guest start error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Could not start' }, 500);
   }
 });
@@ -1301,11 +1301,11 @@ router.post('/auth/claim', async (request, env) => {
       const delivery = await deliverEmailVerification(env, user.id, email);
       if (!delivery.delivered) console.warn(`[AUTH] Claim verification email not delivered: ${delivery.reason}`);
     } catch (deliveryError) {
-      console.error('[AUTH] Claim verification setup failed:', deliveryError.message);
+      console.error('[AUTH] Claim verification setup failed:', safeErrorCategory(deliveryError));
     }
     return jsonResponse({ success: true, user_id: user.id, email, email_verified: false, guest: false }, 200);
   } catch (error) {
-    console.error('[AUTH] Claim error:', error.message);
+    console.error('[AUTH] Claim error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Could not save the account' }, 500);
   }
 });
@@ -1379,7 +1379,7 @@ router.post('/auth/login', async (request, env) => {
       session_id: sessionId
     }, 200), sessionCookie(token));
   } catch (error) {
-    console.error('[AUTH] Login error:', error.message);
+    console.error('[AUTH] Login error:', safeErrorCategory(error));
     return new Response(JSON.stringify({ error: 'Login failed' }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1466,7 +1466,7 @@ router.post('/auth/refresh', async (request, env) => {
       session_id: session.session_id
     }, 200), sessionCookie(newToken));
   } catch (error) {
-    console.error('[AUTH] Refresh endpoint error:', error.message);
+    console.error('[AUTH] Refresh endpoint error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Refresh failed' }, 500);
   }
 });
@@ -1513,7 +1513,7 @@ router.post('/auth/logout', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout error:', error.message);
+    console.error('[AUTH] Logout error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
@@ -1545,7 +1545,7 @@ router.post('/auth/logout-all', async (request, env) => {
     }
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
-    console.error('[AUTH] Logout-all error:', error.message);
+    console.error('[AUTH] Logout-all error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Logout failed' }, 500);
   }
 });
@@ -1605,7 +1605,7 @@ router.post('/auth/exchange', async (request, env) => {
       sessionCookie(newToken)
     );
   } catch (error) {
-    console.error('[AUTH] Bearer exchange error:', error.message);
+    console.error('[AUTH] Bearer exchange error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Exchange failed' }, 500);
   }
 });
@@ -1644,7 +1644,7 @@ router.get('/auth/session', async (request, env) => {
       founder: !guest && (await authorizeMetricsRequest(request, env).catch(() => null))?.authorized === true
     }, 200);
   } catch (error) {
-    console.error('[AUTH] Session status error:', error.message);
+    console.error('[AUTH] Session status error:', safeErrorCategory(error));
     return jsonResponse({ error: 'Session check temporarily unavailable' }, 503);
   }
 });
@@ -2520,6 +2520,24 @@ registerAccountDeleteRoutes(router, { getAuthToken, verifyToken, jsonResponse, r
 // ── ANDROID APP LINKS (Digital Asset Links for net.focusbro.app) ──
 router.get('/.well-known/assetlinks.json', () => assetLinksResponse());
 
+// ── RFC 9116 SECURITY CONTACT (/.well-known/security.txt, #459) ──
+const SECURITY_TXT = [
+  'Contact: mailto:security@focusbro.net',
+  'Contact: mailto:security@latwoodtech.com',
+  'Expires: 2027-12-31T00:00:00.000Z',
+  'Preferred-Languages: en',
+  'Canonical: https://focusbro.net/.well-known/security.txt',
+  '',
+].join('\n');
+
+router.get('/.well-known/security.txt', () => new Response(SECURITY_TXT, {
+  status: 200,
+  headers: {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  },
+}));
+
 // ── GUIDE VIEW (content ledger §7: "content live ≠ content read") ──
 // The same guards as the landing visit: JSON only, small, same-origin. The slug
 // is validated against the guides that actually exist, so the ledger can never
@@ -2862,11 +2880,11 @@ router.get('/terms.html', async () => {
 <title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro." /></head>
 <body style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111827;">
 <nav><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a></nav>
-<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: October 7, 2026</p>
+<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: December 8, 2026</p>
 <h2>Use of the service</h2><p>FocusBro is provided for lawful productivity and wellness support. You are responsible for how you use the app, your focus sessions, and any optional accountability check-ins you turn on.</p>
 <h2>No medical advice</h2><p>FocusBro is informational only. It is not medical, psychiatric, or crisis-care advice, and it does not diagnose or treat any condition. If you are in crisis, contact a local emergency service.</p>
 <h2>Optional text check-ins</h2><p>If you choose text check-ins and confirm your number, FocusBro sends a verification code, check-in reminders at the times you choose, and replies to your responses. Message frequency depends on the check-ins you set. Message and data rates may apply. Reply STOP to stop texts or HELP for help. You can also stop texts in your account. Text consent is optional and is not a condition of purchasing FocusBro Pro. For help, contact <a href="mailto:support@focusbro.net">support@focusbro.net</a>. See our <a href="/privacy.html">Privacy Policy</a>.</p>
-<h2>Advertising</h2><p>FocusBro may display third-party ads on its guide and content pages. Advertisers are responsible for their own products and claims.</p>
+<h2>Advertising</h2><p>FocusBro shows no ads and uses no advertising or tracking cookies.</p>
 <h2>Availability and warranties</h2><p>FocusBro is provided on an &quot;as is&quot; and &quot;as available&quot; basis without warranties of any kind.</p>
 <h2>Limitation of liability</h2><p>To the extent permitted by law, FocusBro and its operators are not liable for indirect or consequential damages resulting from use of the service.</p>
 <h2>Contact</h2><p>Questions about these terms: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
@@ -3026,9 +3044,9 @@ router.get('/favicon.ico', () => brandAssetResponse('mark.svg'));
 // ── MANIFEST.JSON (PWA Support) ──
 router.get('/manifest.json', async (_request, _env) => {
   const manifest = {
-    "name": "FocusBro - ADHD-Friendly Focus & Wellness",
+    "name": "FocusBro - Focus & Wellness",
     "short_name": "FocusBro",
-    "description": "Professional focus management with breathing, grounding, and mental wellness tools for ADHD.",
+    "description": "Focus timers, gentle check-ins, breathing paces, and ambient sound tools for steady follow-through.",
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
@@ -3282,29 +3300,148 @@ async function stampNativeApp(response, request) {
   }
 }
 
+// ── MINIMAL PII-SCRUBBED SENTRY ERROR REPORTER (FB-MR-05) ──
+// Fails open silently as a no-op when env.SENTRY_DSN is unset, invalid, or
+// unreachable. Redacts emails, phones, JWTs, and Bearer tokens, and never
+// attaches request bodies, query strings, cookies, or user commitment text.
+const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|\b0\d{1,4}[\s.-]\d{3,7}(?:[\s.-]\d{3,6})?\b|(?:\+1|\b1)[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b|(?:\(\d{3}\)|\b\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b|\b\d{10,12}\b)/g;
+
+const SENTRY_STATIC_PATH_SEGMENTS = new Set([
+  '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',
+  'report', 'health', 'commitments', 'checkins', 'consent', 'webhooks', 'telnyx',
+  'stripe', 'sync', 'push', 'public', 'events', 'edit', 'pause', 'resume', 'release',
+  'session', 'exchange', 'claim', 'signin', 'signup', 'signout', 'invite', 'accept',
+  'verify', 'reset', 'recover', '.well-known', 'security.txt', 'privacy.html',
+  'terms.html', 'about.html', 'contact.html', 'index.html', 'manifest.json', 'sw.js',
+]);
+
+export function templateSentryPathname(rawUrlOrPath) {
+  if (typeof rawUrlOrPath !== 'string' || !rawUrlOrPath.trim()) return undefined;
+  let pathname = rawUrlOrPath.trim();
+  if (/^https?:\/\//i.test(pathname)) {
+    try { pathname = new URL(pathname).pathname; } catch { return undefined; }
+  } else {
+    pathname = pathname.split('?')[0].split('#')[0];
+  }
+  if (!pathname.startsWith('/')) return undefined;
+  const parts = pathname.split('/');
+  const templated = parts.map((seg, idx) => {
+    if (idx === 0) return '';
+    if (idx === parts.length - 1 && seg === '') return '';
+    return SENTRY_STATIC_PATH_SEGMENTS.has(seg) ? seg : ':id';
+  });
+  return templated.join('/').slice(0, 160) || '/';
+}
+
+export function scrubSentryPii(input) {
+  if (input === null || input === undefined) return '';
+  return String(input)
+    .replace(SENTRY_BEARER_RE, 'Bearer [REDACTED_TOKEN]')
+    .replace(SENTRY_JWT_RE, '[REDACTED_JWT]')
+    .replace(SENTRY_EMAIL_RE, '[REDACTED_EMAIL]')
+    .replace(SENTRY_PHONE_RE, '[REDACTED_PHONE]');
+}
+
+export function parseSentryDsn(dsn) {
+  if (typeof dsn !== 'string' || !dsn.trim()) return null;
+  let parsed;
+  try { parsed = new URL(dsn.trim()); } catch { return null; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const publicKey = decodeURIComponent(parsed.username || '').trim();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const projectId = segments.pop() || '';
+  if (!publicKey || !projectId || !/^[A-Za-z0-9_-]+$/.test(projectId)) return null;
+  const basePath = segments.length ? `/${segments.join('/')}` : '';
+  const endpoint = `${parsed.protocol}//${parsed.host}${basePath}/api/${projectId}/envelope/?sentry_key=${encodeURIComponent(publicKey)}&sentry_version=7`;
+  return {
+    endpoint,
+    publicKey,
+    projectId,
+    dsn: `${parsed.protocol}//${publicKey}@${parsed.host}${basePath}/${projectId}`,
+  };
+}
+
+export function reportErrorToSentry(err, env, ctx, meta = {}) {
+  const parsed = parseSentryDsn(env && env.SENTRY_DSN);
+  if (!parsed) return Promise.resolve(false);
+  try {
+    const eventId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().replace(/-/g, '')
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const sentAt = new Date().toISOString();
+    const type = safeErrorCategory(err);
+    const value = scrubSentryPii((err && err.message) || String(err || 'Unhandled error')).slice(0, 500);
+    const stack = (err && typeof err.stack === 'string') ? scrubSentryPii(err.stack).slice(0, 2000) : undefined;
+    let pathname;
+    if (meta && meta.request && meta.request.url) {
+      pathname = templateSentryPathname(meta.request.url);
+    }
+    const eventPayload = {
+      event_id: eventId,
+      timestamp: sentAt,
+      platform: 'javascript',
+      level: 'error',
+      release: String((env && env.BUILD_SHA) || 'development'),
+      tags: {
+        source: String((meta && meta.source) || 'worker'),
+        ...(pathname ? { pathname } : {}),
+        ...(meta && meta.request && meta.request.method ? { method: String(meta.request.method) } : {}),
+      },
+      exception: {
+        values: [{
+          type,
+          value,
+          ...(stack ? { stacktrace: { frames: [{ filename: 'worker', function: stack }] } } : {}),
+        }],
+      },
+    };
+    const envelope = `${JSON.stringify({ event_id: eventId, sent_at: sentAt, dsn: parsed.dsn })}\n${JSON.stringify({ type: 'event' })}\n${JSON.stringify(eventPayload)}`;
+    const work = fetch(parsed.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-sentry-envelope' },
+      body: envelope,
+    }).then((r) => Boolean(r && r.ok)).catch(() => false);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(work); } catch { /* ignore invalid ctx */ }
+    }
+    return work;
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
 export default {
-  async fetch(request, env, _ctx) {
+  async fetch(request, env, ctx) {
     const runtimeEnv = withJwtSecretFallback(env);
-    const httpsRedirect = redirectHttpToHttps(request);
-    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
+    try {
+      const httpsRedirect = redirectHttpToHttps(request);
+      if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
 
-    const csrfRejection = rejectCrossSiteCookieMutation(request);
-    if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
+      const csrfRejection = rejectCrossSiteCookieMutation(request);
+      if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
 
-    // ✅ BEST PRACTICE: Single unified router with all endpoints
-    // Call the router's fetch method which handles request routing
-    const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
-    const response = await router.fetch(routeRequest, runtimeEnv);
-    const stamped = await stampNativeApp(response, request);
-    const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
-    return withSecurityHeaders(finalResponse, request, runtimeEnv);
+      // ✅ BEST PRACTICE: Single unified router with all endpoints
+      // Call the router's fetch method which handles request routing
+      const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
+      const response = await router.fetch(routeRequest, runtimeEnv);
+      const stamped = await stampNativeApp(response, request);
+      const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
+      return withSecurityHeaders(finalResponse, request, runtimeEnv);
+    } catch (err) {
+      console.error('[worker] unhandled fetch error:', safeErrorCategory(err));
+      await reportErrorToSentry(err, runtimeEnv, ctx, { source: 'fetch', request });
+      return withSecurityHeaders(jsonResponse({ error: 'Internal server error' }, 500), request, runtimeEnv);
+    }
   },
 
   // ── SCHEDULED: accountability check-in delivery (Contender #10 · R-205) ──
   // Runs on the wrangler cron trigger. Finds pending check-ins whose time has
   // come and delivers the warm, anti-shame nudge (push/text). Fully guarded:
   // an error here never affects the fetch path or the timer product.
-  async scheduled(event, env, _ctx) {
+  async scheduled(_event, env, ctx) {
     const nowISO = new Date().toISOString();
     try {
       const runtimeEnv = withJwtSecretFallback(env);
@@ -3323,8 +3460,9 @@ export default {
       // throws is no longer invisible (FBQ-09): it lands in stage_errors.
       const stageErrors = [];
       const stageFailed = (stage, err) => {
-        console.error(`[cron] ${stage} failed:`, err && err.message);
-        stageErrors.push({ stage, error: (err && err.name) || 'Error' });
+        const category = safeErrorCategory(err);
+        console.error(`[cron] ${stage} failed:`, category);
+        stageErrors.push({ stage, error: category });
       };
       let escalation = { scanned: 0, escalated: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };
       try {
@@ -3364,7 +3502,8 @@ export default {
     } catch (err) {
       // Delivery itself broke (DB down, etc.) — no heartbeat is stamped, so
       // /health correctly goes stale and the external monitor fires.
-      console.error('[cron] check-in delivery failed:', err && err.message);
+      console.error('[cron] check-in delivery failed:', safeErrorCategory(err));
+      await reportErrorToSentry(err, env, ctx, { source: 'scheduled' });
     }
   }
 };

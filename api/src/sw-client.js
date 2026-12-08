@@ -68,11 +68,36 @@ export const SW_CLIENT_SCRIPT = `(function () {
       }).catch(noop).then(function () { return sub.unsubscribe(); });
     });
   }
+  var USER_STORAGE_KEY = /^(?:fb_|focusbro_|(?:notes|med_dose|dose|sleep|tasks|energy)$)/i;
+  function wipeStorage(s) {
+    if (!s) return;
+    var keys = [];
+    if (typeof s.length === 'number' && typeof s.key === 'function') {
+      for (var i = 0; i < s.length; i++) {
+        var k = s.key(i);
+        if (typeof k === 'string') keys.push(k);
+      }
+    } else {
+      for (var p in s) {
+        if (Object.prototype.hasOwnProperty.call(s, p)) keys.push(p);
+      }
+    }
+    for (var j = 0; j < keys.length; j++) {
+      if (USER_STORAGE_KEY.test(keys[j]) && typeof s.removeItem === 'function') {
+        try { s.removeItem(keys[j]); } catch (e) {}
+      }
+    }
+  }
   function forget(headers) {
     var jobs = [clearCaches().catch(noop)];
     var N = w.FocusBroNative;
     if (N && typeof N.clear === 'function') jobs.push(Promise.resolve().then(function () { return N.clear(); }).catch(noop));
-    try { w.sessionStorage.removeItem('focusbro_push_asked'); } catch (e) {}
+    try { wipeStorage(w.localStorage); } catch (e) {}
+    try {
+      w.sessionStorage.removeItem('focusbro_push_asked');
+      w.sessionStorage.removeItem('fb_pro_status');
+      wipeStorage(w.sessionStorage);
+    } catch (e) {}
     if (n.serviceWorker && typeof n.serviceWorker.getRegistration === 'function') {
       jobs.push(n.serviceWorker.getRegistration().then(function (reg) {
         if (!reg) return;
