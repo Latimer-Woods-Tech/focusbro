@@ -471,7 +471,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     ).bind(now).run();
     summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
   } catch (err) {
-    console.error('[checkins-cron] lease sweep failed:', err && err.message);
+    console.error('[checkins-cron] lease sweep failed:', (err && err.name) || 'Error');
   }
 
   // FBQ-06: a held row (next_attempt_at in the future) is outside the scan, and
@@ -617,7 +617,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             WHERE id = ? AND status = 'pending' AND scheduled_for <= ?`
         ).bind(leaseUntil, row.checkin_id, now).run();
       } catch (err) {
-        console.error('[checkins-cron] claim failed:', err && err.message);
+        console.error('[checkins-cron] claim failed:', (err && err.name) || 'Error');
         summary.retry++;
         continue;
       }
@@ -694,7 +694,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             })]);
             batchedNext = true;
           } catch (err) {
-            console.error('[checkins-cron] finish batch failed, writing alone:', err && err.message);
+            console.error('[checkins-cron] finish batch failed, writing alone:', (err && err.name) || 'Error');
           }
         }
         if (!res) res = await upd.run();
@@ -730,7 +730,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
-      console.error('[checkins-cron] status update failed:', err && err.message);
+      console.error('[checkins-cron] status update failed:', (err && err.name) || 'Error');
     }
 
     // Once this occurrence is off the pending queue, keep a recurring
@@ -740,7 +740,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       try {
         if (await materializeNextOccurrence(env, row, now)) summary.materialized++;
       } catch (err) {
-        console.error('[checkins-cron] materialize failed:', err && err.message);
+        console.error('[checkins-cron] materialize failed:', (err && err.name) || 'Error');
       }
     }
   }

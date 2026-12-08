@@ -3307,7 +3307,7 @@ async function stampNativeApp(response, request) {
 const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const SENTRY_PHONE_RE = /(?:\+\d{7,15}\b|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b)/g;
+const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|(?:\+1[\s.-]?|\b1[\s.-]?|\b)(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b)/g;
 
 const SENTRY_STATIC_PATH_SEGMENTS = new Set([
   '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',
@@ -3460,7 +3460,7 @@ export default {
       // throws is no longer invisible (FBQ-09): it lands in stage_errors.
       const stageErrors = [];
       const stageFailed = (stage, err) => {
-        console.error(`[cron] ${stage} failed:`, err && err.message);
+        console.error(`[cron] ${stage} failed:`, (err && err.name) || 'Error');
         stageErrors.push({ stage, error: (err && err.name) || 'Error' });
       };
       let escalation = { scanned: 0, escalated: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };

@@ -153,12 +153,14 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
   it('scrubSentryPii redacts emails, E.164/US phones, JWTs, and Bearer tokens', () => {
     expect(typeof scrubSentryPii).toBe('function');
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
-    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 token Bearer secret_tok_99 jwt ${jwt}`;
+    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 us11 14155550166 intl +44 20 7946 0958 token Bearer secret_tok_99 jwt ${jwt}`;
     const clean = scrubSentryPii(dirty);
     expect(clean).not.toContain('alice.smith');
     expect(clean).not.toContain('+15551234567');
     expect(clean).not.toContain('5551234567');
     expect(clean).not.toContain('4155550177');
+    expect(clean).not.toContain('14155550166');
+    expect(clean).not.toContain('7946 0958');
     expect(clean).not.toContain('secret_tok_99');
     expect(clean).not.toContain('eyJhbGciOiJIUzI1NiJ9');
     expect(clean).toContain('[REDACTED_EMAIL]');
@@ -231,12 +233,70 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     };
     await expect(worker.scheduled({}, noDsnEnv, { waitUntil() {} })).resolves.toBeUndefined();
 
-    const cronErrLines = errSpy.mock.calls
-      .filter((args) => String(args[0] || '').includes('[cron] check-in delivery failed'))
-      .flat()
-      .join(' ');
-    expect(cronErrLines).not.toContain('private_note_secret');
-    expect(cronErrLines).not.toContain('D1 offline');
+    const allConsoleErr = errSpy.mock.calls.flat().map(String).join(' ');
+    expect(allConsoleErr).not.toContain('private_note_secret');
+    expect(allConsoleErr).not.toContain('D1 offline');
+    expect(allConsoleErr).not.toContain('user@focusbro.net');
+  });
+
+  it('scheduled() secondary stage failure (retention_purge) logs fixed stage label, continues heartbeat, and leaks zero raw message/phone markers to console with DSN set or unset', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    const makeSecondaryFailEnv = (dsn) => {
+      const kvStore = new Map();
+      const makeOkStmt = () => {
+        const s = {
+          bind: () => s,
+          first: async () => null,
+          all: async () => ({ results: [] }),
+          run: async () => ({ success: true, meta: { changes: 0 } }),
+        };
+        return s;
+      };
+      return {
+        kvStore,
+        env: {
+          JWT_SECRET: 'test-secret',
+          ...(dsn ? { SENTRY_DSN: dsn } : {}),
+          KV_CACHE: {
+            get: async (k) => (kvStore.has(k) ? kvStore.get(k) : null),
+            put: async (k, v) => { kvStore.set(k, v); },
+          },
+          DB: {
+            prepare(sql) {
+              if (/DELETE FROM sessions|sessions/i.test(String(sql))) {
+                throw new Error('Retention purge failed for 4155550122 +44 20 7946 0958 private_purge_marker');
+              }
+              return makeOkStmt();
+            },
+          },
+        },
+      };
+    };
+
+    const withDsn = makeSecondaryFailEnv('https://pubKey123@o42.ingest.sentry.io/98765');
+    await expect(worker.scheduled({}, withDsn.env, { waitUntil() {} })).resolves.toBeUndefined();
+
+    const withoutDsn = makeSecondaryFailEnv('');
+    await expect(worker.scheduled({}, withoutDsn.env, { waitUntil() {} })).resolves.toBeUndefined();
+
+    // Heartbeat continued on both runs and recorded the retention_purge stage failure
+    for (const run of [withDsn, withoutDsn]) {
+      expect(run.kvStore.size).toBeGreaterThan(0);
+      const kvDump = [...run.kvStore.values()].join(' ');
+      expect(kvDump).toContain('retention_purge');
+      expect(kvDump).not.toContain('private_purge_marker');
+      expect(kvDump).not.toContain('4155550122');
+    }
+
+    const everyConsoleArg = [...errSpy.mock.calls, ...logSpy.mock.calls].flat().map(String).join(' ');
+    expect(everyConsoleArg).toContain('[cron] retention_purge failed:');
+    expect(everyConsoleArg).not.toContain('private_purge_marker');
+    expect(everyConsoleArg).not.toContain('4155550122');
+    expect(everyConsoleArg).not.toContain('7946 0958');
+    expect(everyConsoleArg).not.toContain('Retention purge failed');
   });
 
   it('top-level fetch() catch templates dynamic pathnames, never logs err.message to console.error regardless of DSN, and returns 500 JSON', async () => {
