@@ -689,11 +689,14 @@ async function deliverText(env, row, message, opts = {}) {
     : String((row && row.scheduled_for) || '');
 
   // If a prior uncertain attempt for THIS occurrence + recipient/sender phone persisted a frozen
-  // `{ key, from, to, text, scheduledFor }` record in `commitment_checkins.last_error`, reuse BOTH
-  // `frozen.text` and `frozen.key` so an intervening `commitment.title` edit cannot alter the
-  // payload hash and cause a duplicate SMS transmission on retry.
+  // `{ key, from, to, text, scheduledFor, tries }` record in `commitment_checkins.last_error`,
+  // reuse BOTH `frozen.text` and `frozen.key` so an intervening `commitment.title` edit (or
+  // intervening quiet-hours / dispatch-lease deferral) cannot alter the payload hash and cause a
+  // duplicate SMS transmission on retry.
   let effectiveText = outboundText;
   let idempotencyKey = null;
+  let priorAttemptMarker = null;
+  let priorAttemptTries = 0;
   const rawLastError = row && typeof row.last_error === 'string' ? row.last_error : '';
   if (rawLastError.startsWith('__sms_attempt__:')) {
     try {
@@ -710,6 +713,8 @@ async function deliverText(env, row, message, opts = {}) {
       ) {
         effectiveText = frozen.text;
         idempotencyKey = frozen.key;
+        priorAttemptTries = Number.isInteger(frozen.tries) && frozen.tries > 0 ? frozen.tries : 1;
+        priorAttemptMarker = rawLastError;
       }
     } catch { /* ignore malformed marker and mint fresh */ }
   }
@@ -723,13 +728,15 @@ async function deliverText(env, row, message, opts = {}) {
       text: effectiveText,
     });
   }
-  const attemptMarker = `__sms_attempt__:${JSON.stringify({
+  const makeAttemptMarker = (tries) => `__sms_attempt__:${JSON.stringify({
     key: idempotencyKey,
     from: fromNumber,
     to,
     text: effectiveText,
     scheduledFor: occurrenceStamp,
+    tries,
   })}`;
+  const attemptMarker = priorAttemptMarker || makeAttemptMarker(1);
 
   let markedInFlight = false;
   let dispatchUntilMs = 0;
@@ -858,9 +865,9 @@ async function deliverText(env, row, message, opts = {}) {
       if (markedInFlight && latchMode === 'scheduled') {
         const runRollback = () => env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = 'pending', delivered_at = NULL, next_attempt_at = ?, last_error = NULL, lease_until = NULL
+              SET status = 'pending', delivered_at = NULL, next_attempt_at = ?, last_error = ?, lease_until = NULL
             WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL`
-        ).bind(postLatchDeferredUntil || null, checkinId, claimLeaseUntil).run();
+        ).bind(postLatchDeferredUntil || null, priorAttemptMarker, checkinId, claimLeaseUntil).run();
         try {
           const rb = await runRollback();
           preLatchRollbackChanged = changed(rb);
@@ -881,9 +888,9 @@ async function deliverText(env, row, message, opts = {}) {
       if (markedInFlight && latchMode === 'escalation') {
         const runEscRollback = () => env.DB.prepare(
           `UPDATE commitment_checkins
-              SET escalation_retry_after = ?, last_error = NULL
+              SET escalation_retry_after = ?, last_error = ?
             WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
-        ).bind(postLatchDeferredUntil || null, checkinId).run();
+        ).bind(postLatchDeferredUntil || null, priorAttemptMarker, checkinId).run();
         try {
           await runEscRollback();
         } catch {
@@ -904,15 +911,20 @@ async function deliverText(env, row, message, opts = {}) {
       // Enforce dispatch-marker deadline synchronously BEFORE calling fetch(...) — ZERO awaits!
       fetchTimeoutMs = dispatchUntilMs - dispatchClockMs() - SMS_DISPATCH_SAFETY_MARGIN_MS;
       if (fetchTimeoutMs < SMS_MIN_FETCH_BUDGET_MS) {
-        const clearFrozenAttempt = () => env.DB.prepare(
-          `UPDATE commitment_checkins SET last_error = NULL WHERE id = ? AND last_error = ?`
-        ).bind(checkinId, attemptMarker).run();
+        const restoreOrClearAttempt = () => env.DB.prepare(
+          `UPDATE commitment_checkins SET last_error = ? WHERE id = ? AND last_error = ?`
+        ).bind(priorAttemptMarker, checkinId, attemptMarker).run();
         try {
-          await clearFrozenAttempt();
+          await restoreOrClearAttempt();
         } catch {
-          try { await clearFrozenAttempt(); } catch { /* cleared on next tick */ }
+          try { await restoreOrClearAttempt(); } catch { /* reconciled on next tick */ }
         }
-        return { status: 'failed', detail: 'dispatch_lease_expired', permanent: false };
+        return {
+          status: 'failed',
+          detail: 'dispatch_lease_expired',
+          permanent: false,
+          preserveAttemptMarker: priorAttemptMarker,
+        };
       }
     }
 
@@ -940,6 +952,8 @@ async function deliverText(env, row, message, opts = {}) {
     if (res.ok) {
       return { status: 'sent', detail: 'text', idempotencyKey };
     }
+    const nextAttemptTries = priorAttemptTries + 1;
+    const postFetchAttemptMarker = makeAttemptMarker(nextAttemptTries);
     // HTTP 409 Conflict at Telnyx means a duplicate request for this Idempotency-Key is still in flight
     // (NOT yet finalized to 2xx or 4xx); keep retryable without stamping delivered_at / escalated_at.
     if (status === 409) {
@@ -948,7 +962,8 @@ async function deliverText(env, row, message, opts = {}) {
         detail: 'telnyx_idempotency_in_progress',
         permanent: false,
         idempotencyKey,
-        attemptMarker,
+        attemptMarker: postFetchAttemptMarker,
+        uncertainEscalationRetry: nextAttemptTries < MAX_ATTEMPTS,
       };
     }
     if (!res._netErr && status >= 400 && status < 500 && typeof res.text === 'function') {
@@ -963,13 +978,16 @@ async function deliverText(env, row, message, opts = {}) {
       }
     }
     const permanent = res._netErr ? false : isPermanentDeliveryError(status);
-    const uncertainDelivery = Boolean(res._netErr) || status === 408 || status >= 500;
+    const uncertainTransport = Boolean(res._netErr) || status === 408;
+    const uncertainDelivery = uncertainTransport || status >= 500;
     return {
       status: 'failed',
       detail: (res._netErr || `telnyx_status_${status}`),
       permanent,
       idempotencyKey,
-      attemptMarker: uncertainDelivery ? attemptMarker : null,
+      attemptMarker: uncertainDelivery ? postFetchAttemptMarker : null,
+      clearAttemptMarker: !uncertainDelivery,
+      uncertainEscalationRetry: uncertainTransport && nextAttemptTries < MAX_ATTEMPTS,
     };
   } finally {
     if (markedInFlight) {
@@ -1386,7 +1404,9 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         } else {
           const res = await env.DB.prepare(
             `UPDATE commitment_checkins
-                SET status = 'pending', next_attempt_at = ?, last_error = NULL, lease_until = NULL
+                SET status = 'pending', next_attempt_at = ?,
+                    last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END,
+                    lease_until = NULL
               WHERE id = ? AND ${ours.sql}`
           ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
           if (!changed(res)) summary.superseded++;
@@ -1405,20 +1425,28 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         else { if (outcome.detail === 'stale') summary.stale++; else summary.skipped++; leftPending = true; }
       } else if (outcome.detail === 'dispatch_lease_expired') {
         summary.retry++;
+        const expiredErrVal = outcome.preserveAttemptMarker
+          || ((typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:')) ? row.last_error : 'dispatch_lease_expired');
         await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = 'pending', last_error = 'dispatch_lease_expired', delivered_at = NULL, lease_until = NULL
+              SET status = 'pending', last_error = ?, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
-        ).bind(row.checkin_id, ...ours.binds).run();
+        ).bind(expiredErrVal, row.checkin_id, ...ours.binds).run();
       } else {
         // Delivery failure: bump attempts. Park as 'failed' once the retry cap
         // is hit — OR immediately when the error is permanent / uncertain SMS transport.
         const nextAttempts = (Number(row.attempts) || 0) + 1;
         const terminal = outcome.permanent === true || nextAttempts >= MAX_ATTEMPTS;
         if (terminal) summary.failed++; else summary.retry++;
-        // A retry releases the claim back to 'pending' for the next tick; if pre-latched,
-        // clear delivered_at when recording the post-send failure/retry state.
-        const nextErrorValue = (!terminal && outcome.attemptMarker) ? outcome.attemptMarker : outcome.detail;
+        // A retry releases the claim back to 'pending' for the next tick; preserve
+        // any frozen `__sms_attempt__:` payload across non-terminal retries unless
+        // Telnyx deterministically rejected pre-acceptance (`clearAttemptMarker`).
+        const rowPriorAttempt = (!outcome.clearAttemptMarker && typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:'))
+          ? row.last_error
+          : null;
+        const nextErrorValue = !terminal
+          ? (outcome.attemptMarker || outcome.preserveAttemptMarker || rowPriorAttempt || outcome.detail)
+          : outcome.detail;
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
               SET status = ?, attempts = ?, last_error = ?, delivered_at = NULL, lease_until = NULL
@@ -1631,7 +1659,7 @@ export async function runEscalations(rawEnv, opts = {}) {
           if (!outcome.preLatchRolledBack) {
             try {
               await env.DB.prepare(
-                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = NULL WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
               ).bind(outcome.until || null, row.checkin_id).run();
             } catch (err) {
               console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
@@ -1646,15 +1674,23 @@ export async function runEscalations(rawEnv, opts = {}) {
             outcome.detail === 'pre_send_latch_failed'
             || outcome.detail === 'dispatch_lease_expired'
             || outcome.detail === 'telnyx_idempotency_in_progress'
+            || outcome.uncertainEscalationRetry === true
           )
         ) {
-          const retryErrorValue = outcome.detail === 'telnyx_idempotency_in_progress'
-            ? (outcome.attemptMarker || outcome.detail)
-            : outcome.detail;
+          const rowPriorEscAttempt = (!outcome.clearAttemptMarker && typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:'))
+            ? row.last_error
+            : null;
+          const retryErrorValue = outcome.attemptMarker
+            || outcome.preserveAttemptMarker
+            || rowPriorEscAttempt
+            || outcome.detail;
+          const nextEscRetryISO = (outcome.uncertainEscalationRetry || outcome.detail === 'telnyx_idempotency_in_progress')
+            ? new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + 60_000).toISOString()
+            : null;
           try {
             await env.DB.prepare(
-              `UPDATE commitment_checkins SET escalation_retry_after = NULL, last_error = ? WHERE id = ? AND COALESCE(escalated_at, '') = ''`
-            ).bind(retryErrorValue, row.checkin_id).run();
+              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ? WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+            ).bind(nextEscRetryISO, retryErrorValue, row.checkin_id).run();
           } catch { /* lease expires naturally */ }
           summary.failed++;
           continue;

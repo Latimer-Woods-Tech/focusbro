@@ -34,6 +34,7 @@ import {
 } from './momentum.js';
 import { recordEvent, outcomeEvent, sanitizeAttribution, EVENTS } from './events.js';
 import { verifyReplyTicket } from './checkin-reply.js';
+import { drainInFlightSmsDispatches, isOptOutDrainUnavailableError } from './sms-gate.js';
 
 /** Check-in delivery channels available in Phase A. Voice is Phase B (engine-gated). */
 export const CHANNELS = ['push', 'text'];
@@ -4496,6 +4497,7 @@ export function registerAccountabilityRoutes(router, ctx) {
           type: EVENTS.CHECKIN_RESPONDED,
           data: { commitment_id: id, channel: commitment.channel || null },
         });
+        await drainInFlightSmsDispatches(env, auth.userId);
         return jsonResponse({
           commitment_id: id,
           snoozed_until: snoozedUntil,
@@ -4655,9 +4657,13 @@ export function registerAccountabilityRoutes(router, ctx) {
         type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', recorded: true }, 503);
+      }
       console.error('[accountability] checkin error:', err && err.message);
       return jsonResponse({ error: 'Could not record that check-in. Your word still counts — try again.' }, 500);
     }
@@ -4688,6 +4694,7 @@ export function registerAccountabilityRoutes(router, ctx) {
       // A terminal word stays as it is: a `kept` word is never rewritten to
       // `released`, and releasing a released one is a warm no-op (no second event).
       if (commitment.status === 'kept' || commitment.status === 'released') {
+        await drainInFlightSmsDispatches(env, auth.userId);
         return jsonResponse({
           commitment: { id, status: commitment.status },
           message: commitment.status === 'kept' ? alreadySettledCopy({ persona }) : releaseConfirmCopy({ persona }),
@@ -4719,12 +4726,16 @@ export function registerAccountabilityRoutes(router, ctx) {
         userId: auth.userId, type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment: { id, status: 'released' },
         message: releaseConfirmCopy({ persona }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', released: true }, 503);
+      }
       console.error('[accountability] release error:', err && err.message);
       return jsonResponse({ error: 'Could not set that down just now — try again in a moment.' }, 500);
     }
@@ -4828,6 +4839,7 @@ export function registerAccountabilityRoutes(router, ctx) {
         type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment_id: id,
@@ -4841,6 +4853,9 @@ export function registerAccountabilityRoutes(router, ctx) {
         message: snoozeConfirmCopy({ persona, minutes, progress: !isDistress && whenText ? isProgressReply(whenText) : false }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] snooze error:', err && err.message);
       return jsonResponse({ error: 'Could not set that reminder just now — try again in a moment.' }, 500);
     }
@@ -4895,12 +4910,16 @@ export function registerAccountabilityRoutes(router, ctx) {
         `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
           WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'deferred', 'awaiting_time')`
       ).bind(id, auth.userId).run();
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment: { id, status: 'paused' },
         message: pauseConfirmCopy({ persona }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', paused: true }, 503);
+      }
       console.error('[accountability] pause error:', err && err.message);
       return jsonResponse({ error: 'Could not pause that just now — try again in a moment.' }, 500);
     }
@@ -4964,6 +4983,7 @@ export function registerAccountabilityRoutes(router, ctx) {
       // paused rhythm is always recurring by construction of the pause gate).
       const nowISO = new Date().toISOString();
       const next = await ensureNextOccurrence(env, auth.userId, commitment, nowISO);
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       const response = {
         commitment: { id, status: 'active' },
@@ -4972,6 +4992,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       if (next) response.next_checkin = next;
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] resume error:', err && err.message);
       return jsonResponse({ error: 'Could not resume that just now — try again in a moment.' }, 500);
     }
@@ -5063,6 +5086,9 @@ export function registerAccountabilityRoutes(router, ctx) {
           ).bind(generateUUID(), id, auth.userId, v.checkinAt, v.channel).run();
         }
       }
+      if (built.scheduleChanged || v.channel !== commitment.channel) {
+        await drainInFlightSmsDispatches(env, auth.userId);
+      }
 
       const distress = isDistressSignalingWord(v.title);
       const supportNote = distress ? distressSupportCopy() : undefined;
@@ -5083,6 +5109,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       };
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] edit error:', err && err.message);
       return jsonResponse({ error: 'Could not save that change just now — try again in a moment.' }, 500);
     }

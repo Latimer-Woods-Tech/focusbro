@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runDueCheckins, runEscalations, runReturnNudges, SEND_LEASE_MIN } from '../checkins-cron.js';
-import { parseWhenReply, rependCheckin } from '../accountability.js';
+import { parseWhenReply, rependCheckin, registerAccountabilityRoutes } from '../accountability.js';
 import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms } from '../consent.js';
 import { deleteAccount } from '../account-delete.js';
 import { bytesToB64url, b64ToBytes } from '../webpush.js';
@@ -3633,13 +3633,77 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(db.sqlite.prepare(`SELECT escalated_at, last_error FROM commitment_checkins WHERE id = 'ci_esc_frozen_title'`).get().escalated_at).toBeNull();
 
     // User edits commitment.title before lease expires!
-    db.sqlite.exec(`UPDATE commitments SET title = 'Completely edited tax title' WHERE id = 'cm1'`);
+    db.sqlite.exec(`UPDATE commitments SET title = 'Completely edited tax title' WHERE id = 'cm1';
+      UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';`);
 
-    // After SEND_LEASE_MIN + 1m with healthy D1 & Telnyx: retry reuses frozen { key, text } -> transmitted STILL 1 (zero duplicate follow-up!) and escalated_at converges!
+    // Intervening deferral #1 (quiet-hours post-latch rollback at 19:59:58Z -> 20:00:03Z): MUST NOT erase pre-existing __sms_attempt__!
     simulateTimeoutOnCall = false;
     failPostFetchWrites = false;
+    let escQuietClockMs = Date.parse('2026-07-06T19:59:58.000Z');
+    const escQuietRollbackDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          escQuietClockMs += 5_000; // crosses 20:00Z quiet-hours boundary during preLatch!
+        }
+        return res;
+      },
+    };
+    const spyNoCall1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyNoCall1);
+    const sEscQuiet = await runEscalations(
+      { DB: escQuietRollbackDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: '2026-07-06T19:59:58.000Z', clockMs: () => escQuietClockMs },
+    );
+    expect(sEscQuiet.deferred).toBe(1);
+    expect(telnyxCalls(spyNoCall1)).toHaveLength(0);
+    expect(String(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_esc_frozen_title'`).get().last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    // Intervening abort #2 (dispatch_lease_expired at 2026-07-07T08:05:00Z when preLatch stalls +16s): MUST NOT erase pre-existing __sms_attempt__!
+    let escExpiredClockMs = Date.parse('2026-07-07T08:05:00.000Z');
+    const escExpiredLeaseDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          escExpiredClockMs += 16_000; // stalls past 15s dispatch lease!
+        }
+        return res;
+      },
+    };
+    const spyNoCall2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyNoCall2);
+    await runEscalations(
+      { DB: escExpiredLeaseDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => escExpiredClockMs },
+      { now: '2026-07-07T08:05:00.000Z', clockMs: () => escExpiredClockMs },
+    );
+    expect(telnyxCalls(spyNoCall2)).toHaveLength(0);
+    expect(String(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_esc_frozen_title'`).get().last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    // Next morning healthy tick (2026-07-07T08:06:00Z): reuses preserved frozen { key, text } -> transmitted STILL 1 (zero duplicate follow-up!) and escalated_at converges!
     vi.stubGlobal('fetch', spyTelnyx);
-    const afterEscLeaseISO = new Date(Date.parse(DAYTIME) + (SEND_LEASE_MIN + 1) * 60 * 1000).toISOString();
+    const afterEscLeaseISO = '2026-07-07T08:06:00.000Z';
     const sEscRecover = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: afterEscLeaseISO });
     expect(sEscRecover.escalated).toBe(1);
     expect(transmitted).toBe(1);
@@ -3647,10 +3711,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       escalated_at: afterEscLeaseISO, escalation_sent_at: afterEscLeaseISO, last_error: null,
     });
 
-    // (b) Scheduled check-in: Telnyx accepts reminder -> response times out AND post-fetch D1 status write fails -> user edits commitment.title -> lease sweep reclaims row (preserving __sms_attempt__!) -> retry reuses frozen { key, text } so transmitted advances by ONLY 1 (to 2 total) and converges status='sent'!
+    // (b) Scheduled check-in: Telnyx accepts reminder -> response times out AND post-fetch D1 status write fails -> user edits commitment.title -> BOTH quiet-hours post-latch rollback AND dispatch_lease_expired ticks intervene -> daytime recovery STILL reuses frozen { key, text } (transmitted advances by ONLY 1, to 2 total) and converges status='sent'!
     db.sqlite.exec(`DELETE FROM sms_send_counters;
       DELETE FROM commitment_checkins;
       UPDATE commitments SET title = 'Morning stretch' WHERE id = 'cm1';
+      UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
         VALUES ('ci_sched_frozen_title', 'cm1', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'pending');`);
 
@@ -3672,13 +3737,76 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     // User edits commitment.title while row is stranded in 'sending'
     db.sqlite.exec(`UPDATE commitments SET title = 'Evening yoga instead' WHERE id = 'cm1'`);
 
-    // After SEND_LEASE_MIN + 1m: sweep reclaims row back to 'pending' while preserving frozen __sms_attempt__, and retry deduplicates at Telnyx (transmitted STAYS 2!)
+    // Intervening deferral #1 on scheduled row (19:59:58Z -> 20:00:03Z quiet-hours rollback after lease reclaim): MUST preserve __sms_attempt__!
     simulateTimeoutOnCall = false;
     failPostFetchWrites = false;
+    let schedQuietClockMs = Date.parse('2026-07-06T19:59:58.000Z');
+    const schedQuietRollbackDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          schedQuietClockMs += 5_000;
+        }
+        return res;
+      },
+    };
+    const spySchedNoCall1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spySchedNoCall1);
+    const sSchedQuiet = await runDueCheckins(
+      { DB: schedQuietRollbackDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: '2026-07-06T19:59:58.000Z', clockMs: () => schedQuietClockMs },
+    );
+    expect(sSchedQuiet).toMatchObject({ reclaimed: 1, deferred: 1, sent: 0 });
+    expect(telnyxCalls(spySchedNoCall1)).toHaveLength(0);
+    expect(String(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_sched_frozen_title'`).get().last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    // Intervening abort #2 on scheduled row (2026-07-07T08:05:00Z dispatch_lease_expired): MUST preserve __sms_attempt__!
+    let schedExpiredClockMs = Date.parse('2026-07-07T08:05:00.000Z');
+    const schedExpiredLeaseDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          schedExpiredClockMs += 16_000;
+        }
+        return res;
+      },
+    };
+    const spySchedNoCall2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spySchedNoCall2);
+    const sSchedExp = await runDueCheckins(
+      { DB: schedExpiredLeaseDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => schedExpiredClockMs },
+      { now: '2026-07-07T08:05:00.000Z', clockMs: () => schedExpiredClockMs },
+    );
+    expect(sSchedExp).toMatchObject({ retry: 1, sent: 0 });
+    expect(telnyxCalls(spySchedNoCall2)).toHaveLength(0);
+    expect(String(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_sched_frozen_title'`).get().last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    // Healthy daytime recovery tick (2026-07-07T08:06:00Z): replays preserved frozen { key, text } (transmitted STAYS 2!)
     vi.stubGlobal('fetch', spyTelnyx);
-    const afterSchedLeaseISO = new Date(Date.parse('2026-07-06T16:01:00.000Z') + (SEND_LEASE_MIN + 1) * 60 * 1000).toISOString();
+    const afterSchedLeaseISO = '2026-07-07T08:06:00.000Z';
     const sSchedRecover = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: afterSchedLeaseISO });
-    expect(sSchedRecover.reclaimed).toBe(1);
     expect(sSchedRecover.sent).toBe(1);
     expect(transmitted).toBe(2);
     expect(db.sqlite.prepare(`SELECT status, delivered_at, last_error FROM commitment_checkins WHERE id = 'ci_sched_frozen_title'`).get()).toEqual({
@@ -3722,5 +3850,181 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const updated = db.sqlite.prepare(`SELECT scheduled_for, last_error FROM commitment_checkins WHERE id = 'ci_atomic_repend_slot'`).get();
     expect(updated.scheduled_for).toBe('2026-07-07T09:00:00.001Z');
     expect(updated.last_error).toBeNull();
+  });
+
+  it('P1: commitment release (POST /api/commitments/:id/release) drains active inflight_user dispatches before returning 200 and fails closed (503) on marker read failure', async () => {
+    const accHandlers = {};
+    const accRouter = {
+      get: (p, h) => { accHandlers['GET ' + p] = h; },
+      post: (p, h) => { accHandlers['POST ' + p] = h; },
+    };
+    registerAccountabilityRoutes(accRouter, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+    const callRelease = (envArg, commitmentId = 'cm1') => {
+      const req = new Request(`https://focusbro.net/api/commitments/${commitmentId}/release`, { method: 'POST' });
+      req.params = { id: commitmentId };
+      return accHandlers['POST /api/commitments/:id/release'](req, envArg);
+    };
+
+    seedCm(db, { id: 'ci_release_drain', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyPreLatchCommitted;
+    const preLatchCommitted = new Promise((r) => { notifyPreLatchCommitted = r; });
+    let releasePreLatchReturn;
+    const preLatchReturnBarrier = new Promise((r) => { releasePreLatchReturn = r; });
+
+    let notifyFetchStarted;
+    const fetchStarted = new Promise((r) => { notifyFetchStarted = r; });
+    let releaseFetch;
+    const fetchBarrier = new Promise((r) => { releaseFetch = r; });
+
+    const stallCronLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyPreLatchCommitted();
+          await preLatchReturnBarrier;
+        }
+        return res;
+      },
+    };
+
+    const events = [];
+    const spyFetch = vi.fn(async (url) => {
+      if (String(url).includes('telnyx.com')) {
+        events.push('fetch_started');
+        notifyFetchStarted();
+        await fetchBarrier;
+        events.push('fetch_finished');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyFetch);
+
+    // (a) Stall cron's D1 preLatch response after 'inflight_user' commits -> call POST /api/commitments/cm1/release -> release commits status='released' and blocks until in-flight fetch finishes!
+    const cronPromise = runDueCheckins({ DB: stallCronLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    await preLatchCommitted;
+
+    let releaseReturned = false;
+    const releasePromise = callRelease({ DB: db, JWT_SECRET: 's'.repeat(40) }).then((res) => {
+      releaseReturned = true;
+      events.push('release_returned');
+      return res;
+    });
+
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      expect(db.sqlite.prepare(`SELECT status FROM commitments WHERE id = 'cm1'`).get().status).toBe('released');
+      expect(releaseReturned).toBe(false);
+
+      releasePreLatchReturn();
+      await fetchStarted;
+      await new Promise((r) => setTimeout(r, 40));
+      expect(releaseReturned).toBe(false);
+
+      releaseFetch();
+      const [, releaseRes] = await Promise.all([cronPromise, releasePromise]);
+      expect(releaseRes.status).toBe(200);
+      expect(events).toEqual(['fetch_started', 'fetch_finished', 'release_returned']);
+    } finally {
+      releasePreLatchReturn();
+      releaseFetch();
+      await Promise.allSettled([cronPromise, releasePromise]);
+    }
+
+    // (b) Fail-closed 503 when D1 marker read fails during release while an in-flight window is open
+    db.sqlite.exec(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+      VALUES ('cm_rel_503', 'u1', 'Release 503 test', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active')`);
+    const simMs = Date.parse(DAYTIME);
+    db.sqlite.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+      VALUES ('inflight_user', 'u1', 'inflight:rel-503', 1, ?)`).run(new Date(simMs + 10_000).toISOString());
+    const brokenReadDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind() { return { async first() { throw new Error('d1_down'); } }; } };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const r503 = await callRelease({ DB: brokenReadDb, JWT_SECRET: 's'.repeat(40), __smsClockMs: () => simMs }, 'cm_rel_503');
+    expect(r503.status).toBe(503);
+    expect(await r503.json()).toMatchObject({ ok: false, error: 'opt_out_drain_unavailable', released: true });
+    expect(db.sqlite.prepare(`SELECT status FROM commitments WHERE id = 'cm_rel_503'`).get().status).toBe('released');
+  });
+
+  it('P2: retries uncertain escalation timeout with 100% HEALTHY D1 using frozen __sms_attempt__ + Idempotency-Key instead of terminally latching with null escalation_sent_at', async () => {
+    const seenKeys = new Map();
+    let transmitted = 0;
+    let firstCall = true;
+    const spyHealthyD1Timeout = vi.fn(async (url, init = {}) => {
+      if (!String(url).includes('telnyx.com')) return { ok: true, status: 200 };
+      const idemKey = init.headers['Idempotency-Key'];
+      expect(idemKey).toMatch(/^fb-esc-[0-9a-f]{48}$/);
+      const rawBody = String(init.body || '');
+      if (seenKeys.has(idemKey)) {
+        if (seenKeys.get(idemKey) !== rawBody) {
+          return { ok: false, status: 422, text: async () => '{"errors":[{"code":"idempotency_key_payload_mismatch"}]}' };
+        }
+      } else {
+        seenKeys.set(idemKey, rawBody);
+        transmitted++;
+      }
+      if (firstCall) {
+        firstCall = false;
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyHealthyD1Timeout);
+
+    seedCm(db, {
+      id: 'ci_esc_healthy_d1_timeout',
+      title: 'Healthy D1 initial title',
+      ch: 'push',
+      status: 'sent',
+      start: '2026-07-06T15:00:00.000Z',
+      sched: '2026-07-06T15:30:00.000Z',
+      delivered: '2026-07-06T15:30:00.000Z',
+    });
+
+    // Tick 1 against 100% HEALTHY D1: Telnyx accepts follow-up (transmitted=1), HTTP response times out -> healthy D1 MUST NOT terminally latch escalated_at with null escalation_sent_at!
+    const s1 = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(s1.escalated).toBe(0);
+    expect(transmitted).toBe(1);
+    const afterTick1 = db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at, escalation_retry_after, last_error FROM commitment_checkins WHERE id = 'ci_esc_healthy_d1_timeout'`).get();
+    expect(afterTick1.escalated_at).toBeNull();
+    expect(afterTick1.escalation_sent_at).toBeNull();
+    expect(String(afterTick1.last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    // User edits commitment.title before retry!
+    db.sqlite.exec(`UPDATE commitments SET title = 'Healthy D1 edited title' WHERE id = 'cm1'`);
+
+    // Tick 2 (+2 min, past retry backoff) against 100% HEALTHY D1: replays frozen { key, text }, deduplicates at Telnyx (transmitted STAYS 1!), and records non-null escalated_at + escalation_sent_at!
+    const retryISO = new Date(Date.parse(DAYTIME) + 2 * 60 * 1000).toISOString();
+    const s2 = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: retryISO });
+    expect(s2.escalated).toBe(1);
+    expect(transmitted).toBe(1);
+    expect(db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at, escalation_retry_after, last_error FROM commitment_checkins WHERE id = 'ci_esc_healthy_d1_timeout'`).get()).toEqual({
+      escalated_at: retryISO,
+      escalation_sent_at: retryISO,
+      escalation_retry_after: null,
+      last_error: null,
+    });
   });
 });
