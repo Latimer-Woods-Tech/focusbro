@@ -76,7 +76,7 @@ final class RoutineNotificationDelegate: NSObject, UNUserNotificationCenterDeleg
     }
 
     private static func isRoutineNotification(_ request: UNNotificationRequest) -> Bool {
-        if request.identifier == RoutineNotificationScheduler.notificationIdentifier {
+        if RoutineNotificationPlan.isRoutineIdentifier(request.identifier) {
             return true
         }
         if let route = request.content.userInfo["focusbroRoute"] as? String, route == "routine" {
@@ -124,6 +124,12 @@ class FocusBroBridgeViewController: CAPBridgeViewController {
             center.delegate = wrapper
         }
 
+        if routineStore.load() != nil {
+            RoutineNotificationScheduler.sync(store: routineStore)
+        }
+    }
+
+    func syncRoutineNotificationsIfEnabled() {
         if routineStore.load() != nil {
             RoutineNotificationScheduler.sync(store: routineStore)
         }
@@ -232,6 +238,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
         SceneDelegateProxy.shared.scene(scene, continue: userActivity)
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        bridgeViewController?.syncRoutineNotificationsIfEnabled()
     }
 
     func windowScene(

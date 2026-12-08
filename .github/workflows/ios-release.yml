@@ -101,6 +101,16 @@ jobs:
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build | tail -40
 
+      - name: Executable Swift unit tests (RoutineStore, RoutineNotificationPlan, RoutineViewModel, FocusLockBridge, Info.plist)
+        working-directory: mobile/ios/App
+        run: |
+          xcrun swiftc \
+            App/RoutineStore.swift \
+            App/FocusLockBridge.swift \
+            Tests/FocusLockSwiftTests/main.swift \
+            -o "$RUNNER_TEMP/FocusLockSwiftTests"
+          "$RUNNER_TEMP/FocusLockSwiftTests"
+
   signed:
     name: Archive (automatic signing) and optional TestFlight upload
     needs: unsigned

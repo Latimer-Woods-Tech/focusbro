@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Validation failures when parsing untrusted morning routine input from the web bridge or disk.
 public enum RoutineError: Error, Equatable {
@@ -294,5 +295,189 @@ public final class RoutineStore {
             reset["d\(index)"] = ""
         }
         kv.putAll(reset)
+    }
+}
+
+/// One non-repeating local calendar fire date for the morning routine notification.
+public struct PlannedRoutineNotification: Equatable {
+    public let identifier: String
+    public let year: Int
+    public let month: Int
+    public let day: Int
+    public let hour: Int
+    public let minute: Int
+
+    public init(identifier: String, year: Int, month: Int, day: Int, hour: Int, minute: Int) {
+        self.identifier = identifier
+        self.year = year
+        self.month = month
+        self.day = day
+        self.hour = hour
+        self.minute = minute
+    }
+
+    public var dateComponents: DateComponents {
+        DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+    }
+}
+
+/// Pure, deterministic 30-day rolling notification planner.
+/// Schedules individual non-repeating calendar dates instead of a single `repeats: true` trigger
+/// so tapping "Skip this morning" or finishing all steps before wake time cancels today's pending
+/// notification even when FocusBro is backgrounded, while keeping future mornings armed.
+public enum RoutineNotificationPlan {
+
+    public static let identifierPrefix = "net.focusbro.app.focuslock.morning"
+    public static let rollingWindowDays = 30
+
+    public static func isRoutineIdentifier(_ identifier: String) -> Bool {
+        return identifier == identifierPrefix || identifier.hasPrefix("\(identifierPrefix).")
+    }
+
+    /// Deterministic set of identifiers around `now` (including legacy prefix) for synchronous removal.
+    public static func windowIdentifiers(
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        pastDays: Int = 2,
+        futureDays: Int = 45
+    ) -> [String] {
+        var ids: [String] = [identifierPrefix]
+        let startOfToday = calendar.startOfDay(for: now)
+        guard pastDays >= 0, futureDays >= 0 else { return ids }
+        for offset in (-pastDays)...futureDays {
+            guard let dayDate = calendar.date(byAdding: .day, value: offset, to: startOfToday) else {
+                continue
+            }
+            let comps = calendar.dateComponents([.year, .month, .day], from: dayDate)
+            if let year = comps.year, let month = comps.month, let day = comps.day {
+                ids.append(String(format: "%@.%04d-%02d-%02d", identifierPrefix, year, month, day))
+            }
+        }
+        return ids
+    }
+
+    /// Compute non-repeating local calendar notifications for `[today, today + daysAhead - 1]`.
+    /// Omits today (`offset == 0`) whenever the routine is skipped today, all steps are already done
+    /// today, or today's `hour:minute` is `<= now`.
+    public static func plannedNotifications(
+        store: RoutineStore,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        daysAhead: Int = rollingWindowDays
+    ) -> [PlannedRoutineNotification] {
+        guard let routine = store.load(), daysAhead > 0 else { return [] }
+        let startOfToday = calendar.startOfDay(for: now)
+        let todayKey = RoutineStore.todayString(now: now, calendar: calendar)
+        let done = store.doneToday(today: todayKey)
+        let allDoneToday = !done.isEmpty && done.allSatisfy { $0 }
+        let suppressToday = store.skippedToday(today: todayKey) || allDoneToday
+
+        var planned: [PlannedRoutineNotification] = []
+        planned.reserveCapacity(daysAhead)
+
+        for offset in 0..<daysAhead {
+            guard let dayStart = calendar.date(byAdding: .day, value: offset, to: startOfToday) else {
+                continue
+            }
+            let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
+            guard let year = comps.year, let month = comps.month, let day = comps.day else {
+                continue
+            }
+            if offset == 0 {
+                if suppressToday {
+                    continue
+                }
+                var todayFireComps = DateComponents()
+                todayFireComps.year = year
+                todayFireComps.month = month
+                todayFireComps.day = day
+                todayFireComps.hour = routine.hour
+                todayFireComps.minute = routine.minute
+                todayFireComps.second = 0
+                if let fireDate = calendar.date(from: todayFireComps), fireDate <= now {
+                    continue
+                }
+            }
+            let identifier = String(format: "%@.%04d-%02d-%02d", identifierPrefix, year, month, day)
+            planned.append(
+                PlannedRoutineNotification(
+                    identifier: identifier,
+                    year: year,
+                    month: month,
+                    day: day,
+                    hour: routine.hour,
+                    minute: routine.minute
+                )
+            )
+        }
+        return planned
+    }
+}
+
+/// Observable state backing `RoutineView`. All mutations stay device-local in `RoutineStore`
+/// and immediately resynchronize pending local notifications so background delivery respects skips and completions.
+public final class RoutineViewModel: ObservableObject {
+
+    @Published public private(set) var routine: Routine?
+    @Published public private(set) var doneSteps: [Bool] = []
+    @Published public private(set) var isSkippedToday: Bool = false
+    @Published public var showingShortcutsGuide: Bool = false
+
+    private let store: RoutineStore
+    private let clock: () -> String
+    private let syncNotifications: (RoutineStore) -> Void
+    private let cancelNotifications: () -> Void
+
+    public init(
+        store: RoutineStore,
+        clock: @escaping () -> String,
+        syncNotifications: @escaping (RoutineStore) -> Void,
+        cancelNotifications: @escaping () -> Void
+    ) {
+        self.store = store
+        self.clock = clock
+        self.syncNotifications = syncNotifications
+        self.cancelNotifications = cancelNotifications
+        reload()
+    }
+
+    public func reload() {
+        let today = clock()
+        let loaded = store.load()
+        routine = loaded
+        if loaded != nil {
+            doneSteps = store.doneToday(today: today)
+            isSkippedToday = store.skippedToday(today: today)
+        } else {
+            doneSteps = []
+            isSkippedToday = false
+        }
+    }
+
+    public var formattedWakeTime: String {
+        guard let routine = routine else { return "" }
+        return String(format: "%02d:%02d", routine.hour, routine.minute)
+    }
+
+    public var allStepsDoneToday: Bool {
+        return !doneSteps.isEmpty && doneSteps.allSatisfy { $0 }
+    }
+
+    public func markManualDone(at index: Int) {
+        guard store.completeManual(today: clock(), index: index) else { return }
+        syncNotifications(store)
+        reload()
+    }
+
+    public func skipThisMorning() {
+        store.skipToday(today: clock())
+        syncNotifications(store)
+        reload()
+    }
+
+    public func turnRoutineOff() {
+        store.disable()
+        cancelNotifications()
+        reload()
     }
 }

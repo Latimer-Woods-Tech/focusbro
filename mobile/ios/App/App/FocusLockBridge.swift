@@ -204,7 +204,9 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
             }
 
         case "ticked":
-            _ = store.ticked(today: clock())
+            if store.ticked(today: clock()) {
+                onChange?()
+            }
             return statusJSON(store: store, today: clock())
 
         default:

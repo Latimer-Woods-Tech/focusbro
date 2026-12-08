@@ -55,13 +55,15 @@ describe('iOS APP-LOCK1 Mechanism A — entitlements, privacy manifest, and Info
     expect(privacy).toContain('<string>CA92.1</string>');
   });
 
-  it('Info.plist registers Morning routine launcher quick action and focusbro:// URL scheme', () => {
+  it('Info.plist registers Morning routine launcher quick action, focusbro:// URL scheme, and shortcuts:// query scheme', () => {
     const plist = readIosFile('Info.plist');
     expect(plist).toContain('<key>UIApplicationShortcutItems</key>');
     expect(plist).toContain('<string>net.focusbro.app.morning-routine</string>');
     expect(plist).toContain('<string>Morning routine</string>');
     expect(plist).toContain('<key>CFBundleURLTypes</key>');
     expect(plist).toContain('<string>focusbro</string>');
+    expect(plist).toContain('<key>LSApplicationQueriesSchemes</key>');
+    expect(plist).toContain('<string>shortcuts</string>');
   });
 });
 
@@ -83,12 +85,15 @@ describe('iOS APP-LOCK1 Mechanism A — RoutineStore.swift bounds & device-only 
     expect(src).toContain('"today-list"');
     expect(src).toContain('"manual"');
 
-    // Today-only completion rollover (YYYY-MM-DD) & full delete on disable
+    // Today-only completion rollover (YYYY-MM-DD), full delete on disable, & rolling non-repeating notification plan
     expect(src).toContain('yyyy-MM-dd');
     expect(src).toContain('func disable()');
     expect(src).toContain('func completeManual(');
     expect(src).toContain('func skipToday(');
     expect(src).toContain('func ticked(');
+    expect(src).toContain('enum RoutineNotificationPlan');
+    expect(src).toContain('func plannedNotifications(');
+    expect(src).toContain('syncNotifications(store)');
   });
 });
 
@@ -187,10 +192,18 @@ describe('iOS APP-LOCK1 Mechanism A — RoutineView.swift calm UI, Shortcuts gui
     expect(src).toContain('When My Wake-Up Alarm Goes Off');
     expect(src).toContain('Open FocusBro');
 
-    // Local notification scheduling & Phase 2 FamilyControls note
+    // Local notification scheduling uses non-repeating rolling triggers (so early skip cancels today in background) & Phase 2 FamilyControls note
     expect(src).toContain('UNUserNotificationCenter');
     expect(src).toContain('UNCalendarNotificationTrigger');
+    expect(src).toContain('repeats: false');
+    expect(src).not.toContain('repeats: true');
     expect(src).toContain('FamilyControls');
+
+    // Executable Swift unit test harness exists and is wired into macos-latest unsigned CI
+    const swiftTestPath = resolve(REPO_ROOT, 'mobile/ios/App/Tests/FocusLockSwiftTests/main.swift');
+    expect(existsSync(swiftTestPath)).toBe(true);
+    const wfPath = resolve(REPO_ROOT, '.github/workflows/ios-release.yml');
+    expect(readFileSync(wfPath, 'utf8')).toContain('Tests/FocusLockSwiftTests/main.swift');
 
     // Every string literal in RoutineView.swift must pass the FocusBro Design Law (zero shame, zero "AI", zero clinical claims)
     const literals = extractSwiftStringLiterals(src);

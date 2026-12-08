@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Schedules or cancels the single daily morning routine local notification on iOS.
+/// Schedules or cancels rolling non-repeating daily morning routine notifications on iOS.
 ///
 /// Mechanism A entitlement note:
 /// - `App.entitlements` does NOT include `com.apple.developer.family-controls` (Phase 2 promotes
@@ -13,16 +13,31 @@ import UserNotifications
 ///   is true and falls back to `.active` otherwise.
 public enum RoutineNotificationScheduler {
 
-    public static let notificationIdentifier = "net.focusbro.app.focuslock.morning"
+    public static let notificationIdentifier = RoutineNotificationPlan.identifierPrefix
 
-    /// Check whether `App.entitlements` enables Time Sensitive notifications; defaults to `.active` when false.
+    /// Synchronize rolling non-repeating local notifications with `RoutineStore`.
+    /// Synchronously removes pending requests in the rolling window first so skipping or completing
+    /// all steps before wake time immediately cancels today's pending background notification.
     public static func sync(
         store: RoutineStore,
+        now: Date = Date(),
+        calendar: Calendar = .current,
         hasTimeSensitiveEntitlement: Bool = true
     ) {
         let center = UNUserNotificationCenter.current()
-        guard let routine = store.load() else {
-            cancel()
+        let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
+        center.removePendingNotificationRequests(withIdentifiers: windowIds)
+        center.removeDeliveredNotifications(withIdentifiers: windowIds)
+
+        let initialPlan = RoutineNotificationPlan.plannedNotifications(
+            store: store,
+            now: now,
+            calendar: calendar
+        )
+        let initialIds = Set(initialPlan.map { $0.identifier })
+        sweepStaleRoutineIdentifiers(center: center, keeping: initialIds)
+
+        guard !initialPlan.isEmpty else {
             return
         }
 
@@ -31,10 +46,20 @@ public enum RoutineNotificationScheduler {
             case .notDetermined:
                 center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
                     guard granted else { return }
-                    scheduleDailyRequest(center: center, routine: routine, useTimeSensitive: hasTimeSensitiveEntitlement)
+                    rescheduleCurrentPlan(
+                        center: center,
+                        store: store,
+                        calendar: calendar,
+                        useTimeSensitive: hasTimeSensitiveEntitlement
+                    )
                 }
             case .authorized, .provisional, .ephemeral:
-                scheduleDailyRequest(center: center, routine: routine, useTimeSensitive: hasTimeSensitiveEntitlement)
+                rescheduleCurrentPlan(
+                    center: center,
+                    store: store,
+                    calendar: calendar,
+                    useTimeSensitive: hasTimeSensitiveEntitlement
+                )
             case .denied:
                 // Notifications are optional: the Home Screen quick action and Shortcuts wake-up flow still open RoutineView.
                 break
@@ -44,96 +69,91 @@ public enum RoutineNotificationScheduler {
         }
     }
 
-    public static func cancel() {
+    public static func cancel(now: Date = Date(), calendar: Calendar = .current) {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [notificationIdentifier])
-        center.removeDeliveredNotifications(withIdentifiers: [notificationIdentifier])
+        let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
+        center.removePendingNotificationRequests(withIdentifiers: windowIds)
+        center.removeDeliveredNotifications(withIdentifiers: windowIds)
+        sweepStaleRoutineIdentifiers(center: center, keeping: [])
     }
 
-    private static func scheduleDailyRequest(
+    private static func rescheduleCurrentPlan(
         center: UNUserNotificationCenter,
-        routine: Routine,
+        store: RoutineStore,
+        calendar: Calendar,
         useTimeSensitive: Bool
     ) {
-        let content = UNMutableNotificationContent()
-        content.title = "Your morning routine"
-        content.body = "Open your morning steps when you are ready, or skip this morning."
-        content.sound = .default
-        content.userInfo = ["focusbroRoute": "routine"]
-        if #available(iOS 15.0, *) {
-            content.interruptionLevel = useTimeSensitive ? .timeSensitive : .active
-        }
-
-        var components = DateComponents()
-        components.hour = routine.hour
-        components.minute = routine.minute
-
-        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: true)
-        let request = UNNotificationRequest(
-            identifier: notificationIdentifier,
-            content: content,
-            trigger: trigger
+        let freshNow = Date()
+        let freshWindowIds = RoutineNotificationPlan.windowIdentifiers(now: freshNow, calendar: calendar)
+        center.removePendingNotificationRequests(withIdentifiers: freshWindowIds)
+        let freshPlan = RoutineNotificationPlan.plannedNotifications(
+            store: store,
+            now: freshNow,
+            calendar: calendar
         )
-        center.add(request) { _ in }
+        guard !freshPlan.isEmpty else { return }
+
+        for item in freshPlan {
+            let content = UNMutableNotificationContent()
+            content.title = "Your morning routine"
+            content.body = "Open your morning steps when you are ready, or skip this morning."
+            content.sound = .default
+            content.userInfo = ["focusbroRoute": "routine"]
+            if #available(iOS 15.0, *) {
+                content.interruptionLevel = useTimeSensitive ? .timeSensitive : .active
+            }
+            let trigger = UNCalendarNotificationTrigger(
+                dateMatching: item.dateComponents,
+                repeats: false
+            )
+            let request = UNNotificationRequest(
+                identifier: item.identifier,
+                content: content,
+                trigger: trigger
+            )
+            center.add(request) { _ in }
+        }
+    }
+
+    private static func sweepStaleRoutineIdentifiers(
+        center: UNUserNotificationCenter,
+        keeping desiredIds: Set<String>
+    ) {
+        center.getPendingNotificationRequests { pending in
+            let stalePending = pending
+                .map { $0.identifier }
+                .filter { RoutineNotificationPlan.isRoutineIdentifier($0) && !desiredIds.contains($0) }
+            if !stalePending.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: stalePending)
+            }
+        }
+        center.getDeliveredNotifications { delivered in
+            let staleDelivered = delivered
+                .map { $0.request.identifier }
+                .filter { RoutineNotificationPlan.isRoutineIdentifier($0) && !desiredIds.contains($0) }
+            if !staleDelivered.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: staleDelivered)
+            }
+        }
     }
 }
 
-/// Observable state backing `RoutineView`. All mutations stay device-local in `RoutineStore`.
-public final class RoutineViewModel: ObservableObject {
-
-    @Published public private(set) var routine: Routine?
-    @Published public private(set) var doneSteps: [Bool] = []
-    @Published public private(set) var isSkippedToday: Bool = false
-    @Published public var showingShortcutsGuide: Bool = false
-
-    private let store: RoutineStore
-    private let clock: () -> String
-
-    public init(
+extension RoutineViewModel {
+    /// Production convenience initializer wiring live `UNUserNotificationCenter` sync and cancellation.
+    public convenience init(
         store: RoutineStore = RoutineStore(),
         clock: @escaping () -> String = { RoutineStore.todayString() }
     ) {
-        self.store = store
-        self.clock = clock
-        reload()
-    }
-
-    public func reload() {
-        let today = clock()
-        let loaded = store.load()
-        routine = loaded
-        if loaded != nil {
-            doneSteps = store.doneToday(today: today)
-            isSkippedToday = store.skippedToday(today: today)
-        } else {
-            doneSteps = []
-            isSkippedToday = false
-        }
-    }
-
-    public var formattedWakeTime: String {
-        guard let routine = routine else { return "" }
-        return String(format: "%02d:%02d", routine.hour, routine.minute)
-    }
-
-    public var allStepsDoneToday: Bool {
-        return !doneSteps.isEmpty && doneSteps.allSatisfy { $0 }
-    }
-
-    public func markManualDone(at index: Int) {
-        guard store.completeManual(today: clock(), index: index) else { return }
-        reload()
-    }
-
-    public func skipThisMorning() {
-        store.skipToday(today: clock())
-        reload()
-    }
-
-    public func turnRoutineOff() {
-        store.disable()
-        RoutineNotificationScheduler.cancel()
-        reload()
+        self.init(
+            store: store,
+            clock: clock,
+            syncNotifications: { liveStore in
+                RoutineNotificationScheduler.sync(store: liveStore)
+            },
+            cancelNotifications: {
+                RoutineNotificationScheduler.cancel()
+            }
+        )
     }
 }
 
