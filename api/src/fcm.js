@@ -79,6 +79,28 @@ export function fcmConfigured(env) {
   return Boolean(resolveFcmServiceAccount(env));
 }
 
+/** Return cached unexpired OAuth2 access token synchronously, or null if cold/expired. */
+export function peekFcmAccessToken(env, opts = {}) {
+  const account = resolveFcmServiceAccount(env);
+  if (!account) return null;
+  const nowFn = opts.now || Date.now;
+  const cacheKey = `${account.projectId}:${account.clientEmail}`;
+  const hit = tokenCache.get(cacheKey);
+  return hit && nowFn() < hit.expiresAtMs ? hit.token : null;
+}
+
+/** Ensure a valid OAuth2 access token is minted and cached for env before D1 token reads. */
+export async function ensureFcmAccessToken(env, opts = {}) {
+  const account = resolveFcmServiceAccount(env);
+  if (!account) return { ok: false, skipped: true, error: 'fcm_not_configured' };
+  try {
+    const accessToken = await getFcmAccessToken(account, opts);
+    return { ok: true, accessToken };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'fcm_oauth_error' };
+  }
+}
+
 function pemToPkcs8Bytes(pem) {
   const stripped = pem
     .replace(/-----BEGIN [^-]+-----/g, '')
@@ -222,7 +244,9 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
   const timeoutMs = opts.timeoutMs || PUSH_TIMEOUT_MS;
 
   try {
-    const accessToken = await getFcmAccessToken(account, opts);
+    const accessToken = (typeof opts.accessToken === 'string' && opts.accessToken)
+      ? opts.accessToken
+      : await getFcmAccessToken(account, opts);
     const stringData = {};
     if (payload && payload.data && typeof payload.data === 'object') {
       for (const [k, v] of Object.entries(payload.data)) {

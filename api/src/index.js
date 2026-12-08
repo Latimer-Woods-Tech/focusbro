@@ -1467,15 +1467,7 @@ router.post('/auth/refresh', async (request, env) => {
       return jsonResponse({ error: 'Invalid token' }, 401);
     }
 
-    try {
-      await env.DB.prepare(
-        `UPDATE mobile_push_tokens
-            SET session_hash = ?, updated_at = datetime('now')
-          WHERE user_id = ? AND session_hash = ?`
-      ).bind(newTokenHash, session.user_id, tokenHash).run();
-    } catch (rotErr) {
-      if (!isMissingMobilePushTableError(rotErr)) throw rotErr;
-    }
+    await rotateMobilePushSessionHash(env, session.user_id, tokenHash, newTokenHash);
 
     return responseWithCookie(jsonResponse({
       success: true,
@@ -1491,6 +1483,23 @@ router.post('/auth/refresh', async (request, env) => {
 // ── SESSION REVOCATION ──
 function isMissingMobilePushTableError(err) {
   return String((err && err.message) || '').includes('no such table: mobile_push_tokens');
+}
+
+async function rotateMobilePushSessionHash(env, userId, oldHash, newHash) {
+  try {
+    const res = await env.DB.prepare(
+      `UPDATE mobile_push_tokens
+          SET session_hash = ?, updated_at = datetime('now')
+        WHERE user_id = ? AND session_hash = ?`
+    ).bind(newHash, userId, oldHash).run();
+    if (res && res.success === false) {
+      console.warn('[AUTH] mobile_push_tokens session rotation returned false');
+    }
+  } catch (rotErr) {
+    if (!isMissingMobilePushTableError(rotErr)) {
+      console.warn('[AUTH] mobile_push_tokens session rotation failed:', safeErrorCategory(rotErr));
+    }
+  }
 }
 
 async function authenticatedSession(request, env) {
@@ -1650,6 +1659,8 @@ router.post('/auth/exchange', async (request, env) => {
     if (!rotation.success || rotation.meta?.changes !== 1) {
       return invalid();
     }
+
+    await rotateMobilePushSessionHash(env, session.user_id, oldTokenHash, newTokenHash);
 
     return responseWithCookie(
       jsonResponse({ success: true, user_id: session.user_id }, 200),

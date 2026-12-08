@@ -447,7 +447,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   var d = w.document;
   var P = C.Plugins || {};
   var platform = typeof C.getPlatform === 'function' ? C.getPlatform() : 'native';
-  var LN = P.LocalNotifications, FS = P.ForegroundService, KA = P.KeepAwake, AppP = P.App;
+  var LN = P.LocalNotifications, PN = P.PushNotifications, FS = P.ForegroundService, KA = P.KeepAwake, AppP = P.App;
+  var currentPushToken = null, lastRegisteredToken = null, origFetch = typeof w.fetch === 'function' ? w.fetch : null;
   var CHANNEL_ID = 'checkins';
   var ACTION_TYPE = 'checkin';
   var SOUND_CHANNEL_ID = 'soundscape';
@@ -609,8 +610,9 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     return w.fetch('/api/commitments', { credentials: 'same-origin', cache: 'no-store', headers: headers })
       .then(function (r) {
         // Signed out: nothing of theirs should still buzz on this phone.
-        if (r.status === 401) return cancelOurs().then(function () { return { cleared: true }; });
+        if (r.status === 401) { lastRegisteredToken = null; return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
+        if (currentPushToken && currentPushToken !== lastRegisteredToken) { registerPushDevice(currentPushToken); }
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
           if (!list.length) return cancelOurs().then(function () { return { scheduled: 0 }; });
@@ -635,19 +637,87 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   var timer = null;
   function later() { if (timer) w.clearTimeout(timer); timer = w.setTimeout(function () { timer = null; sync(); }, 400); }
 
+  // ── Cross-device FCM device token consumer (/api/push/device) ──────────────
+  function isMobilePushPlatform() { return platform === 'android' || platform === 'ios'; }
+  function validPushToken(raw) {
+    if (typeof raw !== 'string') return null;
+    var t = raw.trim();
+    if (t.length < 20 || t.length > 4096 || /[\\s\\u0000-\\u001f\\u007f-\\u009f]/.test(t)) return null;
+    return t;
+  }
+  function pushHeaders() {
+    var h = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    var legacy = lsGet('focusbro_token');
+    if (legacy) h.Authorization = 'Bearer ' + legacy;
+    return h;
+  }
+  function registerPushDevice(rawToken) {
+    if (!isMobilePushPlatform() || !origFetch) return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    var tok = validPushToken(rawToken);
+    if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
+    currentPushToken = tok;
+    return origFetch.call(w, '/api/push/device', {
+      method: 'POST', credentials: 'same-origin', headers: pushHeaders(),
+      body: JSON.stringify({ platform: platform, token: tok })
+    }).then(function (r) {
+      if (r && r.status === 401) { lastRegisteredToken = null; return { ok: false, status: 401 }; }
+      if (r && r.ok) { lastRegisteredToken = tok; return { ok: true, platform: platform }; }
+      return { ok: false, status: r ? r.status : 0 };
+    }, function () { return { ok: false, skipped: 'error' }; });
+  }
+  function unregisterPushDevice() {
+    var tok = currentPushToken || lastRegisteredToken;
+    currentPushToken = null;
+    lastRegisteredToken = null;
+    if (!isMobilePushPlatform() || !origFetch) return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    return origFetch.call(w, '/api/push/device', {
+      method: 'DELETE', credentials: 'same-origin', headers: pushHeaders(),
+      body: JSON.stringify(tok ? { token: tok } : {})
+    }).then(function (r) { return { ok: Boolean(r && r.ok) }; }, function () { return { ok: false }; });
+  }
+  function clearDeviceState() {
+    var tasks = [cancelOurs()];
+    if (currentPushToken || lastRegisteredToken) tasks.push(unregisterPushDevice());
+    return Promise.all(tasks).then(function () {});
+  }
+  function onPushTokenEvent(ev) {
+    var detail = ev && ev.detail;
+    var tok = typeof detail === 'string' ? detail : (detail && detail.token);
+    if (tok) registerPushDevice(tok);
+  }
+  if (typeof w.addEventListener === 'function') w.addEventListener('focusbro:push-token', onPushTokenEvent);
+  if (d && typeof d.addEventListener === 'function') d.addEventListener('focusbro:push-token', onPushTokenEvent);
+  if (PN && isMobilePushPlatform()) {
+    if (typeof PN.addListener === 'function') {
+      PN.addListener('registration', function (ev) { var t = ev && (ev.value || ev.token); if (t) registerPushDevice(t); });
+      PN.addListener('registrationError', function (e) { warn('push registration', e); });
+    }
+    // Never request push permission automatically at startup (preserves Mechanism A zero-permission boot).
+    if (typeof PN.checkPermissions === 'function' && typeof PN.register === 'function') {
+      PN.checkPermissions().then(function (s) {
+        if (s && s.receive === 'granted') return PN.register();
+      }).catch(function () {});
+    }
+  }
+
   // Re-sync after the page changes a commitment (create / check in / snooze /
-  // pause / edit …) — observed at the fetch boundary so no page code changes.
-  if (typeof w.fetch === 'function') {
-    var origFetch = w.fetch;
+  // pause / edit …) and unregister mobile push before /auth/logout clears session.
+  if (origFetch) {
     w.fetch = function (input, init) {
-      var p = origFetch.apply(this, arguments);
+      var args = arguments;
+      var url = '';
+      var method = 'GET';
       try {
-        var url = typeof input === 'string' ? input : (input && input.url) || '';
-        var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-        if (method !== 'GET' && /\\/api\\/commitments(\\/|$|\\?)/.test(url)) {
-          p.then(function () { later(); }, function () {});
-        }
+        url = typeof input === 'string' ? input : (input && input.url) || '';
+        method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       } catch (e) {}
+      if (method === 'POST' && /\\/auth\\/logout(?:-all)?(\\/|$|\\?)/.test(url) && (currentPushToken || lastRegisteredToken)) {
+        return unregisterPushDevice().then(function () { return origFetch.apply(w, args); }, function () { return origFetch.apply(w, args); });
+      }
+      var p = origFetch.apply(w, args);
+      if (method !== 'GET' && /\\/api\\/commitments(\\/|$|\\?)/.test(url)) {
+        p.then(function () { later(); }, function () {});
+      }
       return p;
     };
   }
@@ -805,7 +875,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
 
   // clear(): sign-out empties this phone's schedule at once (/sw-client.js forget),
   // not at the next resume's 401 — the next person on the phone gets no buzz of theirs.
-  w.FocusBroNative = { platform: platform, sync: sync, plan: plan, hashId: hashId, clear: cancelOurs };
+  w.FocusBroNative = { platform: platform, sync: sync, plan: plan, hashId: hashId, clear: clearDeviceState, registerPushDevice: registerPushDevice, unregisterPushDevice: unregisterPushDevice };
   later();
 })();
 `;

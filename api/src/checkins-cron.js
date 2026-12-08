@@ -23,7 +23,7 @@
 import { checkinPromptCopy, checkinReplyHint, escalationCopy, isDistressSignalingWord, nextOccurrenceISO, pickRecurrence, pickPersona, returnNudgeCopy, ON_OPEN_OCCURRENCE_CONFLICT } from './accountability.js';
 import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
-import { fcmConfigured, sendFcmPush } from './fcm.js';
+import { ensureFcmAccessToken, fcmConfigured, peekFcmAccessToken, sendFcmPush } from './fcm.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
 import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
@@ -78,7 +78,7 @@ export function sanitizeStageErrors(stageErrors) {
 export const TICK_BUDGET = 800;
 const STAGE_RESERVE = 0.15;
 /** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 Web Push, OAuth + <=3 FCM, prune, writes). */
-export const ROW_MARGIN = 16;
+export const ROW_MARGIN = 24;
 const MAX_FCM_DEVICES_PER_USER = 3;
 
 /** Privacy-safe generic FCM payloads: zero commitment text and zero bearer reply ticket traverse Google's FCM relay. */
@@ -436,6 +436,30 @@ async function pruneMobilePushTokens(env, staleTokens) {
   } catch { /* non-fatal */ }
 }
 
+/**
+ * Prepare active-session-verified mobile push tokens and a ready OAuth2 bearer token
+ * with zero async gap between the final D1 session join and the FCM HTTP v1 fetch.
+ * When OAuth is already cached in-isolate, uses 1 D1 query; when cold, mints OAuth
+ * first and re-queries D1 after OAuth resolves so mid-mint revocations send zero pushes.
+ */
+async function prepareVerifiedMobilePushDelivery(env, userId, nowISO) {
+  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null };
+  const initial = await queryMobilePushTokens(env, userId, nowISO);
+  if (initial.length === 0) return { devices: [], accessToken: null, error: null };
+
+  const cached = peekFcmAccessToken(env);
+  if (cached) {
+    return { devices: initial, accessToken: cached, error: null };
+  }
+
+  const auth = await ensureFcmAccessToken(env, { onSubrequest: () => spendFetch(env, 1) });
+  if (!auth.ok) {
+    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error' };
+  }
+  const verified = await queryMobilePushTokens(env, userId, nowISO);
+  return { devices: verified, accessToken: auth.accessToken, error: null };
+}
+
 /** Deliver over Web Push (aes128gcm E2EE) and/or generic privacy-safe FCM HTTP v1. */
 async function deliverPush(env, row, message) {
   const hasVapid = vapidConfigured(env);
@@ -450,14 +474,17 @@ async function deliverPush(env, row, message) {
     ).bind(row.user_id).all();
     list = (subs && subs.results) || [];
   }
-  const mobileList = hasFcm ? await queryMobilePushTokens(env, row.user_id, row._nowISO) : [];
-  if (list.length === 0 && mobileList.length === 0) {
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO)
+    : { devices: [], accessToken: null, error: null };
+  const mobileList = mobilePrep.devices;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
 
   let webAnySent = false;
   let fcmAnySent = false;
-  let lastErr = 'push_failed';
+  let lastErr = mobilePrep.error || 'push_failed';
   const deactivate = [];
   const suspect = [];
 
@@ -488,7 +515,7 @@ async function deliverPush(env, row, message) {
 
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD, mobilePrep.accessToken);
     fcmResults.forEach((r, i) => {
       if (r.ok) fcmAnySent = true;
       else {
@@ -519,9 +546,9 @@ async function sendAll(env, subs, payload) {
 }
 
 /** sendFcmPush over `devices`, PUSH_CONCURRENCY at a time, results in input order. */
-async function sendAllFcm(env, devices, payload) {
+async function sendAllFcm(env, devices, payload, accessToken) {
   const out = [];
-  const opts = { onSubrequest: () => spendFetch(env, 1) };
+  const opts = { accessToken, onSubrequest: () => spendFetch(env, 1) };
   for (let i = 0; i < devices.length; i += PUSH_CONCURRENCY) {
     out.push(...await Promise.all(devices.slice(i, i + PUSH_CONCURRENCY).map((d) => sendFcmPush(env, d, payload, opts))));
   }
@@ -1425,8 +1452,11 @@ async function deliverReturnPush(env, userId, message, nowISO) {
     ).bind(userId).all();
     list = (subs && subs.results) || [];
   }
-  const mobileList = hasFcm ? await queryMobilePushTokens(env, userId, nowISO) : [];
-  if (list.length === 0 && mobileList.length === 0) {
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO)
+    : { devices: [], accessToken: null, error: null };
+  const mobileList = mobilePrep.devices;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
 
@@ -1438,7 +1468,7 @@ async function deliverReturnPush(env, userId, message, nowISO) {
   };
   let webAnySent = false;
   let fcmAnySent = false;
-  let lastErr = 'push_failed';
+  let lastErr = mobilePrep.error || 'push_failed';
   const suspects = [];
 
   if (list.length > 0) {
@@ -1461,7 +1491,7 @@ async function deliverReturnPush(env, userId, message, nowISO) {
 
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD, mobilePrep.accessToken);
     for (let i = 0; i < fcmResults.length; i++) {
       const r = fcmResults[i];
       if (r.ok) fcmAnySent = true;

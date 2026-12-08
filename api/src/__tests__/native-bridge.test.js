@@ -357,6 +357,104 @@ describe('background soundscape + keep-awake', () => {
   });
 });
 
+describe('cross-device mobile push registration consumer (/api/push/device)', () => {
+  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true } = {}) {
+    const base = boot({ native: false });
+    const doc = makeDoc();
+    const listeners = {};
+    const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() {} }); };
+    const LN = {
+      pending: [],
+      createChannel: vi.fn(() => Promise.resolve()),
+      checkPermissions: vi.fn(() => Promise.resolve({ display: 'granted' })),
+      requestPermissions: vi.fn(() => Promise.resolve({ display: 'granted' })),
+      checkExactNotificationSetting: vi.fn(() => Promise.resolve({ exact_alarm: 'granted' })),
+      getPending: () => Promise.resolve({ notifications: [] }),
+      cancel: vi.fn(() => Promise.resolve()),
+      schedule: vi.fn(() => Promise.resolve({ notifications: [] })),
+      addListener: on('LN'),
+      registerActionTypes: vi.fn(() => Promise.resolve()),
+    };
+    const PN = {
+      checkPermissions: vi.fn(() => Promise.resolve({ receive })),
+      requestPermissions: vi.fn(() => Promise.resolve({ receive })),
+      register: vi.fn(() => Promise.resolve()),
+      addListener: on('PN'),
+    };
+    const calls = [];
+    const fetch = vi.fn((input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init && init.method) || 'GET';
+      calls.push({ url, method, body: init && init.body ? JSON.parse(init.body) : null });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ commitments: [] }) });
+    });
+    const winListeners = {};
+    const win = {
+      ...base.win,
+      document: doc,
+      fetch,
+      addEventListener(t, fn) { (winListeners[t] = winListeners[t] || []).push(fn); },
+      dispatchWin(t, detail) { (winListeners[t] || []).forEach((fn) => fn({ type: t, detail })); },
+      Capacitor: {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+        Plugins: withPlugin ? { LocalNotifications: LN, PushNotifications: PN } : { LocalNotifications: LN },
+      },
+    };
+    new Function('window', NATIVE_BRIDGE_SCRIPT)(win);
+    return { win, doc, LN, PN, fetch, calls, listeners };
+  }
+
+  it('gracefully no-ops without requesting permissions when PushNotifications is absent or ungranted (Mechanism A safety)', async () => {
+    const noPlugin = bootWithPush({ withPlugin: false });
+    await noPlugin.win.FocusBroNative.clear();
+    expect(noPlugin.calls).toEqual([]);
+
+    const ungranted = bootWithPush({ receive: 'prompt' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ungranted.PN.requestPermissions).not.toHaveBeenCalled();
+    expect(ungranted.PN.register).not.toHaveBeenCalled();
+    expect(ungranted.calls).toEqual([]);
+  });
+
+  it('registers token via POST /api/push/device on PushNotifications registration or focusbro:push-token and unregisters via DELETE /api/push/device on sign-out', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'ios' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.PN.checkPermissions).toHaveBeenCalledTimes(1);
+    expect(b.PN.requestPermissions).not.toHaveBeenCalled();
+    expect(b.PN.register).toHaveBeenCalledTimes(1);
+
+    const iosTok = 'fcm_native_bridge_ios_token_1234567890abcdef';
+    b.listeners['PN:registration']({ value: iosTok });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'ios', token: iosTok },
+    });
+
+    // Custom event also updates device token
+    const rotatedTok = 'fcm_native_bridge_ios_rotated_0987654321fedcba';
+    b.win.dispatchWin('focusbro:push-token', { token: rotatedTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'ios', token: rotatedTok },
+    });
+
+    // Sign-out via POST /auth/logout sends DELETE /api/push/device BEFORE /auth/logout
+    b.calls.length = 0;
+    await b.win.fetch('/auth/logout', { method: 'POST' });
+    expect(b.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'DELETE /api/push/device',
+      'POST /auth/logout',
+    ]);
+    expect(b.calls[0].body).toEqual({ token: rotatedTok });
+  });
+});
+
 describe('Android App Links', () => {
   it('serves assetlinks.json for net.focusbro.app with the upload-key fingerprint', async () => {
     const res = await get('/.well-known/assetlinks.json');
