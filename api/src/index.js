@@ -1677,298 +1677,15 @@ function getAuthToken(request) {
   return cookieValue(request, SESSION_COOKIE_NAME);
 }
 
-function idempotentSyncResponse(snapshot) {
-  return jsonResponse({
-    success: true,
-    idempotent_replay: true,
-    synced_at: snapshot.created_at,
-    size_bytes: snapshot.size_bytes,
-    snapshot_id: snapshot.id,
-    revision_id: snapshot.revision_id,
-  }, 200);
-}
-
-// ── SYNC USER DATA (Store/Update) ──
-router.post('/sync/data', async (request, env) => {
-  try {
-    const token = getAuthToken(request);
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!tokenPayload) {
-      return new Response(JSON.stringify({ error: 'Invalid token' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const userId = tokenPayload.sub;
-    
-    // ✅ TIER CHECK: Verify user has cloud sync access
-    const tierCheckResult = await syncModule.validateSyncTier(env, userId);
-    if (tierCheckResult.error) {
-      return tierCheckResult.response;
-    }
-    
-    const declaredSize = Number(request.headers.get('Content-Length'));
-    if (Number.isFinite(declaredSize) && declaredSize > syncModule.MAX_SYNC_PAYLOAD_BYTES) {
-      return new Response(JSON.stringify({ error: 'Data too large (max 1MB)' }), {
-        status: 413,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
-    const rawBody = await request.text();
-    const rawBodySize = new TextEncoder().encode(rawBody).byteLength;
-    if (rawBodySize > syncModule.MAX_SYNC_PAYLOAD_BYTES) {
-      return new Response(JSON.stringify({ error: 'Data too large (max 1MB)' }), {
-        status: 413,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
-    let body;
-    try {
-      body = JSON.parse(rawBody);
-    } catch {
-      return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
-    const parsedPayload = syncModule.parseSyncPayload(body, request.headers.get('Idempotency-Key'));
-    if (!parsedPayload.ok) {
-      return new Response(JSON.stringify({ error: 'Data required' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
-    const { data, deviceId, baseRevision, idempotencyKey } = parsedPayload;
-    const dataString = JSON.stringify(data);
-    const dataSize = new TextEncoder().encode(dataString).byteLength;
-    if (dataSize > syncModule.MAX_SYNC_PAYLOAD_BYTES) {
-      return new Response(JSON.stringify({ error: 'Data too large (max 1MB)' }), {
-        status: 413,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-
-    const idempotentSnapshot = await syncModule.findIdempotentSync(env, userId, idempotencyKey);
-    if (idempotentSnapshot) {
-      return idempotentSyncResponse(idempotentSnapshot);
-    }
-
-    const latestSnapshot = await syncModule.getLatestSyncRevision(env, userId);
-    const currentRevision = latestSnapshot?.revision_id || null;
-    if (baseRevision !== currentRevision) {
-      return jsonResponse({
-        error: 'Sync conflict',
-        code: 'stale_revision',
-        current_revision: currentRevision,
-        recovery: 'Fetch the latest snapshot, merge your local changes, then retry with current_revision.',
-      }, 409);
-    }
-
-    const uploadQuota = await syncModule.consumeSyncUploadQuota(env, userId);
-    if (!uploadQuota.allowed) {
-      return jsonResponse({ error: 'Sync upload limit reached. Try again in an hour.' }, 429);
-    }
-
-    const storageUsage = await syncModule.getSyncStorageUsage(env, userId);
-    const usedBytes = Number(storageUsage?.bytes || 0);
-    if (usedBytes + dataSize > syncModule.MAX_SYNC_STORAGE_BYTES) {
-      return jsonResponse({
-        error: 'Sync storage limit reached. Delete old synced data before uploading more.',
-        limit_bytes: syncModule.MAX_SYNC_STORAGE_BYTES,
-      }, 413);
-    }
-
-    const revisionId = generateUUID();
-    
-    try {
-      // Store in KV for fast access
-      const kvKey = `user:${userId}:latest`;
-      await env.KV_CACHE.put(kvKey, dataString, {
-        expirationTtl: 365 * 24 * 60 * 60 // 1 year
-      });
-      
-      // Store in D1 for archival
-      const snapshotResult = await env.DB.prepare(
-        `INSERT INTO user_data_snapshots
-          (user_id, snapshot_data, size_bytes, revision_id, idempotency_key, created_at)
-         SELECT ?, ?, ?, ?, ?, datetime('now')
-         WHERE NOT EXISTS (
-           SELECT 1 FROM user_data_snapshots
-           WHERE user_id = ? AND revision_id IS NOT ?
-         )`
-      ).bind(userId, dataString, dataSize, revisionId, idempotencyKey, userId, baseRevision).run();
-
-      if (snapshotResult.meta?.changes === 0) {
-        const latest = await syncModule.getLatestSyncRevision(env, userId);
-        return jsonResponse({
-          error: 'Sync conflict',
-          code: 'stale_revision',
-          current_revision: latest?.revision_id || null,
-          recovery: 'Fetch the latest snapshot, merge your local changes, then retry with current_revision.',
-        }, 409);
-      }
-
-      await syncModule.pruneSyncSnapshots(env, userId);
-      
-      // Record sync in logs
-      await syncModule.recordSync(env, userId, deviceId, 'data_upload', 'success', dataSize);
-      
-      return jsonResponse({
-        success: true,
-        synced_at: new Date().toISOString(),
-        size_bytes: dataSize,
-        snapshot_id: snapshotResult.meta?.last_row_id || null,
-        revision_id: revisionId,
-      }, 200);
-    } catch (error) {
-      console.error('[SYNC] Data upload error:', error.message);
-      const replay = await syncModule.findIdempotentSync(env, userId, idempotencyKey);
-      if (replay) return idempotentSyncResponse(replay);
-      await syncModule.recordSync(env, userId, deviceId, 'data_upload', 'error', 0);
-      return new Response(JSON.stringify({ error: 'Failed to sync data' }), {
-        status: 500,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-  } catch (error) {
-    console.error('[SYNC] Request error:', error.message);
-    return new Response(JSON.stringify({ error: 'Failed to process sync request' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  }
-});
-
-// ── DELETE SYNCED DATA (privacy self-service) ──
-router.post('/privacy/delete', async (request, env) => {
-  const token = getAuthToken(request);
-  if (!token) return jsonResponse({ error: 'Unauthorized' }, 401);
-  const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-  if (!tokenPayload) return jsonResponse({ error: 'Invalid token' }, 401);
-
-  const userId = tokenPayload.sub;
-  await Promise.all([
-    env.KV_CACHE.delete(`user:${userId}:latest`),
-    env.KV_CACHE.delete(`sync:upload:${userId}`),
-  ]);
-  await env.DB.prepare('DELETE FROM user_data_snapshots WHERE user_id = ?').bind(userId).run();
-  await syncModule.recordSync(env, userId, 'web', 'data_delete', 'success', 0);
-  return jsonResponse({ success: true, message: 'Synced data deleted' }, 200);
-});
-
-// ── FETCH USER DATA (Retrieve) ──
-router.get('/sync/data', async (request, env) => {
-  try {
-    const token = getAuthToken(request);
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!tokenPayload) {
-      return new Response(JSON.stringify({ error: 'Invalid token' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const userId = tokenPayload.sub;
-    
-    // ✅ TIER CHECK: Verify user has cloud sync access
-    const tierCheckResult = await syncModule.validateSyncTier(env, userId);
-    if (tierCheckResult.error) {
-      return tierCheckResult.response;
-    }
-    
-    // Try KV first (faster)
-    const kvKey = `user:${userId}:latest`;
-    let data = await env.KV_CACHE.get(kvKey);
-    
-    if (data) {
-      try {
-        const latestSnapshot = await syncModule.getLatestSyncRevision(env, userId);
-        await syncModule.recordSync(env, userId, 'web', 'data_download', 'success', data.length);
-        return new Response(JSON.stringify({
-          success: true,
-          data: JSON.parse(data),
-          source: 'cache',
-          revision_id: latestSnapshot?.revision_id || null,
-        }), {
-          status: 200,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        });
-      } catch (parseError) {
-        console.error('[SYNC] Failed to parse cached data:', parseError.message);
-        // Fall through to DB if cache is corrupt
-      }
-    }
-    
-    // Fallback to D1 (slower but persistent)
-    const snapshot = await env.DB.prepare(
-      `SELECT snapshot_data, revision_id FROM user_data_snapshots
-       WHERE user_id = ? 
-       ORDER BY created_at DESC, id DESC
-       LIMIT 1`
-    ).bind(userId).first();
-    
-    if (!snapshot) {
-      return new Response(JSON.stringify({
-        success: true,
-        data: null,
-        message: 'No data found'
-      }), {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    try {
-      const parsedData = JSON.parse(snapshot.snapshot_data);
-      await syncModule.recordSync(env, userId, 'web', 'data_download', 'success', snapshot.snapshot_data.length);
-      return new Response(JSON.stringify({
-          success: true,
-          data: parsedData,
-          source: 'database',
-          revision_id: snapshot.revision_id || null,
-      }), {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    } catch (parseError) {
-      console.error('[SYNC] Failed to parse database snapshot:', parseError.message);
-      await syncModule.recordSync(env, userId, 'web', 'data_download', 'error', 0);
-      return new Response(JSON.stringify({
-        success: true,
-        data: null,
-        message: 'Data corrupted, please resync'
-      }), {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-  } catch (error) {
-    console.error('[SYNC] Data retrieval error:', error.message);
-    return new Response(JSON.stringify({ error: 'Failed to retrieve data' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  }
-});
+// ── RETIRED CLOUD SNAPSHOT & LEGACY PRIVACY ROUTES (#470) ──
+// Zero web or mobile callers use /sync/data, /sync/devices, /sync/history, or
+// legacy POST /privacy/delete (live account & data removal runs via
+// POST /api/account/delete in account-delete.js). Retired to 410 Gone with zero
+// D1 or KV access; POST /sync/events remains live below.
+const retiredSyncRoute = () => jsonResponse({ error: 'Gone' }, 410);
+router.post('/sync/data', retiredSyncRoute);
+router.get('/sync/data', retiredSyncRoute);
+router.post('/privacy/delete', retiredSyncRoute);
 
 // ── SYNC ANALYTICS EVENTS ──
 router.post('/sync/events', async (request, env) => {
@@ -2010,115 +1727,9 @@ router.post('/sync/events', async (request, env) => {
   }
 });
 
-// ── REGISTER DEVICE ──
-router.post('/sync/devices', async (request, env) => {
-  try {
-    const token = getAuthToken(request);
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!tokenPayload) {
-      return new Response(JSON.stringify({ error: 'Invalid token' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const userId = tokenPayload.sub;
-    const deviceInfo = await request.json();
-    
-    // Register device for multi-device sync
-    const device = await syncModule.registerDevice(env, userId, deviceInfo);
-    
-    return new Response(JSON.stringify({ success: true, device }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    console.error('[SYNC] Device registration error:', error.message);
-    return new Response(JSON.stringify({ error: 'Failed to register device' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  }
-});
-
-// ── GET USER DEVICES ──
-router.get('/sync/devices', async (request, env) => {
-  try {
-    const token = getAuthToken(request);
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!tokenPayload) {
-      return new Response(JSON.stringify({ error: 'Invalid token' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const userId = tokenPayload.sub;
-    const devices = await syncModule.getUserDevices(env, userId);
-    
-    return new Response(JSON.stringify({ success: true, devices }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    console.error('[SYNC] Device fetch error:', error.message);
-    return new Response(JSON.stringify({ error: 'Failed to fetch devices' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  }
-});
-
-// ── GET DATA HISTORY (version control) ──
-router.get('/sync/history', async (request, env) => {
-  try {
-    const token = getAuthToken(request);
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const tokenPayload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!tokenPayload) {
-      return new Response(JSON.stringify({ error: 'Invalid token' }), {
-        status: 401,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    const userId = tokenPayload.sub;
-    const limit = new URL(request.url).searchParams.get('limit') || 10;
-    
-    const history = await syncModule.getDataHistory(env, userId, parseInt(limit));
-    
-    return new Response(JSON.stringify({ success: true, history }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  } catch (error) {
-    console.error('[SYNC] History fetch error:', error.message);
-    return new Response(JSON.stringify({ error: 'Failed to fetch history' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-    });
-  }
-});
+router.post('/sync/devices', retiredSyncRoute);
+router.get('/sync/devices', retiredSyncRoute);
+router.get('/sync/history', retiredSyncRoute);
 
 // ════════════════════════════════════════════════════════════
 // BILLING & STRIPE INTEGRATION
@@ -2814,25 +2425,70 @@ router.post('/api/internal/webhooks/telnyx/:eventId/replay', async (request, env
 //     `fail_streak` surfaces that so a green /health can't hide a dead moat.
 // Both read the SAFE value when a signal is missing (stale / not-degraded).
 const CRON_STALE_SECONDS = 10 * 60;
-router.get('/health', async (_request, env) => {
+
+// #471(c): Verify Authorization: Bearer <token> or x-health-token against
+// HEALTH_DETAIL_TOKEN over fixed-length SHA-256 digests so neither token length
+// nor matching prefix leaks through timing.
+function extractHealthDetailToken(request) {
+  const authHeader = request.headers.get('Authorization') || '';
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (bearerMatch) return bearerMatch[1].trim();
+  const headerToken = request.headers.get('x-health-token');
+  return typeof headerToken === 'string' ? headerToken.trim() : '';
+}
+
+async function healthDetailTokenMatches(request, expectedToken) {
+  const provided = extractHealthDetailToken(request);
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
+    crypto.subtle.digest('SHA-256', encoder.encode(expectedToken)),
+  ]);
+  const digestsMatch = constantTimeEqual(new Uint8Array(a), new Uint8Array(b));
+  return provided.length > 0 && digestsMatch;
+}
+
+router.get('/health', async (request, env) => {
   const cron = await readCronHealth(env, { staleSeconds: CRON_STALE_SECONDS });
   // what this build expects, and what the database reported having applied on
   // the last cron tick (carried through KV — a health request never touches
   // D1). A deploy whose migration did not land shows the two disagreeing.
   const schemaApplied = (cron && cron.schema_applied) ? String(cron.schema_applied).replace(/\.sql$/, '') : null;
-  return new Response(JSON.stringify({
+  const schemaInStep = schemaApplied === null ? null : schemaApplied === D1_SCHEMA_VERSION;
+  const detailToken = typeof (env && env.HEALTH_DETAIL_TOKEN) === 'string'
+    ? env.HEALTH_DETAIL_TOKEN.trim()
+    : '';
+
+  if (detailToken) {
+    const ok = Boolean(cron && cron.stale === false && cron.delivery_degraded === false && schemaInStep !== false);
+    const statusLabel = ok ? 'ok' : 'degraded';
+    const httpStatus = ok ? 200 : 503;
+    if (!(await healthDetailTokenMatches(request, detailToken))) {
+      return jsonResponse({ status: statusLabel, ok }, httpStatus);
+    }
+    return jsonResponse({
+      status: statusLabel,
+      ok,
+      timestamp: new Date().toISOString(),
+      version: '1.0.0',
+      build_sha: env.BUILD_SHA || 'development',
+      schema_version: D1_SCHEMA_VERSION,
+      schema_applied: schemaApplied,
+      schema_in_step: schemaInStep,
+      cron,
+    }, httpStatus);
+  }
+
+  return jsonResponse({
     status: 'ok',
     timestamp: new Date().toISOString(),
     version: '1.0.0',
     build_sha: env.BUILD_SHA || 'development',
     schema_version: D1_SCHEMA_VERSION,
     schema_applied: schemaApplied,
-    schema_in_step: schemaApplied === null ? null : schemaApplied === D1_SCHEMA_VERSION,
-    cron
-  }), {
-    status: 200,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-  });
+    schema_in_step: schemaInStep,
+    cron,
+  }, 200);
 });
 
 // ── AMBIENT RECORDINGS (R2) ──
@@ -2971,30 +2627,38 @@ router.get('/api/public/follow-through', async (request, env) => {
 
 const serveContact = async () => {
   const page = `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Contact FocusBro</title><meta name="description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
-<link rel="canonical" href="https://focusbro.net/contact.html" />
-<meta property="og:title" content="Contact FocusBro" />
-<meta property="og:description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
-<meta property="og:url" content="https://focusbro.net/contact.html" />
-<meta property="og:site_name" content="FocusBro" />
-<meta property="og:type" content="website" />
-<meta property="og:image" content="https://focusbro.net/og.png" /></head>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Contact FocusBro</title>
+  <meta name="description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
+  <link rel="canonical" href="https://focusbro.net/contact.html" />
+  <meta property="og:title" content="Contact FocusBro" />
+  <meta property="og:description" content="How to reach FocusBro for support, privacy requests, and business inquiries." />
+  <meta property="og:url" content="https://focusbro.net/contact.html" />
+  <meta property="og:site_name" content="FocusBro" />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="https://focusbro.net/og.png" />
+</head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
-<nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a></nav>
-<h1>Contact</h1>
+  <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a></nav>
+  <main>
+    <h1>Contact</h1>
 
-<p>FocusBro is built and maintained by Latimer Woods Tech. The best way to reach us is by email, and we read every message.</p>
+    <p>FocusBro is built and maintained by Latimer Woods Tech. Email reaches the team directly.</p>
 
-<h2>Support</h2>
-<p>Questions about using the app, bug reports, or feature ideas: <a href="mailto:support@focusbro.net">support@focusbro.net</a>. We aim to reply within two business days.</p>
+    <h2>Support</h2>
+    <p>Questions about using the app, bug reports, or feature ideas: <a href="mailto:support@focusbro.net">support@focusbro.net</a>. We read every message and reply within 2 business days.</p>
 
-<h2>Privacy &amp; data requests</h2>
-<p>To access, export, or delete your data, or to ask a privacy question, email <a href="mailto:support@focusbro.net">support@focusbro.net</a> with "Privacy" in the subject line. See our <a href="/privacy.html">Privacy Policy</a> for the rights available to you. To delete your account and its data, see <a href="/account/delete">Delete your account</a>.</p>
+    <h2>Privacy &amp; data requests</h2>
+    <p>Data access, export, deletion, and privacy inquiries: <a href="mailto:support@focusbro.net">support@focusbro.net</a> (subject line: "Privacy"). We read every message and reply within 2 business days. Available privacy rights are described in the <a href="/privacy.html">Privacy Policy</a>, and self-service account deletion is available at <a href="/account/delete">Delete your account</a>.</p>
 
-<h2>Business inquiries</h2>
-<p>Partnerships and other business matters: <a href="mailto:hello@focusbro.net">hello@focusbro.net</a>.</p>
-</body></html>`;
+    <h2>Business inquiries</h2>
+    <p>Partnerships and other business matters: <a href="mailto:hello@focusbro.net">hello@focusbro.net</a>.</p>
+  </main>
+</body>
+</html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
 };
 router.get('/contact.html', serveContact);

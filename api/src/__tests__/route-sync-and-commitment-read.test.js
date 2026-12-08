@@ -17,116 +17,28 @@ const FORGED = { cookie: '__Host-focusbro_session=forged.token.value' };
 const upload = (env, user, body, headers = {}) => call(env, '/sync/data', { method: 'POST', cookie: user?.cookie, body, headers });
 const download = (env, user) => call(env, '/sync/data', { cookie: user?.cookie });
 
-suite('/sync/data (real D1)', () => {
-  it('is 401 without a session and with a forged one — for read and write', async () => {
+suite('retired /sync/data, /sync/devices, and /sync/history (#470, real D1)', () => {
+  it('returns 410 Gone with Cache-Control: no-store and writes nothing to D1 or KV even for a signed-in Pro session', async () => {
     const env = makeEnv();
-    expect((await download(env, null)).status).toBe(401);
-    expect((await download(env, FORGED)).status).toBe(401);
-    expect((await upload(env, null, { data: { a: 1 } })).status).toBe(401);
-    expect((await upload(env, FORGED, { data: { a: 1 } })).status).toBe(401);
-  });
+    const me = await register(env, 'pro-retired-sync@example.com');
+    pro(env, me);
 
-  it('is 403 for a free account on both read and write, and stores nothing', async () => {
-    const env = makeEnv();
-    const free = await register(env, 'free@example.com');
-    const down = await download(env, free);
-    expect(down.status).toBe(403);
-    expect((await down.json()).error).toMatch(/Pro/);
-    expect((await upload(env, free, { data: { notes: 'x' } })).status).toBe(403);
+    for (const res of [
+      await download(env, null),
+      await download(env, me),
+      await upload(env, me, { data: { notes: 'x' }, base_revision: null }),
+      await call(env, '/sync/devices', { method: 'POST', cookie: me.cookie, body: { id: 'laptop-1', name: 'Work' } }),
+      await call(env, '/sync/devices', { cookie: me.cookie }),
+      await call(env, '/sync/history?limit=5', { cookie: me.cookie }),
+    ]) {
+      expect(res.status).toBe(410);
+      expect(res.headers.get('Cache-Control')).toMatch(/\bno-store\b/);
+      expect(await res.json()).toEqual({ error: 'Gone' });
+    }
+
     expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots')).toBe(0);
-    expect(await env.KV_CACHE.get(`user:${free.id}:latest`)).toBeNull();
-  });
-
-  it('a Pro account with nothing synced reads data:null', async () => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-empty@example.com');
-    pro(env, me);
-    expect(await (await download(env, me)).json()).toMatchObject({ success: true, data: null });
-  });
-
-  it('round-trips a snapshot: written to D1 and KV, read back from cache then from the database', async () => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-roundtrip@example.com');
-    pro(env, me);
-    const payload = { sessions: [{ tool: 'box-breathing', seconds: 240 }], settings: { theme: 'dark' } };
-    const up = await upload(env, me, { data: payload, device_id: 'phone-1', base_revision: null });
-    expect(up.status).toBe(200);
-    const meta = await up.json();
-    expect(meta).toMatchObject({ success: true });
-    expect(meta.revision_id).toBeTruthy();
-    expect(row(env, 'SELECT user_id, revision_id, snapshot_data FROM user_data_snapshots')).toEqual({
-      user_id: me.id, revision_id: meta.revision_id, snapshot_data: JSON.stringify(payload),
-    });
-
-    const cached = await (await download(env, me)).json();
-    expect(cached).toMatchObject({ success: true, source: 'cache', data: payload, revision_id: meta.revision_id });
-    await env.KV_CACHE.delete(`user:${me.id}:latest`);
-    const fromDb = await (await download(env, me)).json();
-    expect(fromDb).toMatchObject({ success: true, source: 'database', data: payload, revision_id: meta.revision_id });
-  });
-
-  it('refuses a stale base_revision with 409 and writes nothing new', async () => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-stale@example.com');
-    pro(env, me);
-    const first = await (await upload(env, me, { data: { v: 1 }, base_revision: null })).json();
-    const stale = await upload(env, me, { data: { v: 2 }, base_revision: null });
-    expect(stale.status).toBe(409);
-    expect(await stale.json()).toMatchObject({ code: 'stale_revision', current_revision: first.revision_id });
-    expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots WHERE user_id = ?', me.id)).toBe(1);
-
-    const next = await upload(env, me, { data: { v: 2 }, base_revision: first.revision_id });
-    expect(next.status).toBe(200);
-    expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots WHERE user_id = ?', me.id)).toBe(2);
-  });
-
-  it('replays an Idempotency-Key instead of writing a second snapshot', async () => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-idem@example.com');
-    pro(env, me);
-    const a = await upload(env, me, { data: { v: 1 } }, { 'Idempotency-Key': 'key-1' });
-    const b = await upload(env, me, { data: { v: 1 } }, { 'Idempotency-Key': 'key-1' });
-    expect(a.status).toBe(200);
-    expect(b.status).toBe(200);
-    expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots')).toBe(1);
-  });
-
-  it.each([
-    ['malformed JSON', 'not json'],
-    ['an array', '[1,2,3]'],
-    ['an empty object', '{}'],
-    ['an unsafe __proto__ key', '{"data":{"__proto__":{"admin":true}}}'],
-    ['a device_id that is not a string', '{"data":{"a":1},"device_id":7}'],
-  ])('rejects %s with 400 and stores nothing', async (_n, raw) => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-bad@example.com');
-    pro(env, me);
-    const res = await upload(env, me, raw, { 'Content-Type': 'application/json' });
-    expect(res.status).toBe(400);
-    expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots')).toBe(0);
+    expect(count(env, 'SELECT COUNT(*) AS n FROM devices')).toBe(0);
     expect(await env.KV_CACHE.get(`user:${me.id}:latest`)).toBeNull();
-  });
-
-  it('refuses an over-limit payload with 413 and stores nothing', async () => {
-    const env = makeEnv();
-    const me = await register(env, 'pro-big@example.com');
-    pro(env, me);
-    const res = await upload(env, me, JSON.stringify({ data: { blob: 'x'.repeat(1024 * 1024 + 10) } }), { 'Content-Type': 'application/json' });
-    expect(res.status).toBe(413);
-    expect(count(env, 'SELECT COUNT(*) AS n FROM user_data_snapshots')).toBe(0);
-  });
-
-  it('never serves one account\'s snapshot to another, from cache or database', async () => {
-    const env = makeEnv();
-    const a = await register(env, 'iso-a@example.com');
-    const b = await register(env, 'iso-b@example.com');
-    pro(env, a); pro(env, b);
-    await upload(env, a, { data: { secret: 'a-only' }, base_revision: null });
-    const seenByB = await (await download(env, b)).json();
-    expect(seenByB.data).toBeNull();
-    expect(JSON.stringify(seenByB)).not.toContain('a-only');
-    await env.KV_CACHE.delete(`user:${a.id}:latest`);
-    expect(JSON.stringify(await (await download(env, b)).json())).not.toContain('a-only');
   });
 });
 
@@ -188,67 +100,7 @@ suite('/sync/events (real D1)', () => {
   });
 });
 
-suite('/sync/devices + /sync/history (real D1)', () => {
-  const reg = (env, user, body) => call(env, '/sync/devices', { method: 'POST', cookie: user?.cookie, body });
-  const list = (env, user) => call(env, '/sync/devices', { cookie: user?.cookie });
-  const history = (env, user, q = '') => call(env, `/sync/history${q}`, { cookie: user?.cookie });
 
-  it('is 401 without a session and with a forged one on all three', async () => {
-    const env = makeEnv();
-    for (const who of [null, FORGED]) {
-      expect((await reg(env, who, { id: 'd1' })).status).toBe(401);
-      expect((await list(env, who)).status).toBe(401);
-      expect((await history(env, who)).status).toBe(401);
-    }
-    expect(count(env, 'SELECT COUNT(*) AS n FROM devices')).toBe(0);
-  });
-
-  it('registers a device for the caller, lists only the caller\'s devices, and re-registering is one row', async () => {
-    const env = makeEnv();
-    const a = await register(env, 'dev-a@example.com');
-    const b = await register(env, 'dev-b@example.com');
-    const res = await reg(env, a, { id: 'laptop-1', name: 'Work laptop' });
-    expect(res.status).toBe(200);
-    expect((await res.json()).device).toMatchObject({ device_id: 'laptop-1', device_name: 'Work laptop' });
-    await reg(env, a, { id: 'laptop-1', name: 'Work laptop' });
-    await reg(env, b, { id: 'phone-b', name: 'B phone' });
-
-    expect(rows(env, 'SELECT device_id, user_id FROM devices ORDER BY device_id')).toEqual([
-      { device_id: 'laptop-1', user_id: a.id }, { device_id: 'phone-b', user_id: b.id },
-    ]);
-    expect((await (await list(env, a)).json()).devices.map((d) => d.device_id)).toEqual(['laptop-1']);
-    expect((await (await list(env, b)).json()).devices.map((d) => d.device_id)).toEqual(['phone-b']);
-  });
-
-  it('AUTHZ: registering another account\'s device_id does not steal or expose that device', async () => {
-    const env = makeEnv();
-    const a = await register(env, 'steal-a@example.com');
-    const b = await register(env, 'steal-b@example.com');
-    await reg(env, a, { id: 'a-device', name: 'A laptop' });
-    env.DB.sqlite.prepare("UPDATE devices SET last_activity = '2020-01-01 00:00:00' WHERE device_id = 'a-device'").run();
-    await reg(env, b, { id: 'a-device', name: 'B renamed it' });
-    // B's replay must not even touch A's last_activity (it would look like A was just active)
-    expect(row(env, "SELECT last_activity FROM devices WHERE device_id = 'a-device'")).toEqual({ last_activity: '2020-01-01 00:00:00' });
-    expect(row(env, "SELECT user_id, device_name FROM devices WHERE device_id = 'a-device'")).toEqual({ user_id: a.id, device_name: 'A laptop' });
-    expect((await (await list(env, b)).json()).devices).toEqual([]);
-  });
-
-  it('history lists only the caller\'s snapshots (ids, sizes and revisions, never the data), newest first, honouring limit', async () => {
-    const env = makeEnv();
-    const a = await register(env, 'hist-a@example.com');
-    const b = await register(env, 'hist-b@example.com');
-    const ins = env.DB.sqlite.prepare("INSERT INTO user_data_snapshots (user_id, snapshot_data, size_bytes, revision_id, created_at) VALUES (?, ?, ?, ?, ?)");
-    ins.run(a.id, '{"secret":"a1"}', 15, 'rev-a1', '2026-10-01 10:00:00');
-    ins.run(a.id, '{"secret":"a2"}', 15, 'rev-a2', '2026-10-02 10:00:00');
-    ins.run(b.id, '{"secret":"b1"}', 15, 'rev-b1', '2026-10-03 10:00:00');
-
-    const mine = await (await history(env, a)).json();
-    expect(mine.history.map((h) => h.revision_id)).toEqual(['rev-a2', 'rev-a1']);
-    expect(JSON.stringify(mine)).not.toMatch(/secret|rev-b1/);
-    expect((await (await history(env, a, '?limit=1')).json()).history.map((h) => h.revision_id)).toEqual(['rev-a2']);
-    expect((await (await history(env, b)).json()).history.map((h) => h.revision_id)).toEqual(['rev-b1']);
-  });
-});
 
 suite('GET /api/commitments/:id (real D1)', () => {
   async function withWord() {

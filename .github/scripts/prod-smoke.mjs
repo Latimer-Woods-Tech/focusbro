@@ -112,6 +112,7 @@ function validateHtmlDocument(html, routeLabel, failures) {
  * @param {object} [options]
  * @param {string} [options.baseUrl]
  * @param {string} [options.expectSha]
+ * @param {string} [options.healthToken]
  * @param {typeof fetch} [options.fetchImpl]
  * @param {Record<string, string | undefined>} [options.env]
  * @param {number} [options.paceMs]
@@ -131,6 +132,7 @@ export async function runProdSmoke(options = {}) {
 
   const baseUrl = String(options.baseUrl || env.PROD_SMOKE_URL || 'https://focusbro.net').replace(/\/+$/, '');
   const expectSha = String(options.expectSha ?? env.EXPECT_BUILD_SHA ?? '').trim();
+  const healthToken = String(options.healthToken ?? env.HEALTH_DETAIL_TOKEN ?? '').trim();
   const paceMs = Number.isFinite(options.paceMs) && options.paceMs > 0 ? options.paceMs : 0;
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
@@ -140,7 +142,7 @@ export async function runProdSmoke(options = {}) {
   let checks = 0;
   let buildSha = null;
 
-  async function get(path, accept = '*/*') {
+  async function get(path, accept = '*/*', extraHeaders = undefined) {
     if (checks > 0 && paceMs > 0) await sleep(paceMs);
     checks += 1;
     try {
@@ -152,6 +154,7 @@ export async function runProdSmoke(options = {}) {
           Accept: accept,
           'Cache-Control': 'no-cache',
           'User-Agent': 'focusbro-prod-smoke/1.0',
+          ...extraHeaders,
         },
       });
       return { response, error: null };
@@ -162,42 +165,60 @@ export async function runProdSmoke(options = {}) {
 
   // 1. GET /health (ALWAYS executed — PROD_SMOKE_OFF=1 never silences cron/health alarms)
   {
-    const { response, error } = await get('/health', 'application/json');
+    const healthHeaders = healthToken ? { Authorization: `Bearer ${healthToken}` } : undefined;
+    const { response, error } = await get('/health', 'application/json', healthHeaders);
     if (error || !response) {
       failures.push(`GET /health: fetch failed (${error || 'no response'})`);
-    } else if (response.status !== 200) {
-      failures.push(`GET /health: expected HTTP 200, got ${response.status}`);
     } else {
+      if (response.status !== 200) {
+        failures.push(`GET /health: expected HTTP 200, got ${response.status}`);
+      }
       const body = await response.json().catch(() => null);
       if (!body || typeof body !== 'object') {
-        failures.push('GET /health: invalid JSON payload');
+        if (response.status === 200) {
+          failures.push('GET /health: invalid JSON payload');
+        }
       } else {
         buildSha = typeof body.build_sha === 'string' ? body.build_sha : null;
         if (body.status !== 'ok') {
           failures.push(`GET /health: expected status === "ok", got ${JSON.stringify(body.status)}`);
         }
-        if (body.schema_in_step !== true) {
-          failures.push(`GET /health: expected schema_in_step === true, got ${JSON.stringify(body.schema_in_step)}`);
+        if (Object.prototype.hasOwnProperty.call(body, 'ok') && body.ok !== true) {
+          failures.push(`GET /health: expected ok === true, got ${JSON.stringify(body.ok)}`);
         }
-        if (!body.cron || typeof body.cron !== 'object') {
-          failures.push('GET /health: missing cron telemetry block');
-        } else {
-          const summaryJson = JSON.stringify(body.cron.last_summary ?? null);
-          if (body.cron.stale === true) {
+
+        const hasDetailFields = (
+          Object.prototype.hasOwnProperty.call(body, 'schema_in_step')
+          || Object.prototype.hasOwnProperty.call(body, 'cron')
+          || Object.prototype.hasOwnProperty.call(body, 'build_sha')
+          || Object.prototype.hasOwnProperty.call(body, 'schema_version')
+        );
+        const requireDetail = Boolean(healthToken) || Boolean(expectSha) || hasDetailFields;
+
+        if (requireDetail) {
+          if (body.schema_in_step !== true) {
+            failures.push(`GET /health: expected schema_in_step === true, got ${JSON.stringify(body.schema_in_step)}`);
+          }
+          if (!body.cron || typeof body.cron !== 'object') {
+            failures.push('GET /health: missing cron telemetry block');
+          } else {
+            const summaryJson = JSON.stringify(body.cron.last_summary ?? null);
+            if (body.cron.stale === true) {
+              failures.push(
+                `GET /health: delivery cron is stale (last_tick=${body.cron.last_tick ?? 'none'}, age_s=${body.cron.age_seconds ?? 'unknown'}, threshold_s=${body.cron.threshold_seconds ?? 'unknown'}, last_summary=${summaryJson})`,
+              );
+            }
+            if (body.cron.delivery_degraded === true) {
+              failures.push(
+                `GET /health: delivery cron is degraded (fail_streak=${body.cron.fail_streak ?? 'unknown'}, threshold=${body.cron.degraded_streak_threshold ?? 'unknown'}, last_summary=${summaryJson})`,
+              );
+            }
+          }
+          if (expectSha && body.build_sha !== expectSha) {
             failures.push(
-              `GET /health: delivery cron is stale (last_tick=${body.cron.last_tick ?? 'none'}, age_s=${body.cron.age_seconds ?? 'unknown'}, threshold_s=${body.cron.threshold_seconds ?? 'unknown'}, last_summary=${summaryJson})`,
+              `GET /health: build_sha mismatch (expected ${JSON.stringify(expectSha)}, got ${JSON.stringify(body.build_sha)})`,
             );
           }
-          if (body.cron.delivery_degraded === true) {
-            failures.push(
-              `GET /health: delivery cron is degraded (fail_streak=${body.cron.fail_streak ?? 'unknown'}, threshold=${body.cron.degraded_streak_threshold ?? 'unknown'}, last_summary=${summaryJson})`,
-            );
-          }
-        }
-        if (expectSha && body.build_sha !== expectSha) {
-          failures.push(
-            `GET /health: build_sha mismatch (expected ${JSON.stringify(expectSha)}, got ${JSON.stringify(body.build_sha)})`,
-          );
         }
       }
     }

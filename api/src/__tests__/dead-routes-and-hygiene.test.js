@@ -1,25 +1,25 @@
 /**
- * FocusBro — Dead-route retirement, dependency hygiene, and email processor truth
- * (#470, #471(d), #471(e)).
+ * FocusBro — Contact reply expectation, dead-route retirement, dead-script
+ * removal, dependency hygiene, and email processor truth (#464, #470, #471(d), #471(e)).
  *
  * Law 1 guarantees:
- *   1. Live shell (`public/index.html`, `api/src/html.js`) and `create-html-module.js`
- *      never call `/api/gallery` (proof-of-rejection helper fails if re-introduced).
- *   2. `GET /api/gallery` returns `410` Gone with zero KV or external Pexels/Unsplash
- *      `fetch` calls across rapid unauthenticated bursts.
- *   3. `api/package.json` declares no unused `hono` dependency and `api/src/` has zero
- *      `hono` imports.
- *   4. Transactional account email (`api/src/account-recovery.js`) uses Resend only —
- *      never SendGrid — matching `api/src/privacy.js`, `public/privacy.html`, and the
- *      in-app `#privacyContent` modal 100%.
+ *   1. `/contact`, `/contact.html`, and `public/contact.html` state `support@focusbro.net`
+ *      alongside the 2-business-day reply commitment and pass `scanDesignLaw`.
+ *   2. Live web/client surfaces never call retired routes (`/api/gallery`, `/sync/data`,
+ *      `/sync/devices`, `/sync/history`, `/privacy/delete`), while `/sync/events` stays live.
+ *   3. Retired endpoints return `410` Gone with zero KV, D1, or third-party `fetch` calls.
+ *   4. Historical one-off scripts and unserved view assembly modules are removed.
+ *   5. `api/package.json` declares no unused `hono` dependency and `api/src/` has zero `hono` imports.
+ *   6. Transactional account email uses Resend only, matching all Privacy Policy surfaces.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import servedHtml from '../html.js';
 import { sendEmailVerificationEmail, sendPasswordResetEmail } from '../account-recovery.js';
+import { scanDesignLaw } from '../design-law.js';
 import { privacyPolicyBody } from '../privacy.js';
 
 const ROOT_DIR = fileURLToPath(new URL('../../../', import.meta.url));
@@ -36,11 +36,42 @@ function collectJsFiles(dir) {
   return out;
 }
 
+export const RETIRED_HTTP_ROUTES = Object.freeze([
+  { path: '/api/gallery', pattern: /\/api\/gallery\b/, methods: ['GET'] },
+  { path: '/sync/data', pattern: /\/sync\/data\b/, methods: ['GET', 'POST'] },
+  { path: '/sync/devices', pattern: /\/sync\/devices\b/, methods: ['GET', 'POST'] },
+  { path: '/sync/history', pattern: /\/sync\/history\b/, methods: ['GET'] },
+  { path: '/privacy/delete', pattern: /\/privacy\/delete\b/, methods: ['POST'] },
+]);
+
 export function findRetiredRouteCallers(sourceText) {
   const s = String(sourceText ?? '');
   const matches = [];
-  if (/\/api\/gallery\b/.test(s)) matches.push('/api/gallery');
+  for (const route of RETIRED_HTTP_ROUTES) {
+    if (route.pattern.test(s)) matches.push(route.path);
+  }
   return matches;
+}
+
+export function validateContactReplyWindow(html) {
+  const s = String(html ?? '');
+  const errors = [];
+  if (!/mailto:support@focusbro\.net/i.test(s) || !/>support@focusbro\.net</i.test(s)) {
+    errors.push('missing mailto:support@focusbro.net link');
+  }
+  if (!/We read every message and reply within (?:2|two) business days\./.test(s)) {
+    errors.push('missing reply-window commitment next to support@focusbro.net');
+  }
+  const plain = s
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  for (const v of scanDesignLaw(plain, { allowAdhd: false })) {
+    errors.push(`design-law violation (${v.kind}): ${v.pattern}`);
+  }
+  return errors;
 }
 
 const stmt = {
@@ -66,20 +97,75 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('#470 + #471(d) — /api/gallery retirement and zero third-party fan-out', () => {
-  it('public/index.html, served api/src/html.js, and create-html-module.js never call /api/gallery', () => {
-    const publicHtml = readFileSync(join(ROOT_DIR, 'public/index.html'), 'utf8');
-    const buildScript = readFileSync(join(ROOT_DIR, 'create-html-module.js'), 'utf8');
+describe('#464 — /contact reply-time commitment and Design Law compliance', () => {
+  it('GET /contact, GET /contact.html, and public/contact.html are in parity with calm 2-business-day reply copy', async () => {
+    const publicContact = readFileSync(join(ROOT_DIR, 'public/contact.html'), 'utf8');
+    const env = makeEnv();
+    const resShort = await worker.fetch(new Request('https://focusbro.net/contact'), env, { waitUntil() {} });
+    const resHtml = await worker.fetch(new Request('https://focusbro.net/contact.html'), env, { waitUntil() {} });
 
-    expect(findRetiredRouteCallers(publicHtml)).toEqual([]);
-    expect(findRetiredRouteCallers(servedHtml)).toEqual([]);
-    expect(findRetiredRouteCallers(buildScript)).toEqual([]);
+    expect(resShort.status).toBe(200);
+    expect(resHtml.status).toBe(200);
+    const shortBody = await resShort.text();
+    const htmlBody = await resHtml.text();
+
+    expect(shortBody.trim()).toBe(publicContact.trim());
+    expect(htmlBody.trim()).toBe(publicContact.trim());
+
+    for (const [label, surface] of [
+      ['public/contact.html', publicContact],
+      ['GET /contact', shortBody],
+      ['GET /contact.html', htmlBody],
+    ]) {
+      expect(validateContactReplyWindow(surface), label).toEqual([]);
+    }
   });
 
-  it('Law 1 proof-of-rejection: findRetiredRouteCallers fails if /api/gallery is called from shell code', () => {
-    expect(findRetiredRouteCallers("const r = await fetch('/api/gallery?seed=1&category=focus');")).toEqual([
-      '/api/gallery',
-    ]);
+  it('Law 1 proof-of-rejection: validateContactReplyWindow fails if support email, reply window, or Design Law regresses', () => {
+    const valid = '<p><a href="mailto:support@focusbro.net">support@focusbro.net</a>. We read every message and reply within 2 business days.</p>';
+    expect(validateContactReplyWindow(valid)).toEqual([]);
+    expect(validateContactReplyWindow('<p>Email us anytime.</p>')).toContain('missing mailto:support@focusbro.net link');
+    expect(
+      validateContactReplyWindow('<p><a href="mailto:support@focusbro.net">support@focusbro.net</a></p>'),
+    ).toContain('missing reply-window commitment next to support@focusbro.net');
+    expect(
+      validateContactReplyWindow(`${valid}<p>Powered by AI therapy.</p>`).some((e) => e.includes('design-law violation')),
+    ).toBe(true);
+  });
+});
+
+describe('#470 + #471(d) — retired HTTP routes, shell caller proof, and dead script removal', () => {
+  it('live shell and client surfaces never call retired routes, while keeping /sync/events allowed', () => {
+    const liveClientFiles = [
+      'public/index.html',
+      'public/sw.js',
+      'create-html-module.js',
+      'api/src/me.js',
+      'api/src/coach.js',
+      'api/src/pro.js',
+      'api/src/report.js',
+      'api/src/account-delete.js',
+      'api/src/native-bridge.js',
+    ];
+
+    for (const rel of liveClientFiles) {
+      const content = readFileSync(join(ROOT_DIR, rel), 'utf8');
+      expect(findRetiredRouteCallers(content), rel).toEqual([]);
+    }
+    expect(findRetiredRouteCallers(servedHtml)).toEqual([]);
+    expect(findRetiredRouteCallers("fetch('/sync/events', { method: 'POST' });")).toEqual([]);
+  });
+
+  it('Law 1 proof-of-rejection: findRetiredRouteCallers fails if any retired route is called from shell code', () => {
+    expect(
+      findRetiredRouteCallers([
+        "fetch('/api/gallery?seed=1');",
+        "fetch('/sync/data');",
+        "fetch('/sync/devices');",
+        "fetch('/sync/history?limit=10');",
+        "fetch('/privacy/delete', { method: 'POST' });",
+      ].join('\n')),
+    ).toEqual(['/api/gallery', '/sync/data', '/sync/devices', '/sync/history', '/privacy/delete']);
   });
 
   it('GET /api/gallery returns 410 Gone and performs zero external fetch or KV calls under 15 rapid requests', async () => {
@@ -101,6 +187,56 @@ describe('#470 + #471(d) — /api/gallery retirement and zero third-party fan-ou
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(env.KV_CACHE.get).not.toHaveBeenCalled();
     expect(env.KV_CACHE.put).not.toHaveBeenCalled();
+  });
+
+  it('retired /sync/data, /sync/devices, /sync/history, and POST /privacy/delete return 410 Gone with zero D1 or KV access', async () => {
+    const dbPrepare = vi.fn(() => {
+      throw new Error('Retired route must not touch D1');
+    });
+    const env = {
+      ...makeEnv(),
+      DB: { prepare: dbPrepare },
+    };
+
+    for (const route of RETIRED_HTTP_ROUTES.filter((r) => r.path !== '/api/gallery')) {
+      for (const method of route.methods) {
+        const res = await worker.fetch(
+          new Request(`https://focusbro.net${route.path}`, {
+            method,
+            headers: {
+              Origin: 'https://focusbro.net',
+              ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+            },
+            body: method === 'POST' ? JSON.stringify({ data: { a: 1 } }) : undefined,
+          }),
+          env,
+          { waitUntil() {} },
+        );
+        expect(res.status, `${method} ${route.path}`).toBe(410);
+        expect(res.headers.get('Cache-Control'), `${method} ${route.path}`).toMatch(/\bno-store\b/);
+        expect(await res.json()).toEqual({ error: 'Gone' });
+      }
+    }
+
+    expect(dbPrepare).not.toHaveBeenCalled();
+    expect(env.KV_CACHE.get).not.toHaveBeenCalled();
+    expect(env.KV_CACHE.put).not.toHaveBeenCalled();
+  });
+
+  it('unreferenced legacy scripts and unmounted view modules stay removed while billing.js stays preserved', () => {
+    const removedPaths = [
+      'build-complete-html.js',
+      'test-cloudflare-token.sh',
+      'scripts/auto_fix_issues.js',
+      'scripts/fix-init-gallery.js',
+      'scripts/fix-silent-catches.js',
+      'public/components/views',
+      'public/js',
+    ];
+    for (const rel of removedPaths) {
+      expect(existsSync(join(ROOT_DIR, rel)), rel).toBe(false);
+    }
+    expect(existsSync(join(ROOT_DIR, 'api/src/billing.js'))).toBe(true);
   });
 });
 

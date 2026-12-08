@@ -62,7 +62,7 @@ npx wrangler d1 migrations apply focusbro-db --local --persist-to "$STATE_DIR" -
 - Routing is implemented with `itty-router` in `api/src/index.js`.
 - Persistence uses Cloudflare D1 (`env.DB`) and Cloudflare KV (`env.KV_CACHE`).
 - User-facing copy across consumer and coach surfaces is validated by `scanDesignLaw` in `api/src/design-law.js`.
-- `npm run build:html` generates `api/src/html.js` from `public/index.html` and `api/src/sw-source.js` from `public/sw.js` (`build-complete-html.js` and `public/components/views/*.js` are historical one-time assembly files).
+- `npm run build:html` generates `api/src/html.js` from `public/index.html` and `api/src/sw-source.js` from `public/sw.js`.
 - Session tokens use HS256 JWTs signed via Web Crypto HMAC-SHA256.
 - Stripe webhook routes verify request signatures prior to handling payloads.
 - D1 schema migrations live in `migrations/` (`schema.sql` parity is tested by `api/src/__tests__/schema-parity.test.js`).
