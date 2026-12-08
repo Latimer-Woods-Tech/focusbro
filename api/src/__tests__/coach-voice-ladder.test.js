@@ -31,7 +31,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { runEscalations, runReturnNudges } from '../checkins-cron.js';
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 const GRANTED = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' };
 
 // Copy markers (from accountability.js escalationCopy / returnNudgeCopy).
@@ -81,6 +81,7 @@ function coachedSetup({ voice_persona = 'calm_ally', script = 'Hey, itâ€™s Sam â
 function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach = {} } = {}) {
   const resolveCoach = makeResolveCoach(coach);
   return {
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -107,6 +108,7 @@ function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach 
 function makeReturnDB({ candidates = [], pref = { persona: 'ally', timezone: 'UTC' }, phone = '+15550002222', textConsent = GRANTED, coach = {} } = {}) {
   const resolveCoach = makeResolveCoach(coach);
   return {
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       let params = [];
       const stmt = {

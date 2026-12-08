@@ -37,7 +37,7 @@ function makeEnv() {
   return {
     DB, KV_CACHE: makeKV(), BUILD_SHA: 'abc1234',
     JWT_SECRET: 'test-secret-that-is-long-enough-for-hs256-0123456789',
-    TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test',
+    TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'test',
   };
 }
 function req(method, path, { cookie, body } = {}) {

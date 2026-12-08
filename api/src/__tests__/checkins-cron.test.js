@@ -24,6 +24,7 @@ function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { statu
   const db = {
     runs,
     prepared,
+    async batch(stmts) { const out = []; for (const st of stmts) { const r = st && st.run ? await st.run() : null; out.push(r && r.meta ? r : { success: true, ...(r || {}), meta: { changes: 1 } }); } return out; },
     prepare(sql) {
       prepared.push(sql);
       let params = [];
@@ -51,7 +52,7 @@ function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { statu
 }
 
 const VAPID_ENV = { VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv' };
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 
 const pushRow = (over = {}) => ({
   checkin_id: 'ci1', commitment_id: 'cm1', user_id: 'u1', channel: 'push',

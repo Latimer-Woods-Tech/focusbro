@@ -27,7 +27,7 @@ import { scanDesignLaw } from '../design-law.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
 
 const realSuite = DatabaseSync ? describe : describe.skip;
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111' };
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
 const DAYTIME = '2026-07-06T16:00:00.000Z'; // 16:00 UTC — inside the unscheduled-daytime window
 const telnyxCalls = (spy) => spy.mock.calls.filter(([u]) => String(u).includes('telnyx.com'));
 
