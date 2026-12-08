@@ -1332,6 +1332,7 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:end(?:ing)? my|tak(?:e|ing) my(?: own)?)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support|back|seriously|into my own hands|one day at a time|forward|in a new direction)\b/g,
   /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
   /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|recovery|literacy|intervention|training|workshop|course|class|certification|seminar|study|research|literature|article|book|paper|essay|podcast|documentary|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king|rates?|statistics|data|trends?|history)\b/g,
+  /\b(?:article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|seminar|report|study|research|literature|documentary)\s+(?:about|on|into|regarding)\s+(?:suicide|suicidal(?:\s+ideation|\s+behavior)?|self\s?harm(?:ing)?)\b/g,
   /\bkill(?:ing|ed)? myself\s+(?:laughing|working|at the gym|exercising|trying|over|for)\b/g,
   /\b(?:hurt(?:ing)?|harm(?:ing)?) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
   /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
@@ -1341,8 +1342,6 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\bend(?:ing)?\s+it\s+all\s+(?:on\s+a\s+(?:good|high|positive|happy|strong|sweet|calm|light)\s+note|with\s+(?:dessert|music|stretching|tea))\b/g,
   /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|son|daughter|partner|spouse|wife|husband|coworker|colleague|neighbor|client|patient|student|teen|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:is|are|was|were|has|have|had|might\s+be|may\s+be)?\s*(?:want(?:s|ing)?\s+to\s+die|wanna\s+die|feeling\s+suicidal|suicidal|self\s?harm(?:ing)?|(?:having\s+)?thoughts?\s+(?:about|of)\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide)\b/g,
 ]);
-
-const DISTRESS_META_TASK_PREFIX = /^(?:to\s+)?(?:read|reading|research|researching|study|studying|write|writing|draft|drafting|edit|editing|review|reviewing|teach|teaching|attend|attending|watch|watching|listen|listening|summarize|outline|annotate|cite|grade|present|presenting)\b.*\b(?:about|on|why|how|into|regarding|article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|report|policy|protocol|recovery|prevention|rates?|statistics|people|patients|clients|students|teens|youth)\b/;
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on\b/,
@@ -1383,7 +1382,6 @@ export function isDistressSignalingWord(title) {
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
     if (!norm) continue;
-    if (DISTRESS_META_TASK_PREFIX.test(norm)) continue;
     for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
       norm = norm.replace(ex, ' ');
     }
