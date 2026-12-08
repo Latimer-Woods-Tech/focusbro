@@ -478,6 +478,95 @@ export function mePageFootnoteCopy() {
     'words you keep, never the ones you don’t.';
 }
 
+/** FB-MR1 §5.5 Block 2 — exact signed Morning routine heading (native-only on /me/). */
+export function morningRoutineHeadingCopy() {
+  return 'Morning routine';
+}
+
+/** FB-MR1 §5.5 Block 2 — exact signed Morning routine subcopy (native-only on /me/). */
+export function morningRoutineSubcopy() {
+  return 'Pick your wake-up time and 1 to 3 quick steps to start your day on your terms. Nothing is locked — you can skip any morning or turn it off anytime.';
+}
+
+/** FB-MR1 §5.5 Block 2 — exact signed today-list unlock hint (native-only on /me/). */
+export function morningRoutineTodayListHintCopy() {
+  return 'Add one thing to today\u2019s list to finish this step.';
+}
+
+/** Calm confirmation shown when native acknowledges setRoutine with updated status. */
+export function morningRoutineSavedCopy() {
+  return 'Saved — your morning routine is set on this phone.';
+}
+
+/** Label for the wake-up time input on the native Morning routine card. */
+export function morningRoutineTimeLabelCopy() {
+  return 'Wake-up time';
+}
+
+/** Checkbox label for including the today-list step in the morning routine. */
+export function morningRoutineTodayListLabelCopy() {
+  return 'Include today\u2019s list step';
+}
+
+/** Label for optional custom manual steps (1..2) on the native Morning routine card. */
+export function morningRoutineManualStepLabelCopy(slot = 1) {
+  return slot === 2 ? 'Optional step 2' : 'Optional step 1';
+}
+
+/** Submit button label on the native Morning routine card. */
+export function morningRoutineSaveButtonCopy() {
+  return 'Save morning routine';
+}
+
+/** Format HH:MM zero-padded wake-up time (defaults to 07:30). */
+export function formatWakeTime(hour, minute) {
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return '07:30';
+  }
+  const hh = hour < 10 ? `0${hour}` : String(hour);
+  const mm = minute < 10 ? `0${minute}` : String(minute);
+  return `${hh}:${mm}`;
+}
+
+/** Calm, non-shaming status summary for the native Morning routine card. */
+export function formatMorningRoutineStatus(status) {
+  if (!status || !status.on) {
+    return 'Off right now — save a routine whenever you want one.';
+  }
+  const hm = formatWakeTime(status.hour, status.minute);
+  if (status.skipped) {
+    return `Set for ${hm} · skipped for today`;
+  }
+  const steps = Array.isArray(status.steps) ? status.steps : [];
+  const total = steps.length;
+  let done = 0;
+  for (let i = 0; i < total; i++) {
+    if (steps[i] && steps[i].done) done += 1;
+  }
+  if (total > 0 && done === total) {
+    return `On · wake-up at ${hm} · today\u2019s steps done`;
+  }
+  if (done > 0 && total > 0) {
+    return `On · wake-up at ${hm} · ${done} of ${total} done today`;
+  }
+  return `On · wake-up at ${hm}`;
+}
+
+/** Optional disclosure summary for adding a 2nd or 3rd word in one go (never forced). */
+export function optionalMoreWordsSummaryCopy() {
+  return 'Add a second or third word for today (optional)';
+}
+
+/** Label for optional 2nd / 3rd quick commitment slots. */
+export function optionalWordSlotLabelCopy(slot = 2) {
+  return slot === 3 ? 'Third word (optional)' : 'Second word (optional)';
+}
+
+/** Calm prompt when submitting Give your word with no non-empty title. */
+export function emptyWordTitlePromptCopy() {
+  return 'What will you do? Pick at least one thing.';
+}
+
 /**
  * Every consumer-page string the design-LAW test scans. Kept in one place so a
  * new label can never slip onto the page without the banned-word gate seeing it.
@@ -589,6 +678,24 @@ export function meCopySurface() {
     keepingSinceCopy({ firstKeptISO: '2025-11-20T09:00:00Z', count: 120, nowISO: '2026-08-17T12:00:00Z', timezone: 'UTC', persona: 'ally' }),
     latestKeptNoteLabelCopy(),
     mePageFootnoteCopy(),
+    morningRoutineHeadingCopy(),
+    morningRoutineSubcopy(),
+    morningRoutineTodayListHintCopy(),
+    morningRoutineSavedCopy(),
+    morningRoutineTimeLabelCopy(),
+    morningRoutineTodayListLabelCopy(),
+    morningRoutineManualStepLabelCopy(1),
+    morningRoutineManualStepLabelCopy(2),
+    morningRoutineSaveButtonCopy(),
+    formatMorningRoutineStatus({ on: false }),
+    formatMorningRoutineStatus({ on: true, hour: 7, minute: 30, skipped: true, steps: [{ kind: 'today-list', done: false }] }),
+    formatMorningRoutineStatus({ on: true, hour: 7, minute: 30, skipped: false, steps: [{ kind: 'today-list', done: false }, { kind: 'manual', done: false }] }),
+    formatMorningRoutineStatus({ on: true, hour: 7, minute: 30, skipped: false, steps: [{ kind: 'today-list', done: true }, { kind: 'manual', done: false }] }),
+    formatMorningRoutineStatus({ on: true, hour: 7, minute: 30, skipped: false, steps: [{ kind: 'today-list', done: true }, { kind: 'manual', done: true }] }),
+    optionalMoreWordsSummaryCopy(),
+    optionalWordSlotLabelCopy(2),
+    optionalWordSlotLabelCopy(3),
+    emptyWordTitlePromptCopy(),
     ...COMMITMENT_STATUSES.map((s) => statusPresentation(s).label),
   ];
 }
@@ -671,12 +778,53 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     <div class="streakrecord hidden" id="streakRecord"></div>
   </div>
 
+  <div class="card hidden" id="morningRoutineCard" hidden>
+    <div class="commit">
+      <h2>${morningRoutineHeadingCopy()}</h2>
+      <span class="pill active" id="mrStatus"></span>
+    </div>
+    <p class="muted">${morningRoutineSubcopy()}</p>
+    <form id="mrForm">
+      <div class="row">
+        <div>
+          <label for="mrTime">${morningRoutineTimeLabelCopy()}</label>
+          <input id="mrTime" type="time" value="07:30" required />
+        </div>
+      </div>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-top:10px; width:100%;">
+        <input id="mrTodayList" type="checkbox" checked style="width:auto; margin-top:3px;" />
+        <span>${morningRoutineTodayListLabelCopy()}</span>
+      </label>
+      <p class="muted" id="mrTodayHint" style="margin:4px 0 8px; width:100%;">${morningRoutineTodayListHintCopy()}</p>
+      <div class="row" style="width:100%;">
+        <div>
+          <label for="mrManual1">${morningRoutineManualStepLabelCopy(1)}</label>
+          <input id="mrManual1" type="text" maxlength="60" placeholder="Drink a glass of water" autocomplete="off" />
+        </div>
+        <div>
+          <label for="mrManual2">${morningRoutineManualStepLabelCopy(2)}</label>
+          <input id="mrManual2" type="text" maxlength="60" placeholder="Stretch for two minutes" autocomplete="off" />
+        </div>
+      </div>
+      <div class="actions"><button type="submit" id="mrSave">${morningRoutineSaveButtonCopy()}</button></div>
+    </form>
+    <p class="ok hidden" id="mrMsg" role="status"></p>
+    <p class="err hidden" id="mrErr" role="alert"></p>
+  </div>
+
   <div class="card">
     <h2>${giveWordHeadingCopy()}</h2>
     <p class="next-step hidden" id="carryNote">${carryOverNoteCopy()}</p>
     <form id="commitForm">
       <label for="title">What will you do?</label>
       <input id="title" type="text" placeholder="start the taxes" maxlength="200" required />
+      <details id="moreWords" style="width:100%; margin-top:4px;">
+        <summary class="muted" style="cursor:pointer;">${optionalMoreWordsSummaryCopy()}</summary>
+        <label for="title2">${optionalWordSlotLabelCopy(2)}</label>
+        <input id="title2" type="text" placeholder="drink a glass of water" maxlength="200" />
+        <label for="title3">${optionalWordSlotLabelCopy(3)}</label>
+        <input id="title3" type="text" placeholder="stretch for two minutes" maxlength="200" />
+      </details>
       <div class="row">
         <div>
           <label for="startAt">When?</label>
@@ -2243,6 +2391,62 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       .catch(function (e) { var n = el('signinErr'); n.textContent = e.message || 'Sign in failed'; show(n); });
   });
 
+  function collectWordEntries() {
+    var ids = ['title', 'title2', 'title3'], out = [];
+    for (var i = 0; i < ids.length; i++) {
+      var node = el(ids[i]);
+      var v = node && typeof node.value === 'string' ? node.value.trim() : '';
+      if (v) out.push({ id: ids[i], title: v });
+    }
+    return out;
+  }
+
+  function collectWordTitles() {
+    var entries = collectWordEntries(), out = [];
+    for (var i = 0; i < entries.length; i++) out.push(entries[i].title);
+    return out;
+  }
+
+  function pushFocusLockOp(entry) {
+    if (!window) return;
+    if (!Array.isArray(window.__focusLockOps)) window.__focusLockOps = [];
+    window.__focusLockOps.push(typeof entry === 'string' ? { op: entry, spec: null } : entry);
+  }
+
+  function shiftFocusLockOp() {
+    if (!window || !Array.isArray(window.__focusLockOps) || !window.__focusLockOps.length) return null;
+    var item = window.__focusLockOps.shift();
+    return typeof item === 'string' ? { op: item, spec: null } : item;
+  }
+
+  function hasPendingSetRoutine() {
+    if (!window || !Array.isArray(window.__focusLockOps)) return false;
+    for (var i = 0; i < window.__focusLockOps.length; i++) {
+      var item = window.__focusLockOps[i];
+      if (item === 'setRoutine' || (item && item.op === 'setRoutine')) return true;
+    }
+    return false;
+  }
+
+  function notifyMorningRoutineTicked(savedTitles, ok) {
+    if (!ok || !savedTitles || !savedTitles.length) return false;
+    var hasValid = false;
+    for (var i = 0; i < savedTitles.length; i++) {
+      if (typeof savedTitles[i] === 'string' && savedTitles[i].trim()) { hasValid = true; break; }
+    }
+    if (!hasValid) return false;
+    var bridge = window && window.focusLockNative;
+    if (!bridge || typeof bridge.postMessage !== 'function') return false;
+    try {
+      pushFocusLockOp('ticked');
+      bridge.postMessage(JSON.stringify({ op: 'ticked' }));
+      return true;
+    } catch (e) {
+      if (window && Array.isArray(window.__focusLockOps) && window.__focusLockOps.length) window.__focusLockOps.pop();
+      return false;
+    }
+  }
+
   // The word, given. Shared by the manual submit and the homepage-handoff auto-
   // complete (maybeAutoGiveWord) so both travel exactly ONE path — guest creation,
   // the POST, the warm confirmation, and the push ask never diverge. Returns a
@@ -2252,6 +2456,13 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
   function giveWord(opts) {
     var auto = !!(opts && opts.auto);
     hide(el('commitMsg')); hide(el('commitErr'));
+    var entries = collectWordEntries();
+    var titles = [];
+    for (var ti = 0; ti < entries.length; ti++) titles.push(entries[ti].title);
+    if (!entries.length) {
+      if (!auto) { var et = el('commitErr'); et.textContent = ${JSON.stringify(emptyWordTitlePromptCopy())}; show(et); }
+      return Promise.resolve();
+    }
     // The very first "when" now speaks the same warm language as the reschedule
     // and the text channel — a relative offset, a clock time, a weekday, and a
     // date all land here. The server runs the shared parseWhenReply; for a
@@ -2265,30 +2476,281 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var tz = 'UTC';
     try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (x) {}
     var repeat = el('repeat').value;
+    var persona = el('persona').value;
+    var channel = el('channel').value;
     var payload = {
-      title: el('title').value.trim(),
+      title: titles[0],
       when_text: whenText,
-      persona: el('persona').value,
-      channel: el('channel').value,
+      persona: persona,
+      channel: channel,
       recurrence: repeat,
       timezone: tz,
       attribution: ATTRIBUTION
     };
     return (ANONYMOUS ? startGuest() : Promise.resolve(null))
       .then(function () {
-        return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(payload) });
+        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false;
+        var chain = Promise.resolve();
+        for (var i = 0; i < entries.length; i++) {
+          (function (entry) {
+            chain = chain.then(function () {
+              var itemPayload = {
+                title: entry.title,
+                when_text: whenText,
+                persona: persona,
+                channel: channel,
+                recurrence: repeat,
+                timezone: tz,
+                attribution: ATTRIBUTION
+              };
+              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload) })
+                .then(function (r) {
+                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b }; });
+                })
+                .then(function (stepRes) {
+                  if (stepRes.ok) {
+                    saved.push(entry.title);
+                    lastBody = stepRes.b;
+                    if (!tickedEmitted) {
+                      tickedEmitted = true;
+                      notifyMorningRoutineTicked(saved, true);
+                    }
+                  } else {
+                    unsaved.push(entry.title);
+                    if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
+                  }
+                })
+                .catch(function (err) {
+                  unsaved.push(entry.title);
+                  if (!firstErr) { firstErr = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; }
+                });
+            });
+          })(entries[i]);
+        }
+        return chain.then(function () {
+          return {
+            allOk: unsaved.length === 0 && saved.length === entries.length && !firstErr,
+            anySaved: saved.length > 0,
+            tickedEmitted: tickedEmitted,
+            saved: saved,
+            unsaved: unsaved,
+            b: lastBody || {},
+            error: firstErr
+          };
+        });
       })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (!res.ok) { var e = el('commitErr'); e.textContent = res.b.error || 'Could not save that.'; show(e); return; }
+        var slotIds = ['title', 'title2', 'title3'];
+        if (res.anySaved) {
+          for (var s = 0; s < slotIds.length; s++) {
+            var slotNode = el(slotIds[s]);
+            if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';
+          }
+          if (!res.tickedEmitted) notifyMorningRoutineTicked(res.saved, true);
+          loadStreak(); loadList(); loadKept(); loadConsent();
+          if (payload.channel === 'push') ensurePush();
+        }
+        if (!res.allOk) {
+          var e = el('commitErr');
+          e.textContent = res.error || 'Could not save that.';
+          show(e);
+          return;
+        }
+        for (var c = 0; c < slotIds.length; c++) {
+          var clearNode = el(slotIds[c]);
+          if (clearNode) clearNode.value = '';
+        }
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);
-        el('title').value = ''; el('startAt').value = ''; hide(el('carryNote'));
-        loadStreak(); loadList(); loadKept(); loadConsent();
-        if (payload.channel === 'push') ensurePush();
+        el('startAt').value = ''; hide(el('carryNote'));
       })
       .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
   }
   el('commitForm').addEventListener('submit', function (ev) { ev.preventDefault(); giveWord(); });
+
+  // Native-only Morning routine card (FocusLockChannel.java on https://focusbro.net).
+  // Hidden on desktop / regular web when window.focusLockNative is absent.
+  (function initMorningRoutine() {
+    var card = el('morningRoutineCard');
+    var bridge = window && window.focusLockNative;
+    if (!card || !bridge || typeof bridge.postMessage !== 'function') return;
+    card.hidden = false;
+    card.removeAttribute('hidden');
+    show(card);
+    var statusEl = el('mrStatus');
+    var timeEl = el('mrTime');
+    var todayEl = el('mrTodayList');
+    var m1El = el('mrManual1');
+    var m2El = el('mrManual2');
+    var formEl = el('mrForm');
+    var msgEl = el('mrMsg');
+    var errEl = el('mrErr');
+    var unhydratedManualCount = 0;
+    var confirmedReplaceForCount = -1;
+    var lastEv = null;
+    try { if (window && window.localStorage) window.localStorage.removeItem('fb_mr_manual_labels'); } catch (e) {}
+    function pad2(n) { return n < 10 ? '0' + n : String(n); }
+    function fmtStatus(st) {
+      if (!st || !st.on) return 'Off right now — save a routine whenever you want one.';
+      var h = (typeof st.hour === 'number' && st.hour >= 0 && st.hour <= 23) ? st.hour : 7;
+      var m = (typeof st.minute === 'number' && st.minute >= 0 && st.minute <= 59) ? st.minute : 30;
+      var hm = pad2(h) + ':' + pad2(m);
+      if (st.skipped) return 'Set for ' + hm + ' · skipped for today';
+      var steps = Array.isArray(st.steps) ? st.steps : [];
+      var done = 0;
+      for (var i = 0; i < steps.length; i++) { if (steps[i] && steps[i].done) done += 1; }
+      if (steps.length > 0 && done === steps.length) return 'On · wake-up at ' + hm + ' · today’s steps done';
+      if (done > 0 && steps.length > 0) return 'On · wake-up at ' + hm + ' · ' + done + ' of ' + steps.length + ' done today';
+      return 'On · wake-up at ' + hm;
+    }
+    function printableLabel(s) {
+      if (typeof s !== 'string') return null;
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c < 0x20 || c > 0x7e) return null;
+      }
+      var t = s.trim();
+      return (t.length >= 1 && t.length <= 60) ? t : null;
+    }
+    function byteLen(s) {
+      try { return new TextEncoder().encode(s).length; } catch (e) { return s.length; }
+    }
+    function sendBridge(payload, saveSpec) {
+      var op = payload && payload.op;
+      if (op !== 'status' && op !== 'setRoutine' && op !== 'ticked') return false;
+      var json = JSON.stringify(payload);
+      if (json.length > 4096 || byteLen(json) > 4096) return false;
+      pushFocusLockOp({ op: op, spec: saveSpec || null });
+      try {
+        bridge.postMessage(json);
+        return true;
+      } catch (e) {
+        if (window && Array.isArray(window.__focusLockOps) && window.__focusLockOps.length) window.__focusLockOps.pop();
+        return false;
+      }
+    }
+    function matchesPendingSave(msg, spec) {
+      if (!msg || !spec || msg.on !== true) return false;
+      if (msg.hour !== spec.hour || msg.minute !== spec.minute) return false;
+      if (!Array.isArray(msg.steps) || msg.steps.length !== spec.kinds.length) return false;
+      for (var i = 0; i < spec.kinds.length; i++) {
+        if (!msg.steps[i] || msg.steps[i].kind !== spec.kinds[i]) return false;
+      }
+      return true;
+    }
+    function onMessage(ev) {
+      if (ev && typeof ev === 'object') {
+        if (lastEv === ev) return;
+        lastEv = ev;
+      }
+      var raw = ev && ev.data;
+      var msg = null;
+      try { msg = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
+      if (!msg || typeof msg !== 'object') return;
+      var replyEntry = shiftFocusLockOp();
+      var replyOp = replyEntry && replyEntry.op;
+      var replySpec = replyEntry && replyEntry.spec;
+      var stillSaving = hasPendingSetRoutine();
+      if (msg.error) {
+        if (!stillSaving && (replyOp === 'setRoutine' || !replyOp)) {
+          hide(msgEl);
+          if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        }
+        return;
+      }
+      if (statusEl) statusEl.textContent = fmtStatus(msg);
+      if (!stillSaving) {
+        if (!msg.on) {
+          unhydratedManualCount = 0;
+          confirmedReplaceForCount = -1;
+        }
+        if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
+          timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
+        }
+        if (Array.isArray(msg.steps)) {
+          var hasToday = false, nativeManualCount = 0;
+          for (var i = 0; i < msg.steps.length; i++) {
+            if (msg.steps[i] && msg.steps[i].kind === 'today-list') hasToday = true;
+            if (msg.steps[i] && msg.steps[i].kind === 'manual') nativeManualCount += 1;
+          }
+          if (todayEl) todayEl.checked = hasToday;
+          if (nativeManualCount === 0) {
+            unhydratedManualCount = 0;
+            confirmedReplaceForCount = -1;
+          } else {
+            var existingManual = 0;
+            if (m1El && printableLabel(m1El.value)) existingManual += 1;
+            if (m2El && printableLabel(m2El.value)) existingManual += 1;
+            if (existingManual >= nativeManualCount) {
+              unhydratedManualCount = 0;
+              confirmedReplaceForCount = -1;
+            } else {
+              unhydratedManualCount = nativeManualCount;
+              confirmedReplaceForCount = -1;
+            }
+          }
+        }
+      }
+      if (replyOp === 'setRoutine' && !stillSaving) {
+        if (matchesPendingSave(msg, replySpec)) {
+          unhydratedManualCount = 0;
+          confirmedReplaceForCount = -1;
+          hide(errEl);
+          if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
+        } else {
+          hide(msgEl);
+          if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        }
+      }
+    }
+    if (typeof bridge.addEventListener === 'function') bridge.addEventListener('message', onMessage);
+    bridge.onmessage = onMessage;
+    if (formEl) {
+      formEl.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        hide(msgEl); hide(errEl);
+        var m = /^(\\d{1,2}):(\\d{2})$/.exec(String((timeEl && timeEl.value) || ''));
+        var hour = m ? Number(m[1]) : -1;
+        var minute = m ? Number(m[2]) : -1;
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+          if (errEl) { errEl.textContent = 'Pick a wake-up time between 00:00 and 23:59.'; show(errEl); }
+          return;
+        }
+        var steps = [], kinds = [], manualLabels = [];
+        if (todayEl && todayEl.checked) { steps.push({ kind: 'today-list', label: '' }); kinds.push('today-list'); }
+        var rawInputs = [m1El ? m1El.value : '', m2El ? m2El.value : ''];
+        for (var i = 0; i < rawInputs.length; i++) {
+          var raw = String(rawInputs[i] == null ? '' : rawInputs[i]);
+          if (/^ *$/.test(raw)) continue;
+          var clean = printableLabel(raw);
+          if (!clean) {
+            if (errEl) { errEl.textContent = 'Keep each custom step between 1 and 60 printable characters.'; show(errEl); }
+            return;
+          }
+          steps.push({ kind: 'manual', label: clean });
+          kinds.push('manual');
+          manualLabels.push(clean);
+        }
+        if (steps.length < 1 || steps.length > 3) {
+          if (errEl) { errEl.textContent = 'Pick 1 to 3 steps for your morning routine.'; show(errEl); }
+          return;
+        }
+        if (unhydratedManualCount > 0 && manualLabels.length < unhydratedManualCount && confirmedReplaceForCount !== manualLabels.length) {
+          confirmedReplaceForCount = manualLabels.length;
+          if (errEl) {
+            errEl.textContent = 'Your routine on this phone has custom steps not shown above — re-enter them, or save again to replace them.';
+            show(errEl);
+          }
+          return;
+        }
+        confirmedReplaceForCount = -1;
+        var spec = { hour: hour, minute: minute, kinds: kinds };
+        if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps }, spec)) {
+          if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
+        }
+      });
+    }
+    sendBridge({ op: 'status' });
+  })();
 
   el('claimForm').addEventListener('submit', function (ev) {
     ev.preventDefault();
