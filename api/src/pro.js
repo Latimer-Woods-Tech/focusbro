@@ -56,8 +56,8 @@ export const NATIVE_APP_UA = /\bFocusBroApp\//;
 export function proFeatureList() {
   return [
     {
-      title: 'Check-ins by text (not available yet)',
-      desc: 'We\u2019re waiting on carrier approval and don\u2019t have a date yet. When it\u2019s live, Pro will include your scheduled check-ins by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you turn them on, with a limit of 5 a day and 60 in any 30 days.',
+      title: 'Check-ins by text',
+      desc: 'Your scheduled check-ins arrive by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.',
     },
     { title: 'Your full weekly report', desc: 'The shape of your week, your rhythms and what\u2019s next, your own notes read back, and a copy you can share with a coach.' },
     { title: 'Saved mixes', desc: 'Name the soundscapes that work for you and bring them back in one tap.' },
@@ -66,7 +66,7 @@ export function proFeatureList() {
 export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it\u2019s yours to keep.`; }
 export function proFreeStaysCopy() { return 'Everything you use for free today stays free.'; }
 export function proUnavailableCopy() { return 'Pro is not available right now. Everything you already use keeps working — check back soon.'; }
-export function proActiveCopy() { return 'You\u2019re Pro. Your full weekly report and saved mixes are on now; text check-ins and follow-ups are waiting on carrier approval.'; }
+export function proActiveCopy() { return 'You\u2019re Pro. Text check-ins, one follow-up on an unanswered check-in, your full weekly report, and saved mixes are on now.'; }
 export function proActiveNativeCopy() { return 'Pro is active on this account.'; }
 export function proInactiveNativeCopy() { return 'Pro isn\u2019t active on this account.'; }
 export function proSignedOutCopy() { return 'Pro lives on your account, so it follows you to every device. Start one in a second — no email needed.'; }
@@ -75,8 +75,8 @@ export function proClaimCopy() { return 'Add an email and a password so Pro stay
 export function proRecoveryCopy() { return 'Already bought Pro and cleared your browser or switched devices? Reply to your Stripe receipt or email support@focusbro.net to re-link your Pro purchase.'; }
 export function proCheckoutErrorCopy() { return 'Checkout could not start just now — nothing was charged. Try again in a moment.'; }
 export function proReportPreviewCopy() { return 'The full weekly report is part of Pro: the shape of your week, your rhythms and what’s next, your own notes read back, and a copy you can share with a coach.'; }
-export function proCeilingNoteCopy() { return 'Text follow-ups are part of Pro and are waiting on carrier approval. Your choice is saved for when texts go live.'; }
-export function proChannelNoteCopy() { return 'Text check-ins are part of Pro and are waiting on carrier approval. Until texts go live, this check-in arrives as a push notification.'; }
+export function proCeilingNoteCopy() { return 'Text follow-ups are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'; }
+export function proChannelNoteCopy() { return 'Text check-ins are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'; }
 
 /** Every user-facing Pro string — scanned by the design-law test. */
 export function proCopySurface() {

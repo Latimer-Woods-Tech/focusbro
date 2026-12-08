@@ -193,16 +193,31 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
-  it('#443: proFeatureList()[0] has exact truthful carrier-approval title & desc, and active/note copy aligns cleanly', () => {
+  it('FOCUSBRO-SMS-LIVE1 (#443): proFeatureList()[0] and active/note copy reflect live 10DLC Pro SMS with exact caps and opt-in disclosure', () => {
     const first = proFeatureList()[0];
-    expect(first.title).toBe('Check-ins by text (not available yet)');
+    expect(first.title).toBe('Check-ins by text');
     expect(first.desc).toBe(
-      'We\u2019re waiting on carrier approval and don\u2019t have a date yet. When it\u2019s live, Pro will include your scheduled check-ins by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you turn them on, with a limit of 5 a day and 60 in any 30 days.'
+      'Your scheduled check-ins arrive by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.'
     );
-    expect(proActiveCopy()).toMatch(/carrier approval/i);
-    expect(proCeilingNoteCopy()).toMatch(/carrier approval/i);
-    expect(proChannelNoteCopy()).toMatch(/carrier approval/i);
-    for (const s of proCopySurface()) expect(scanDesignLaw(s), s).toEqual([]);
+    expect(proActiveCopy()).toBe(
+      'You\u2019re Pro. Text check-ins, one follow-up on an unanswered check-in, your full weekly report, and saved mixes are on now.'
+    );
+    expect(proCeilingNoteCopy()).toBe(
+      'Text follow-ups are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'
+    );
+    expect(proChannelNoteCopy()).toBe(
+      'Text check-ins are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'
+    );
+    for (const s of [first.desc, proCeilingNoteCopy(), proChannelNoteCopy()]) {
+      expect(s).toMatch(/5 (?:texts )?a day/);
+      expect(s).toMatch(/60 in any 30 days/);
+      expect(s).toMatch(/verif(?:y|ied)/i);
+      expect(s).toMatch(/turn(?:ed)? (?:them |text check-ins )?on/i);
+    }
+    for (const s of proCopySurface()) {
+      expect(s).not.toMatch(/not available yet|waiting on carrier approval|until texts go live/i);
+      expect(scanDesignLaw(s), s).toEqual([]);
+    }
   });
 
   it('#466: cron refund recheck examines at most 2 due rows per tick, revokes full refunds without a /pro/ visit, and stops text follow-ups', async () => {

@@ -32,12 +32,14 @@ async function realPushKeys() {
   return { env: { VAPID_PUBLIC_KEY: bytesToB64url(pubRaw), VAPID_PRIVATE_KEY: bytesToB64url(b64ToBytes(jwk.d)), JWT_SECRET: 's'.repeat(40) }, sub: { p256dh: bytesToB64url(new Uint8Array(await crypto.subtle.exportKey('raw', ua.publicKey))), auth: bytesToB64url(crypto.getRandomValues(new Uint8Array(16))) } };
 }
 
-describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin', () => {
-  it('pins SMS_OUTBOUND_ENABLED = "0" in [env.production].vars and never "1"', () => {
+describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 / #443 MNO_PROVISIONED)', () => {
+  it('pins SMS_OUTBOUND_ENABLED = "1" in [env.production].vars and keeps default scope unpinned', () => {
     const toml = readFileSync(fileURLToPath(new URL('../../../wrangler.toml', import.meta.url)), 'utf8');
+    const defaultSection = toml.split(/^\[env\./m)[0] || '';
     const prodSection = toml.split(/^\[env\.production\]/m)[1]?.split(/^\[/m)[0] || '';
-    expect(prodSection).toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"0"/);
-    expect(prodSection).not.toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"1"/);
+    expect(prodSection).toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"1"/);
+    expect(prodSection).not.toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"0"/);
+    expect(defaultSection).not.toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"1"/);
   });
 
   it('isSmsOutboundEnabled requires exact string "1"', () => {
