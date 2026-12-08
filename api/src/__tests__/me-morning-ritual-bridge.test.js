@@ -342,6 +342,45 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
       expect(els.mrErr.classList.contains('hidden')).toBe(true);
       expect(els.mrMsg.classList.contains('hidden')).toBe(false);
       expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
+
+      // Two rapid consecutive saves with different values (06:45 -> 07:20) before either replies:
+      // first reply must NOT clear the second save's spec or show an error when the second reply succeeds!
+      els.mrTime.value = '06:45';
+      els.mrForm.dispatch('submit');
+      els.mrTime.value = '07:20';
+      els.mrForm.dispatch('submit');
+
+      // First save's reply arrives while second save is still in flight
+      reply({
+        available: true,
+        on: true,
+        hour: 6,
+        minute: 45,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: false },
+        ],
+        skipped: false,
+      });
+      expect(els.mrTime.value).toBe('07:20'); // second save's input not clobbered
+      expect(els.mrErr.classList.contains('hidden')).toBe(true);
+
+      // Second save's reply arrives -> matches 07:20 and displays calm Saved message without error!
+      reply({
+        available: true,
+        on: true,
+        hour: 7,
+        minute: 20,
+        steps: [
+          { kind: 'today-list', done: false },
+          { kind: 'manual', done: false },
+        ],
+        skipped: false,
+      });
+      expect(els.mrTime.value).toBe('07:20');
+      expect(els.mrErr.classList.contains('hidden')).toBe(true);
+      expect(els.mrMsg.classList.contains('hidden')).toBe(false);
+      expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
     }
 
     // 1. Verify native-bridge.js mountMorningRoutineCard
@@ -351,11 +390,12 @@ describe('2. Native /me/ Morning routine card status hydration & setRoutine', ()
     const html = renderMePage();
     const pushOpSrc = extractFunction(html, 'pushFocusLockOp');
     const shiftOpSrc = extractFunction(html, 'shiftFocusLockOp');
+    const hasPendingSrc = extractFunction(html, 'hasPendingSetRoutine');
     const initSrc = extractFunction(html, 'initMorningRoutine');
     runDelayedStatusScenario((win, els) => {
       const fn = new Function(
         'window', 'el', 'show', 'hide',
-        `${pushOpSrc}\n${shiftOpSrc}\n(${initSrc})();`,
+        `${pushOpSrc}\n${shiftOpSrc}\n${hasPendingSrc}\n(${initSrc})();`,
       );
       fn(
         win,
@@ -634,9 +674,9 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(desktop.sent).toEqual([]);
 
     // 6. Partial multi-slot HTTP 500 (item A returns 201, item B returns 500):
-    // compacts unsaved item B upward into #title (satisfying browser HTML5 `required` on #title!),
-    // clears #title2, preserves #startAt, shows commitErr, does NOT emit { op: 'ticked' },
-    // and submits ONLY B through native HTML5 form submission on retry.
+    // emits { op: 'ticked' } immediately because >=1 item (A) saved, while compacting
+    // unsaved item B upward into #title (satisfying browser HTML5 `required` on #title!),
+    // clearing #title2, preserving #startAt, showing commitErr, and submitting ONLY B on retry.
     const partial = harness({
       titles: ['Drink water', 'Open tax folder', ''],
       responses: [
@@ -652,9 +692,9 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(partial.dom.commitErr.classList.contains('hidden')).toBe(false);
     expect(partial.dom.commitErr.textContent).toBe('Temporary D1 failure');
     expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(true);
-    expect(partial.sent).toEqual([]);
+    expect(partial.sent).toEqual([{ op: 'ticked' }]); // >=1 saved immediately emits ticked!
 
-    // Retry via HTML5 required-checked form submission submits ONLY unsaved slot B; on 201, clears all & emits ticked
+    // Retry via HTML5 required-checked form submission submits ONLY unsaved slot B
     partial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
     await partial.submitForm();
     expect(partial.fetches).toHaveLength(3);
@@ -663,10 +703,10 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(partial.dom.title2.value).toBe('');
     expect(partial.dom.startAt.value).toBe('');
     expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(false);
-    expect(partial.sent).toEqual([{ op: 'ticked' }]);
+    expect(partial.sent).toEqual([{ op: 'ticked' }, { op: 'ticked' }]);
 
     // 7. Partial multi-slot network rejection (item A returns 201, item B's fetch() rejects):
-    // still removes saved item A and compacts B into #title so retry never duplicates A!
+    // emits ticked for saved item A, removes A, and compacts B into #title so retry never duplicates A!
     const netPartial = harness({
       titles: ['Take vitamins', 'Call accountant', ''],
       responses: [
@@ -680,7 +720,7 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(netPartial.dom.title2.value).toBe('');
     expect(netPartial.dom.commitErr.classList.contains('hidden')).toBe(false);
     expect(netPartial.dom.commitErr.textContent).toBe('Failed to fetch');
-    expect(netPartial.sent).toEqual([]);
+    expect(netPartial.sent).toEqual([{ op: 'ticked' }]);
 
     netPartial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
     await netPartial.submitForm();
@@ -690,6 +730,6 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
       'Call accountant',
     ]);
     expect(netPartial.dom.title.value).toBe('');
-    expect(netPartial.sent).toEqual([{ op: 'ticked' }]);
+    expect(netPartial.sent).toEqual([{ op: 'ticked' }, { op: 'ticked' }]);
   });
 });

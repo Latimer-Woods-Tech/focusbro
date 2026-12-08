@@ -160,15 +160,21 @@ export function validateFocusLockPayload(payload) {
   return { ok: true, payload: normalized, json };
 }
 
-function pushFocusLockOp(win, op) {
+function pushFocusLockOp(win, entry) {
   if (!win) return;
   if (!Array.isArray(win.__focusLockOps)) win.__focusLockOps = [];
-  win.__focusLockOps.push(op);
+  win.__focusLockOps.push(typeof entry === 'string' ? { op: entry, spec: null } : entry);
 }
 
 function shiftFocusLockOp(win) {
   if (!win || !Array.isArray(win.__focusLockOps) || win.__focusLockOps.length === 0) return null;
-  return win.__focusLockOps.shift();
+  const item = win.__focusLockOps.shift();
+  return typeof item === 'string' ? { op: item, spec: null } : item;
+}
+
+function hasPendingSetRoutine(win) {
+  if (!win || !Array.isArray(win.__focusLockOps)) return false;
+  return win.__focusLockOps.some((item) => item === 'setRoutine' || (item && item.op === 'setRoutine'));
 }
 
 /** Validate and send one JSON message over window.focusLockNative.postMessage. */
@@ -178,7 +184,14 @@ export function postFocusLockMessage(win, payload) {
   }
   const checked = validateFocusLockPayload(payload);
   if (!checked.ok) return checked;
-  pushFocusLockOp(win, checked.payload.op);
+  const spec = checked.payload.op === 'setRoutine'
+    ? {
+      hour: checked.payload.hour,
+      minute: checked.payload.minute,
+      kinds: checked.payload.steps.map((s) => s.kind),
+    }
+    : null;
+  pushFocusLockOp(win, { op: checked.payload.op, spec });
   try {
     win.focusLockNative.postMessage(checked.json);
     return checked;
@@ -237,7 +250,6 @@ export function mountMorningRoutineCard(win) {
   const msgEl = byId('mrMsg');
   const errEl = byId('mrErr');
 
-  let pendingSave = null;
   let lastEvent = null;
 
   const matchesPendingSave = (msg, spec) => {
@@ -260,10 +272,12 @@ export function mountMorningRoutineCard(win) {
       return;
     }
     if (!msg || typeof msg !== 'object') return;
-    const replyOp = shiftFocusLockOp(win);
+    const replyEntry = shiftFocusLockOp(win);
+    const replyOp = replyEntry && replyEntry.op;
+    const replySpec = replyEntry && replyEntry.spec;
+    const stillSaving = hasPendingSetRoutine(win);
     if (msg.error) {
-      if (replyOp === 'setRoutine' || !replyOp) {
-        pendingSave = null;
+      if (!stillSaving && (replyOp === 'setRoutine' || !replyOp)) {
         hide(msgEl);
         if (errEl) {
           errEl.textContent = 'Could not update your morning routine right now — try again.';
@@ -273,7 +287,7 @@ export function mountMorningRoutineCard(win) {
       return;
     }
     if (statusEl) statusEl.textContent = formatMorningRoutineStatus(msg);
-    if (!pendingSave || replyOp === 'setRoutine') {
+    if (!stillSaving) {
       if (
         timeEl &&
         Number.isInteger(msg.hour) &&
@@ -289,10 +303,8 @@ export function mountMorningRoutineCard(win) {
         todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
       }
     }
-    if (replyOp === 'setRoutine' && pendingSave) {
-      const matched = matchesPendingSave(msg, pendingSave);
-      pendingSave = null;
-      if (matched) {
+    if (replyOp === 'setRoutine' && !stillSaving) {
+      if (matchesPendingSave(msg, replySpec)) {
         hide(errEl);
         if (msgEl) {
           msgEl.textContent = morningRoutineSavedCopy();
@@ -350,11 +362,6 @@ export function mountMorningRoutineCard(win) {
         }
         return;
       }
-      pendingSave = {
-        hour: parsed.hour,
-        minute: parsed.minute,
-        kinds: steps.map((s) => s.kind),
-      };
       const res = postFocusLockMessage(win, {
         op: 'setRoutine',
         hour: parsed.hour,
@@ -362,7 +369,6 @@ export function mountMorningRoutineCard(win) {
         steps,
       });
       if (!res.ok) {
-        pendingSave = null;
         if (errEl) {
           errEl.textContent = 'Could not update your morning routine right now — try again.';
           show(errEl);

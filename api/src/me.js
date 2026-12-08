@@ -2407,15 +2407,25 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     return out;
   }
 
-  function pushFocusLockOp(op) {
+  function pushFocusLockOp(entry) {
     if (!window) return;
     if (!Array.isArray(window.__focusLockOps)) window.__focusLockOps = [];
-    window.__focusLockOps.push(op);
+    window.__focusLockOps.push(typeof entry === 'string' ? { op: entry, spec: null } : entry);
   }
 
   function shiftFocusLockOp() {
     if (!window || !Array.isArray(window.__focusLockOps) || !window.__focusLockOps.length) return null;
-    return window.__focusLockOps.shift();
+    var item = window.__focusLockOps.shift();
+    return typeof item === 'string' ? { op: item, spec: null } : item;
+  }
+
+  function hasPendingSetRoutine() {
+    if (!window || !Array.isArray(window.__focusLockOps)) return false;
+    for (var i = 0; i < window.__focusLockOps.length; i++) {
+      var item = window.__focusLockOps[i];
+      if (item === 'setRoutine' || (item && item.op === 'setRoutine')) return true;
+    }
+    return false;
   }
 
   function notifyMorningRoutineTicked(savedTitles, ok) {
@@ -2531,6 +2541,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
             var slotNode = el(slotIds[s]);
             if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';
           }
+          notifyMorningRoutineTicked(res.saved, true);
           loadStreak(); loadList(); loadKept(); loadConsent();
           if (payload.channel === 'push') ensurePush();
         }
@@ -2544,7 +2555,6 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           var clearNode = el(slotIds[c]);
           if (clearNode) clearNode.value = '';
         }
-        notifyMorningRoutineTicked(res.saved, true);
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);
         el('startAt').value = ''; hide(el('carryNote'));
       })
@@ -2569,7 +2579,6 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     var formEl = el('mrForm');
     var msgEl = el('mrMsg');
     var errEl = el('mrErr');
-    var pendingSave = null;
     var lastEv = null;
     function pad2(n) { return n < 10 ? '0' + n : String(n); }
     function fmtStatus(st) {
@@ -2597,12 +2606,12 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     function byteLen(s) {
       try { return new TextEncoder().encode(s).length; } catch (e) { return s.length; }
     }
-    function sendBridge(payload) {
+    function sendBridge(payload, saveSpec) {
       var op = payload && payload.op;
       if (op !== 'status' && op !== 'setRoutine' && op !== 'ticked') return false;
       var json = JSON.stringify(payload);
       if (json.length > 4096 || byteLen(json) > 4096) return false;
-      pushFocusLockOp(op);
+      pushFocusLockOp({ op: op, spec: saveSpec || null });
       try {
         bridge.postMessage(json);
         return true;
@@ -2629,17 +2638,19 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       var msg = null;
       try { msg = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
       if (!msg || typeof msg !== 'object') return;
-      var replyOp = shiftFocusLockOp();
+      var replyEntry = shiftFocusLockOp();
+      var replyOp = replyEntry && replyEntry.op;
+      var replySpec = replyEntry && replyEntry.spec;
+      var stillSaving = hasPendingSetRoutine();
       if (msg.error) {
-        if (replyOp === 'setRoutine' || !replyOp) {
-          pendingSave = null;
+        if (!stillSaving && (replyOp === 'setRoutine' || !replyOp)) {
           hide(msgEl);
           if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
         }
         return;
       }
       if (statusEl) statusEl.textContent = fmtStatus(msg);
-      if (!pendingSave || replyOp === 'setRoutine') {
+      if (!stillSaving) {
         if (timeEl && typeof msg.hour === 'number' && typeof msg.minute === 'number' && msg.hour >= 0 && msg.hour <= 23 && msg.minute >= 0 && msg.minute <= 59) {
           timeEl.value = pad2(msg.hour) + ':' + pad2(msg.minute);
         }
@@ -2651,10 +2662,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           todayEl.checked = hasToday;
         }
       }
-      if (replyOp === 'setRoutine' && pendingSave) {
-        var matched = matchesPendingSave(msg, pendingSave);
-        pendingSave = null;
-        if (matched) {
+      if (replyOp === 'setRoutine' && !stillSaving) {
+        if (matchesPendingSave(msg, replySpec)) {
           hide(errEl);
           if (msgEl) { msgEl.textContent = ${JSON.stringify(morningRoutineSavedCopy())}; show(msgEl); }
         } else {
@@ -2694,9 +2703,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           if (errEl) { errEl.textContent = 'Pick 1 to 3 steps for your morning routine.'; show(errEl); }
           return;
         }
-        pendingSave = { hour: hour, minute: minute, kinds: kinds };
-        if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps })) {
-          pendingSave = null;
+        var spec = { hour: hour, minute: minute, kinds: kinds };
+        if (!sendBridge({ op: 'setRoutine', hour: hour, minute: minute, steps: steps }, spec)) {
           if (errEl) { errEl.textContent = 'Could not update your morning routine right now — try again.'; show(errEl); }
         }
       });
