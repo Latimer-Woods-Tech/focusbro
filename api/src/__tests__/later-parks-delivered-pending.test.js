@@ -58,7 +58,7 @@ function makeStore({ commitment, checkins }) {
       bind(...a) { params = a; return stmt; },
       async first() {
         // FBQ-12: the verified holder's text consent is granted in these fixtures.
-        if (/FROM contact_consent WHERE user_id = \? AND channel = 'text' AND status = 'granted'/.test(sql)) return { ok: 1 };
+        if (/FROM contact_consent(?:\s+c\s+INNER JOIN users u ON u\.id = c\.user_id)? WHERE (?:c\.)?user_id = \? AND (?:c\.)?channel = 'text' AND (?:c\.)?status = 'granted'/.test(sql)) return { ok: 1 };
         if (/FROM users WHERE phone/.test(sql)) return { id: 'u1' };
         // The inbound open-check-in lookup: text, unanswered, active parent, in one
         // of the three open substates (sent / awaiting_time / delivered-pending).

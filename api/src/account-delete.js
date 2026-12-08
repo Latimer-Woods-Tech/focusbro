@@ -29,7 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
-import { hashSmsScopeKey } from './sms-gate.js';
+import { hashSmsScopeKey, drainInFlightSmsDispatches, OptOutDrainUnavailableError, isOptOutDrainUnavailableError, resolveSmsDispatchClock, nextRevokedAtISO } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -149,8 +149,11 @@ export function buildDeletionStatements(env, userId, tables, phones = [], smsKey
     if (step.smsScoped) {
       if (!smsKeys) continue;
       if (step.table === 'sms_send_counters') {
-        if (!smsKeys.scopeKeys.length) continue;
-        statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})`).bind(...smsKeys.scopeKeys));
+        const userIdx = smsKeys.scopeKeys.length + 1;
+        const whereSql = smsKeys.scopeKeys.length
+          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user', 'assent_nonce', 'opt_out_fence') AND scope_key = ?${userIdx})`
+          : `scope IN ('inflight_user', 'deleting_user', 'assent_nonce', 'opt_out_fence') AND scope_key = ?1`;
+        statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE ${whereSql}`).bind(...smsKeys.scopeKeys, userId));
       } else {
         const conds = []; const args = [];
         for (const pk of smsKeys.phoneKeys) { conds.push(`(guard_key >= ?${args.length + 1} AND guard_key < ?${args.length + 2})`); args.push(`phone:${pk}:`, `phone:${pk};`); }
@@ -191,8 +194,131 @@ export async function deleteAccount(env, userId) {
     phoneKeys: await Promise.all(phones.map((v) => hashSmsScopeKey(v, env))),
     unclearKeys: checkinIds,
   };
+
+  // Stage 1: Acquire an invocation-scoped 'deleting_user' lock (unique bucket_date
+  // per deleteAccount call) in sms_send_counters before draining so:
+  //   - zero concurrent consent grants (POST /api/consent or START) and zero new
+  //     cron/reply/OTP SMS latches can succeed while in-flight sends settle or
+  //     between Stage 2 finishing and Stage 3's deletion batch executing;
+  //   - contact_consent is never mutated/restored in a way that could overwrite STOP;
+  //   - a failing concurrent deleteAccount invocation clears ONLY its own lock row,
+  //     never stripping another active deleter's fence.
+  const hasCustomClock = Boolean(env && typeof env.__smsClockMs === 'function');
+  const useSqliteExecClock = hasCustomClock ? 0 : 1;
+  const clockMs = resolveSmsDispatchClock(env);
+  const deleteLockId = `lock:${randomToken()}`;
+  const lockUntilMs = clockMs() + 60_000;
+  const lockUntilISO = new Date(lockUntilMs).toISOString();
+  const oneWayRevokeConsent = async () => {
+    if (!tables.has('contact_consent')) return;
+    try {
+      const revokedAt = nextRevokedAtISO(env);
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?1 THEN revoked_at ELSE ?1 END,
+                revoke_source = CASE
+                  WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
+                  THEN 'phone_changed'
+                  ELSE 'account_delete'
+                END,
+                updated_at = datetime('now')
+          WHERE user_id = ?2 AND status = 'granted'`
+      ).bind(revokedAt, userId).run();
+    } catch { /* best-effort one-way stop */ }
+  };
+  const clearOwnDeleteLock = async () => {
+    if (!tables.has('sms_send_counters')) return;
+    try {
+      await env.DB.prepare(
+        `DELETE FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND bucket_date = ?`
+      ).bind(userId, deleteLockId).run();
+    } catch { /* best-effort lock cleanup */ }
+  };
+
+  if (tables.has('sms_send_counters')) {
+    await env.DB.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES (
+         'deleting_user',
+         ?1,
+         ?2,
+         1,
+         CASE WHEN ?4 = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds') ELSE ?3 END
+       )
+       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
+         segments = 1,
+         updated_at = excluded.updated_at`
+    ).bind(userId, deleteLockId, lockUntilISO, useSqliteExecClock).run();
+  }
+
+  // Stage 2: Drain any already-authorized in-flight Telnyx dispatches. On
+  // persistent D1 marker-read failure (503 OptOutDrainUnavailableError), apply a
+  // one-way best-effort contact_consent revocation (never restored) while keeping
+  // users/sessions alive so the user can retry cleanly once D1 recovers.
+  if (tables.has('sms_send_counters')) {
+    try {
+      await drainInFlightSmsDispatches(env, userId);
+    } catch (drainErr) {
+      if (isOptOutDrainUnavailableError(drainErr)) {
+        await oneWayRevokeConsent();
+      } else {
+        await clearOwnDeleteLock();
+      }
+      throw drainErr;
+    }
+  }
+
+  // Stage 3: Verify our invocation's lock has remaining budget and atomically
+  // assert inside the Stage 3 D1 batch transaction itself (via NOT NULL constraint
+  // on sms_send_counters.scope) that our own deleting_user lock is still unexpired
+  // and zero active inflight_user markers exist at execution time, before deleting
+  // 'user', 'inflight_user', and 'deleting_user' rows alongside users & consent.
+  const stage3NowMs = clockMs();
+  if (tables.has('sms_send_counters') && stage3NowMs >= lockUntilMs - 2_000) {
+    await oneWayRevokeConsent();
+    await clearOwnDeleteLock();
+    throw new OptOutDrainUnavailableError('Account deletion lock expired before final batch');
+  }
   const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
-  await env.DB.batch(statements);
+  const stage3NowISO = new Date(stage3NowMs).toISOString();
+  const batchStatements = tables.has('sms_send_counters')
+    ? [
+        env.DB.prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           SELECT NULL, ?1, ?2, 1, ?3
+            WHERE NOT EXISTS (
+                    SELECT 1 FROM sms_send_counters
+                     WHERE scope = 'deleting_user'
+                       AND scope_key = ?1
+                       AND bucket_date = ?2
+                       AND updated_at > ?3
+                       AND (?4 = 0 OR updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                  )
+               OR EXISTS (
+                    SELECT 1 FROM sms_send_counters
+                     WHERE scope = 'inflight_user'
+                       AND scope_key = ?1
+                       AND (
+                         updated_at > ?3
+                         OR (?4 = 1 AND updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                       )
+                  )`
+        ).bind(userId, deleteLockId, stage3NowISO, useSqliteExecClock),
+        ...statements,
+      ]
+    : statements;
+  try {
+    await env.DB.batch(batchStatements);
+  } catch (batchErr) {
+    const errMsg = String((batchErr && batchErr.message) || '');
+    await clearOwnDeleteLock();
+    if (/sms_send_counters\.scope/i.test(errMsg)) {
+      await oneWayRevokeConsent();
+      throw new OptOutDrainUnavailableError('Account deletion fence lost before final batch');
+    }
+    throw batchErr;
+  }
   const kv = env.KV_CACHE;
   if (kv && typeof kv.delete === 'function') {
     await Promise.all([`user:${userId}:latest`, `sync:upload:${userId}`, returnNudgeKey(userId)]
@@ -442,6 +568,9 @@ export function registerAccountDeleteRoutes(router, ctx) {
       await deleteAccount(env, payload.sub);
       return responseWithCookie(jsonResponse({ deleted: true }, 200), expiredSessionCookie());
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: accountDeleteCopy().error, code: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[account-delete] failed:', err && err.message);
       return jsonResponse({ error: accountDeleteCopy().error }, 500);
     }

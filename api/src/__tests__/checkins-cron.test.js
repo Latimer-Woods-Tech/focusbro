@@ -18,7 +18,7 @@ import { scanDesignLaw } from '../design-law.js';
 // to a granted text consent with no quiet hours so the pre-consent text tests
 // still exercise the delivery path; pass `consent: null` to simulate no consent,
 // or a quiet-hours window to exercise the defer path.
-function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' } }) {
+function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { status: 'granted', consent_version: '2026-12-08.1', quiet_start: null, quiet_end: null, timezone: 'UTC' } }) {
   const runs = [];
   const prepared = [];
   const db = {
@@ -38,8 +38,9 @@ function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { statu
           return { results: [] };
         },
         async first() {
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_text: (consent && 'consent_text' in consent) ? consent.consent_text : 'I agree to receive text check-ins', consent_granted_at: (consent && 'granted_at' in consent) ? consent.granted_at : (consent ? '2026-07-01T00:00:00Z' : null), consent_version: (consent && 'consent_version' in consent) ? consent.consent_version : '2026-12-08.1', consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', commitment_channel: 'text', checkin_last_error: null, occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
-          if (/FROM contact_consent/.test(sql)) return consent;
+          if (/FROM contact_consent/.test(sql)) return consent ? { phone, consent_version: '2026-12-08.1', granted_at: '2026-07-01T00:00:00Z', consent_text: 'I agree to receive text check-ins', ...consent } : consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;
         },
@@ -257,8 +258,8 @@ describe('status transitions', () => {
 });
 
 describe('failure + retry cap', () => {
-  it('keeps a row pending on the first transient failure (retry)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+  it('keeps a row pending on the first transient pre-acceptance failure (429 retry)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
     const db = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
     const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
     expect(s.retry).toBe(1);
@@ -269,7 +270,7 @@ describe('failure + retry cap', () => {
   });
 
   it(`parks a row as failed once attempts reach ${MAX_ATTEMPTS}`, async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
     const db = makeDB({ due: [textRow({ attempts: MAX_ATTEMPTS - 1 })], phone: '+15557654321' });
     const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
     expect(s.failed).toBe(1);
@@ -315,13 +316,22 @@ describe('permanent vs. transient delivery errors', () => {
     expect(up.params[1]).toBe(1);        // attempts bumped to 1
   });
 
-  it('still retries a transient (5xx) failure to the cap (permanent path does not over-fire)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })));
-    const db = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
-    const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
-    expect(s.retry).toBe(1);
-    expect(s.failed).toBe(0);
-    expect(updateFor(db, 'ci1').params[0]).toBe('pending');
+  it('still retries transient (429 and 5xx) failures idempotently via Idempotency-Key to the cap', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
+    const db429 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
+    const s429 = await runDueCheckins({ DB: db429, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
+    expect(s429.retry).toBe(1);
+    expect(s429.failed).toBe(0);
+    expect(updateFor(db429, 'ci1').params[0]).toBe('pending');
+
+    const spy503 = vi.fn(async () => ({ ok: false, status: 503 }));
+    vi.stubGlobal('fetch', spy503);
+    const db503 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
+    const s503 = await runDueCheckins({ DB: db503, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
+    expect(s503.retry).toBe(1);
+    expect(s503.failed).toBe(0);
+    expect(updateFor(db503, 'ci1').params[0]).toBe('pending');
+    expect(spy503.mock.calls[0][1].headers['Idempotency-Key']).toMatch(/^fb-sched-[0-9a-f]{48}$/);
   });
 });
 
@@ -539,8 +549,8 @@ describe('runEscalations — the one warm knock after a quiet push', () => {
     expect(escalationLatch(db, 'ci9')).toBeUndefined(); // still eligible later
   });
 
-  it('is one-shot even when the SMS fails: the latch closes, no retry storm', async () => {
-    const fetchSpy = vi.fn(async () => ({ ok: false, status: 500 }));
+  it('is one-shot when the SMS fails terminally (4xx): the latch closes, no retry storm', async () => {
+    const fetchSpy = vi.fn(async () => ({ ok: false, status: 400 }));
     vi.stubGlobal('fetch', fetchSpy);
     const db = makeDB({ esc: [escRow()], phone: '+15550002222' });
     const s = await runEscalations({ DB: db, ...TELNYX_ENV }, { now: NOW });

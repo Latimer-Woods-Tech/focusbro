@@ -18,9 +18,12 @@ loop.
 Tiers: Free / **FocusBro Pro — $9.99 one-time, sold on the website only** (`api/src/pro.js`,
 `/pro/`: text follow-ups, the full weekly report, and saved sound mixes; excluded from the
 native app under Google Play and App Store distribution rules). The legacy subscription
-module in `api/src/billing.js` is dormant (`BILLING_ENABLED` off). Browser Web Push and
-native local notifications are active; outbound SMS check-ins default off
-(`SMS_OUTBOUND_ENABLED="0"` in `wrangler.toml`) pending 10DLC carrier approval.
+module in `api/src/billing.js` is dormant (`BILLING_ENABLED` off). Browser Web Push,
+native local notifications, and outbound Pro SMS check-ins are active in production
+(`SMS_OUTBOUND_ENABLED="1"` in `wrangler.toml` on 10DLC `MNO_PROVISIONED` sender
+`+17176070456`), gated by `SMS_OUTBOUND_ENABLED === '1'` in `api/src/sms-gate.js`
+(`"0"` serves as an immediate default-off kill switch) and atomic fail-closed D1
+segment caps in `migrations/0020_sms_send_counters.sql`.
 
 ## Stack
 

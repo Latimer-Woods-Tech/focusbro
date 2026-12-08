@@ -15,6 +15,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import worker from '../index.js';
 import { scanDesignLaw } from '../design-law.js';
+import { CONSENT_VERSION, consentLanguage } from '../consent.js';
 import {
   renderMePage,
   ME_PAGE_SCRIPT,
@@ -164,7 +165,7 @@ function makeZonedIntl(timezone) {
 }
 
 async function flushAsync() {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
@@ -812,6 +813,625 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
         .get().n;
       expect(commitmentsAfterAuthed).toBe(0);
       expect(checkinsAfterAuthed).toBe(0);
+    });
+  });
+
+  d1Suite('GET /me/ legacy vs follow-up consent checkbox & explicit versioned assent', () => {
+    it('leaves #agree unchecked for legacy 2026-07-06.1 consent, refuses unconsented submit, and sends consent_version=CONSENT_VERSION once affirmatively checked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'legacy-consent@example.invalid');
+      env.DB.sqlite
+        .prepare(
+          `UPDATE users SET phone = '+15557650099', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`,
+        )
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_legacy_me', ?, 'text', 'granted',
+             'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.',
+             '2026-07-06.1', '+15557650099', 22, 7, 'America/New_York', '2026-07-06T00:00:00.000Z')`,
+        )
+        .run(member.userId);
+
+      // 1) Legacy 2026-07-06.1 user loads /me/ -> quiet hours populate, but #agree MUST NOT be pre-checked!
+      const pageLegacy = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageLegacy.els.quietStart.value).toBe('22');
+      expect(pageLegacy.els.quietEnd.value).toBe('7');
+      expect(pageLegacy.els.agree.checked).toBe(false);
+
+      // 2) Clicking Save without affirmatively checking #agree does NOT submit POST /api/consent
+      pageLegacy.els.phone.value = '+15557650099';
+      pageLegacy.els.quietStart.value = '23';
+      pageLegacy.els.consentForm.dispatch('submit');
+      await flushAsync();
+      const postCallsBeforeCheck = pageLegacy.fetchCalls.filter(
+        (c) => c.method === 'POST' && c.url === '/api/consent',
+      );
+      expect(postCallsBeforeCheck).toHaveLength(0);
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT consent_version, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({ consent_version: '2026-07-06.1', quiet_start: 22 });
+
+      // 3) User affirmatively checks #agree next to the follow-up disclosure and clicks Save -> sends consent_version: CONSENT_VERSION
+      pageLegacy.els.agree.checked = true;
+      pageLegacy.els.agree.dispatch('change');
+      pageLegacy.els.consentForm.dispatch('submit');
+      await flushAsync();
+      const postCallsAfterCheck = pageLegacy.fetchCalls.filter(
+        (c) => c.method === 'POST' && c.url === '/api/consent',
+      );
+      expect(postCallsAfterCheck).toHaveLength(1);
+      expect(JSON.parse(postCallsAfterCheck[0].body)).toMatchObject({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        phone: '+15557650099',
+        quiet_start: 23,
+        quiet_end: 7,
+      });
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT consent_version, consent_text, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({
+        consent_version: CONSENT_VERSION,
+        consent_text: consentLanguage('text'),
+        quiet_start: 23,
+      });
+
+      // 4) Reloading /me/ AFTER explicit follow-up assent now pre-checks #agree
+      const pageUpgraded = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageUpgraded.els.agree.checked).toBe(true);
+    });
+
+    it('unchecks #agree and requires a fresh affirmative click whenever #phone changes from the consented phone', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'phone-switch@example.invalid');
+      env.DB.sqlite
+        .prepare(
+          `UPDATE users SET phone = '+15550001111', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`,
+        )
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_switch_me', ?, 'text', 'granted', ?, ?, '+15550001111', 22, 7, 'America/New_York', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      // Pre-checked for consented phone A (+15550001111)
+      expect(page.els.agree.checked).toBe(true);
+
+      // Re-formatting the SAME phone A (+1 (555) 000-1111) keeps #agree checked
+      page.els.phone.value = '+1 (555) 000-1111';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(true);
+
+      // Entering a DIFFERENT phone B (+15550002222) immediately unchecks #agree!
+      page.els.phone.value = '+15550002222';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(false);
+
+      // Submitting without clicking #agree shows needAgree and makes ZERO POST /api/consent calls
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // Even if autofill mutates #phone without 'input' after a pre-check, submit guard rejects without fresh click
+      const pageAutofill = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageAutofill.els.agree.checked).toBe(true);
+      pageAutofill.els.phone.value = '+15550002222'; // silent mutation without 'input'
+      pageAutofill.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageAutofill.els.agree.checked).toBe(false);
+      expect(pageAutofill.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageAutofill.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // User clicks #agree for B (+15550002222), then switches to C (+15550003333) -> unchecks again!
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.phone.value = '+15550003333';
+      page.els.phone.dispatch('input');
+      expect(page.els.agree.checked).toBe(false);
+
+      // User clicks #agree affirmatively for B (+15550002222) and submits -> succeeds for B!
+      page.els.phone.value = '+15550002222';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const postCalls = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postCalls).toHaveLength(1);
+      expect(JSON.parse(postCalls[0].body)).toMatchObject({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        phone: '+15550002222',
+      });
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT phone, consent_version FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({
+        phone: '+15550002222',
+        consent_version: CONSENT_VERSION,
+      });
+    });
+
+    it('never shows opt-out confirmation on HTTP 503 (drain unavailable) or HTTP 500 (revoke write failure), and reverts ceiling selector on HTTP 500', async () => {
+      // (a) HTTP 503 on POST /api/consent/opt-out (revoked in D1, but in-flight dispatch drain failed closed):
+      // #consentMsg MUST stay hidden (no premature "Texts are off") while #consentErr shows the error!
+      const env503 = makeWorkerEnv();
+      const member503 = await registerAccount(env503, 'optout-503@example.invalid');
+      env503.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550004444', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member503.userId);
+      env503.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at)
+           VALUES ('cc_503_me', ?, 'text', 'granted', ?, ?, '+15550004444', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member503.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page503 = await bootMePageScript({
+        workerEnv: env503,
+        cookie: member503.cookie,
+      });
+      await flushAsync();
+      expect(page503.els.agree.checked).toBe(true);
+
+      // Inject active inflight_user marker + D1 marker-read outage so POST /api/consent/opt-out returns 503!
+      const simMs = Date.now();
+      env503.__smsClockMs = () => simMs;
+      env503.DB.sqlite
+        .prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           VALUES ('inflight_user', ?, 'inflight:me-optout-503', 1, ?)`,
+        )
+        .run(member503.userId, new Date(simMs + 10_000).toISOString());
+      const realDb503 = env503.DB;
+      env503.DB = {
+        prepare(sql) {
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return { bind() { return { async first() { throw new Error('d1_drain_read_down'); } }; } };
+          }
+          return realDb503.prepare(sql);
+        },
+        batch: (stmts) => realDb503.batch(stmts),
+      };
+
+      page503.els.consentOptOut.dispatch('click');
+      await new Promise((r) => setTimeout(r, 380));
+      await flushAsync();
+      expect(page503.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(page503.els.consentMsg.textContent).toBe('');
+      expect(page503.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page503.els.consentErr.textContent).toContain('opt_out_drain_unavailable');
+      expect(page503.els.agree.checked).toBe(false);
+
+      // (b) HTTP 500 on POST /api/consent/opt-out (revoke D1 write failed -> consent remains 'granted'!):
+      // #consentMsg MUST stay hidden, #consentErr displays the error, and #agree.checked MUST remain true!
+      const env500 = makeWorkerEnv();
+      const member500 = await registerAccount(env500, 'optout-500@example.invalid');
+      env500.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550005555', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member500.userId);
+      env500.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at)
+           VALUES ('cc_500_me', ?, 'text', 'granted', ?, ?, '+15550005555', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member500.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      const page500 = await bootMePageScript({
+        workerEnv: env500,
+        cookie: member500.cookie,
+      });
+      await flushAsync();
+      expect(page500.els.agree.checked).toBe(true);
+
+      const realDb500 = env500.DB;
+      env500.DB = {
+        prepare(sql) {
+          if (/(?:UPDATE|INSERT INTO) contact_consent[\s\S]*'revoked'/i.test(sql) || /INSERT INTO escalation_prefs/i.test(sql)) {
+            return { bind() { return { async run() { throw new Error('d1_write_down'); } }; } };
+          }
+          return realDb500.prepare(sql);
+        },
+        batch: (stmts) => realDb500.batch(stmts),
+      };
+
+      page500.els.consentOptOut.dispatch('click');
+      await flushAsync();
+      expect(page500.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(page500.els.consentMsg.textContent).toBe('');
+      expect(page500.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(page500.els.agree.checked).toBe(true);
+
+      // (c) HTTP 500 on POST /api/escalation reverts #ceiling back to saved value ('text') and marks #ceilingMsg as 'err'
+      expect(page500.els.ceiling.value).toBe('text');
+      page500.els.ceiling.value = 'none';
+      page500.els.ceiling.dispatch('change');
+      await flushAsync();
+      expect(page500.els.ceilingMsg.className).toBe('err');
+      expect(page500.els.ceiling.value).toBe('text');
+    });
+
+    it('never binds #agree to an empty #phone: checking #agree while #phone is empty unchecks on typing and blocks silent autofill submit', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'empty-phone-bind@example.invalid');
+
+      // (a) Brand-new user with empty #phone checks #agree first, then types +15550003333 -> #agree immediately unchecks!
+      const pageTyping = await bootMePageScript({
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageTyping.els.phone.value).toBe('');
+      expect(pageTyping.els.agree.checked).toBe(false);
+
+      pageTyping.els.agree.checked = true;
+      pageTyping.els.agree.dispatch('change');
+      expect(pageTyping.els.agree.checked).toBe(true);
+
+      pageTyping.els.phone.value = '+15550003333';
+      pageTyping.els.phone.dispatch('input');
+      expect(pageTyping.els.agree.checked).toBe(false);
+
+      pageTyping.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageTyping.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageTyping.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // (b) Even if silent autofill populates #phone WITHOUT firing 'input' after #agree was checked on empty #phone, submit unchecks #agree and refuses!
+      const pageSilent = await bootMePageScript({
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      pageSilent.els.agree.checked = true;
+      pageSilent.els.agree.dispatch('change');
+      pageSilent.els.phone.value = '+15550003333'; // no 'input' event
+      pageSilent.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageSilent.els.agree.checked).toBe(false);
+      expect(pageSilent.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(pageSilent.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(0);
+
+      // (c) Clicking #agree AFTER #phone holds +15550003333 binds to +15550003333 and submits cleanly
+      pageSilent.els.agree.checked = true;
+      pageSilent.els.agree.dispatch('change');
+      pageSilent.els.consentForm.dispatch('submit');
+      await flushAsync();
+      expect(pageSilent.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(1);
+    });
+
+    it('prevents a stale pre-checked second tab from silently undoing an opt-out (HTTP 409 needs_fresh_assent) until #agree is freshly clicked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'two-tab-optout@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550007777', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_twotab', ?, 'text', 'granted', ?, ?, '+15550007777', 22, 7, 'America/New_York', '2026-12-08T00:00:00.000Z')`,
+        )
+        .run(member.userId, consentLanguage('text'), CONSENT_VERSION);
+
+      // Boot Tab 1 and Tab 2 while consent is granted (#agree pre-checked in both tabs)
+      const tab1 = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      const tab2 = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(tab1.els.agree.checked).toBe(true);
+      expect(tab2.els.agree.checked).toBe(true);
+
+      // Tab 1 opts out -> D1 contact_consent.status becomes 'revoked'
+      tab1.els.consentOptOut.dispatch('click');
+      await flushAsync();
+      expect(
+        env.DB.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+
+      // Tab 2 (still showing pre-checked #agree) edits quiet hours and clicks Save WITHOUT touching #agree:
+      // sends fresh_assent: false -> server rejects with 409, D1 stays 'revoked', and Tab 2 unchecks #agree + shows #consentErr!
+      tab2.els.quietStart.value = '23';
+      tab2.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const tab2FirstPosts = tab2.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(tab2FirstPosts).toHaveLength(1);
+      expect(JSON.parse(tab2FirstPosts[0].body).fresh_assent).toBe(false);
+      expect(
+        env.DB.sqlite.prepare(`SELECT status, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'revoked', quiet_start: 22 });
+      expect(tab2.els.agree.checked).toBe(false);
+      expect(tab2.els.consentMsg.classList.contains('hidden')).toBe(true);
+      expect(tab2.els.consentErr.classList.contains('hidden')).toBe(false);
+
+      // User in Tab 2 consciously re-checks #agree and clicks Save -> sends fresh_assent: true and re-grants!
+      tab2.els.agree.checked = true;
+      tab2.els.agree.dispatch('change');
+      tab2.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const tab2AllPosts = tab2.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(tab2AllPosts).toHaveLength(2);
+      expect(JSON.parse(tab2AllPosts[1].body).fresh_assent).toBe(true);
+      expect(
+        env.DB.sqlite.prepare(`SELECT status, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'granted', quiet_start: 23 });
+    });
+
+    it('consumes _freshUserAssent when POST /api/consent commits and returns 503 so an intervening STOP cannot be undone by retrying Save without re-checking #agree', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'grant-503-stop@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550008888', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      // 1) User enters phone, checks #agree affirmatively, and clicks Save while D1 drain marker read is down -> grant commits in D1, response is 503!
+      const simMs = Date.now();
+      env.__smsClockMs = () => simMs;
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           VALUES ('inflight_user', ?, 'inflight:grant-503', 1, ?)`,
+        )
+        .run(member.userId, new Date(simMs + 10_000).toISOString());
+
+      const realDb = env.DB;
+      env.DB = {
+        prepare(sql) {
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return { bind() { return { async first() { throw new Error('d1_grant_drain_down'); } }; } };
+          }
+          return realDb.prepare(sql);
+        },
+        batch: (stmts) => realDb.batch(stmts),
+      };
+
+      page.els.phone.value = '+15550008888';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 380));
+      await flushAsync();
+
+      // Grant committed in D1, while UI showed 503 error
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('granted');
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+
+      // 2) Restore healthy D1, clear inflight marker, and simulate user texting STOP (revoking consent in D1)!
+      env.DB = realDb;
+      realDb.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+      realDb.sqlite
+        .prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = datetime('now') WHERE user_id = ? AND channel = 'text'`)
+        .run(member.userId);
+
+      // 3) User retries clicking Save in the SAME tab WITHOUT touching #agree:
+      // MUST send fresh_assent: false -> server returns 409 needs_fresh_assent -> #agree unchecks and D1 stays 'revoked'!
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const postCalls = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postCalls).toHaveLength(2);
+      expect(JSON.parse(postCalls[0].body).fresh_assent).toBe(true);
+      expect(JSON.parse(postCalls[1].body).fresh_assent).toBe(false);
+      expect(page.els.agree.checked).toBe(false);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+    });
+
+    it('blocks rapid double-submit on #consentForm (_consentSaveInFlight + synchronous assent consumption) so a second submit before response 1 resolves cannot undo an intervening STOP', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'double-submit@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550009999', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      // Pause the 1st POST /api/consent AFTER D1 commits 'granted' (inside drainInFlightSmsDispatches)
+      let notifyFirstGrantCommitted;
+      const firstGrantCommitted = new Promise((r) => { notifyFirstGrantCommitted = r; });
+      let releaseFirstGrantDrain;
+      const firstGrantDrainBarrier = new Promise((r) => { releaseFirstGrantDrain = r; });
+
+      const realDb = env.DB;
+      let drainCalls = 0;
+      env.DB = {
+        prepare(sql) {
+          const stmt = realDb.prepare(sql);
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return {
+              bind(...args) {
+                const bound = stmt.bind(...args);
+                return {
+                  ...bound,
+                  async first() {
+                    drainCalls++;
+                    if (drainCalls === 1) {
+                      notifyFirstGrantCommitted();
+                      await firstGrantDrainBarrier;
+                    }
+                    return bound.first();
+                  },
+                };
+              },
+            };
+          }
+          return stmt;
+        },
+        batch: (stmts) => realDb.batch(stmts),
+      };
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      page.els.phone.value = '+15550009999';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+
+      // User double-clicks Save (two submit events before the 1st fetch resolves!)
+      page.els.consentForm.dispatch('submit');
+      page.els.consentForm.dispatch('submit');
+
+      await firstGrantCommitted;
+      // Only ONE POST /api/consent request was dispatched!
+      const inFlightPosts = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(inFlightPosts).toHaveLength(1);
+      expect(JSON.parse(inFlightPosts[0].body).fresh_assent).toBe(true);
+      expect(JSON.parse(inFlightPosts[0].body).assent_nonce).toMatch(/^asnt_/);
+
+      // Intervening STOP arrives while 1st response is still returning, then 1st response finishes
+      realDb.sqlite
+        .prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = datetime('now') WHERE user_id = ? AND channel = 'text'`)
+        .run(member.userId);
+      releaseFirstGrantDrain();
+      await flushAsync();
+
+      // Still only 1 POST /api/consent was sent, and D1 remains 'revoked'!
+      expect(page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(1);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+    });
+
+    it('binds /me/ fresh Save to observed revoked_at so a delayed first Save paused before D1 batch returns 409 on intervening opt-out until #agree is re-checked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'delayed-first-save@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550006666', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      let notifyBatchPaused;
+      const batchPaused = new Promise((r) => { notifyBatchPaused = r; });
+      let releaseBatch;
+      const batchBarrier = new Promise((r) => { releaseBatch = r; });
+      let pauseOnce = true;
+      const realDb = env.DB;
+      env.DB = {
+        prepare: (sql) => realDb.prepare(sql),
+        async batch(stmts) {
+          if (pauseOnce) {
+            pauseOnce = false;
+            notifyBatchPaused();
+            await batchBarrier;
+          }
+          return realDb.batch(stmts);
+        },
+      };
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      page.els.phone.value = '+15550006666';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+
+      await batchPaused;
+
+      // Intervening STOP commits a revoked contact_consent row before the delayed Save's D1 batch runs!
+      const stopRevAt = '2026-12-08T19:10:00.123456789Z';
+      realDb.sqlite
+        .prepare(
+          `INSERT INTO contact_consent (id, user_id, channel, status, consent_text, consent_version, phone, revoked_at, revoke_source)
+           VALUES ('cc_stop_during_save', ?, 'text', 'revoked', '', '', '+15550006666', ?, 'sms')`,
+        )
+        .run(member.userId, stopRevAt);
+
+      releaseBatch();
+      await flushAsync();
+
+      // Delayed Save failed with 409, unchecked #agree, showed #consentErr, and kept D1 'revoked'
+      const postsAfter409 = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postsAfter409).toHaveLength(1);
+      expect(JSON.parse(postsAfter409[0].body)).toMatchObject({
+        fresh_assent: true,
+        expected_revoked_at: null,
+      });
+      expect(page.els.agree.checked).toBe(false);
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+
+      // User consciously re-checks #agree after seeing the opt-out notice and clicks Save -> carries expected_revoked_at: stopRevAt and succeeds!
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const allPosts = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(allPosts).toHaveLength(2);
+      expect(JSON.parse(allPosts[1].body)).toMatchObject({
+        fresh_assent: true,
+        expected_revoked_at: stopRevAt,
+      });
+      expect(
+        realDb.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'granted', revoked_at: null });
     });
   });
 });
