@@ -66,7 +66,7 @@ const nowS = () => Math.floor(Date.now() / 1000);
  * `sendSms` come from consent.js (tests and local runs inject a stub — nothing
  * here ever reaches the carrier on its own).
  */
-export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, normalizePhone, sendSms }) {
+export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, normalizePhone, sendSms, drainInFlightSmsDispatches }) {
   const copy = phoneVerifyCopy();
   const secretOf = (env) => (env && (env.JWT_SECRET || env.JWT_SECRET_NEXT)) || '';
   const limited = (resetAts) => new Response(JSON.stringify({ error: copy.slowDown, code: 'rate_limited' }), {
@@ -168,6 +168,9 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       } catch (err) {
         if (/UNIQUE/i.test((err && err.message) || '')) return jsonResponse({ error: copy.taken, code: 'phone_taken' }, 409);
         throw err;
+      }
+      if (typeof drainInFlightSmsDispatches === 'function') {
+        await drainInFlightSmsDispatches(env, auth.userId);
       }
       return jsonResponse({ ok: true, phone_verified: true, message: copy.verified }, 200);
     } catch (err) {

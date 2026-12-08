@@ -491,6 +491,45 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
   } catch { /* best-effort D1 convergence */ }
 }
 
+/**
+ * Wait for any already-linearized in-flight Telnyx HTTP dispatch for `userId`
+ * (`last_error LIKE '__sms_inflight__:%' | '__sms_esc_inflight__:%'`) to settle
+ * and clear its marker in D1 before returning a web opt-out / preference-change
+ * response, ensuring linearizable opt-out ordering across Worker invocations.
+ */
+export async function drainInFlightSmsDispatches(env, userId) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !userId) return;
+  const hardCapMs = 15_000;
+  const monoNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+    ? () => performance.now()
+    : () => Date.now();
+  const t0 = monoNow();
+  while (monoNow() - t0 < hardCapMs) {
+    let row = null;
+    try {
+      const st = env.DB.prepare(
+        `SELECT last_error FROM commitment_checkins
+          WHERE user_id = ?
+            AND (last_error LIKE '__sms_inflight__:%' OR last_error LIKE '__sms_esc_inflight__:%')
+          LIMIT 1`
+      );
+      if (!st || typeof st.bind !== 'function') return;
+      const bound = st.bind(userId);
+      if (!bound || typeof bound.first !== 'function') return;
+      row = await bound.first();
+    } catch {
+      return;
+    }
+    const marker = row && typeof row.last_error === 'string' ? row.last_error : '';
+    if (!marker) return;
+    const colonIdx = marker.indexOf(':');
+    const untilISO = colonIdx >= 0 ? marker.slice(colonIdx + 1) : '';
+    const untilMs = Date.parse(untilISO);
+    if (Number.isNaN(untilMs) || untilMs <= Date.now()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 export async function sendSms(env, to, text, fromOverride, opts = {}) {
   try {
     if (!env || !env.TELNYX_API_KEY || !(fromOverride || env.TELNYX_FROM_NUMBER)) return false;
@@ -683,6 +722,7 @@ export function registerConsentRoutes(router, ctx) {
       // New quiet hours / timezone: release any hold computed under the old ones
       // so the next tick re-evaluates against what was just saved (FBQ-06).
       await clearHeldCheckins(env, auth.userId);
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         ok: true,
@@ -702,7 +742,13 @@ export function registerConsentRoutes(router, ctx) {
     }
   });
 
-  registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, normalizePhone, sendSms: sendVerificationSms });
+  registerPhoneVerifyRoutes(router, {
+    jsonResponse,
+    requireUser,
+    normalizePhone,
+    sendSms: sendVerificationSms,
+    drainInFlightSmsDispatches,
+  });
 
   // ── OPT OUT (durable revoke) from the app ──
   router.post('/api/consent/opt-out', async (request, env) => {
@@ -718,6 +764,7 @@ export function registerConsentRoutes(router, ctx) {
       }
 
       await revokeConsent(env, { userId: auth.userId, channel, source: 'user' });
+      await drainInFlightSmsDispatches(env, auth.userId);
       return jsonResponse({ ok: true, channel, status: 'revoked', message: optOutConfirmCopy() }, 200);
     } catch (err) {
       console.error('[consent] opt-out error:', err && err.message);
@@ -1230,6 +1277,9 @@ export function registerConsentRoutes(router, ctx) {
               VALUES (?, ?, CURRENT_TIMESTAMP)
          ON CONFLICT(user_id) DO UPDATE SET ceiling = excluded.ceiling, updated_at = CURRENT_TIMESTAMP`
       ).bind(auth.userId, ceiling).run();
+      if (ceiling === 'none') {
+        await drainInFlightSmsDispatches(env, auth.userId);
+      }
       // Stored as chosen; a free person's text rung is shown as Pro and does
       // nothing until Pro is on (the cron enforces the same rule).
       const pro = await isProUser(env, auth.userId);

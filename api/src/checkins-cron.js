@@ -499,6 +499,20 @@ async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
   await recheckDueProRefunds(env, { nowISO, spendFetch: (n) => spendFetch(env, n) });
 }
 
+const SMS_DISPATCH_WINDOW_MS = 12_000;
+const TELNYX_FETCH_TIMEOUT_MS = 10_000;
+
+async function buildSmsIdempotencyKey(mode, rawSeed) {
+  const prefix = mode === 'escalation' ? 'fb-esc-' : 'fb-sched-';
+  const seed = String(rawSeed || 'anon');
+  if (/^[A-Za-z0-9_-]{1,200}$/.test(seed)) {
+    return `${prefix}${seed}`;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 48);
+  return `${prefix}${hex}`;
+}
+
 async function deliverText(env, row, message, opts = {}) {
   const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
   const startedAtMs = (opts && Number.isFinite(opts.startedAtMs)) ? opts.startedAtMs : clockMs();
@@ -536,7 +550,7 @@ async function deliverText(env, row, message, opts = {}) {
     ? opts.latchMode
     : (!opts.isEscalation && opts.claimLeaseUntil && checkinId ? 'scheduled' : null);
   const claimLeaseUntil = (opts && typeof opts.claimLeaseUntil === 'string' && opts.claimLeaseUntil) || null;
-  const claimedEscalatedAt = (opts && typeof opts.claimedEscalatedAt === 'string' && opts.claimedEscalatedAt) || null;
+  const escalationClaimUntil = (opts && typeof opts.escalationClaimUntil === 'string' && opts.escalationClaimUntil) || null;
 
   const readPostMeterState = () => env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
@@ -554,7 +568,8 @@ async function deliverText(env, row, message, opts = {}) {
               WHEN ? = 'escalation' THEN EXISTS (
                 SELECT 1 FROM commitment_checkins ck
                  WHERE ck.id = ? AND ck.user_id = u.id
-                   AND ck.status = 'sent' AND ck.responded_at IS NULL AND ck.escalated_at = ?
+                   AND ck.status = 'sent' AND ck.responded_at IS NULL
+                   AND COALESCE(ck.escalated_at, '') = '' AND ck.escalation_retry_after = ?
               )
               ELSE 1
             END AS occurrence_ok,
@@ -572,7 +587,7 @@ async function deliverText(env, row, message, opts = {}) {
   ).bind(
     commitmentId, commitmentId,
     latchMode, checkinId, claimLeaseUntil,
-    latchMode, checkinId, claimedEscalatedAt,
+    latchMode, checkinId, escalationClaimUntil,
     latchMode,
     latchMode,
     row.user_id,
@@ -663,7 +678,11 @@ async function deliverText(env, row, message, opts = {}) {
   if (checked.blocked) return checked.blocked;
 
   const { recipientTz, nightOpts, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz } = checked;
-  let preLatchedAt = null;
+  const idempotencyKey = await buildSmsIdempotencyKey(
+    opts.isEscalation ? 'escalation' : 'scheduled',
+    checkinId || commitmentId || `${(row && row.user_id) || 'u'}-${opts.nowISO || ''}`,
+  );
+  let markedInFlight = false;
   if (latchMode && checkinId) {
     const consentAndParentExistsSql =
       `AND EXISTS (
@@ -681,32 +700,34 @@ async function deliverText(env, row, message, opts = {}) {
        AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')
        AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`;
     const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz];
+    const dispatchUntilISO = new Date(Date.now() + SMS_DISPATCH_WINDOW_MS).toISOString();
 
     let preLatch = null;
     try {
       if (latchMode === 'scheduled') {
-        preLatchedAt = opts.nowISO || finalNowISO;
+        const marker = `__sms_inflight__:${dispatchUntilISO}`;
         preLatch = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
+              SET last_error = ?
             WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL
               ${consentAndParentExistsSql}`
-        ).bind(preLatchedAt, checkinId, claimLeaseUntil, ...consentBinds).run();
+        ).bind(marker, checkinId, claimLeaseUntil, ...consentBinds).run();
       } else {
+        const marker = `__sms_esc_inflight__:${dispatchUntilISO}`;
         preLatch = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET escalated_at = ?
-            WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?
+              SET last_error = ?
+            WHERE id = ? AND status = 'sent' AND responded_at IS NULL
+              AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?
               ${consentAndParentExistsSql}
               AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'`
-        ).bind(claimedEscalatedAt, checkinId, claimedEscalatedAt, ...consentBinds).run();
+        ).bind(marker, checkinId, escalationClaimUntil, ...consentBinds).run();
       }
     } catch {
       return { status: 'failed', detail: 'pre_send_latch_failed', permanent: false };
     }
 
     if (!changed(preLatch)) {
-      preLatchedAt = null;
       const afterMissNowISO = currentDeliveryNowISO();
       const afterMiss = await readPostMeterState().catch(() => null);
       if (afterMiss) {
@@ -722,18 +743,18 @@ async function deliverText(env, row, message, opts = {}) {
       }
       return { status: 'superseded', detail: 'claim_or_commitment_lost' };
     }
+    markedInFlight = true;
   }
 
-  // Distributed serialization & upstream carrier causality:
-  // `preLatch` above is the atomic SQLite serialization point in Cloudflare D1 (folding
-  // verified phone, granted consent, pinned quiet-hours/timezone, active Pro purchase,
-  // active commitment, and unanswered occurrence state into one D1 statement). Across D1
-  // and external api.telnyx.com there is no cross-vendor two-phase commit (every D1 call
-  // has non-zero RPC return flight after SQLite commits). Any opt-out committed in D1
-  // before `preLatch` is atomically rejected (`changes === 0`, 0 Telnyx calls); any
-  // carrier `STOP` texted by the recipient reaches Telnyx's 10DLC gateway (+17176070456)
-  // ahead of FocusBro's inbound webhook and is blocked upstream at Telnyx with `40300` /
-  // `40310` (handled below as terminal `opted_out` with immediate D1 consent convergence).
+  // Distributed serialization, web-opt-out drain fence & Telnyx Idempotency-Key:
+  // `preLatch` above is the atomic SQLite serialization point in Cloudflare D1 — it stamps
+  // `last_error = '__sms_[esc_]inflight__:' || dispatchUntilISO` WITHOUT setting `status = 'sent'`,
+  // `delivered_at`, or `escalated_at`, so a pre-fetch quiet-hours abort or Worker crash leaves the
+  // row in `'sending'` (or unlatched `escalation_retry_after`) to be reclaimed by lease sweep
+  // (recovering one-shots and recurring check-ins alike). Web opt-out / phone-change routes commit
+  // `status = 'revoked'` first and then call `drainInFlightSmsDispatches` until any active
+  // `__sms_*_inflight__` marker settles, so no web opt-out ever returns while a send is in flight;
+  // carrier `STOP` is blocked upstream at Telnyx (+17176070456) with `40300`/`40310`.
   // Synchronous post-latch clock re-check — ZERO awaits between this check and fetch(...)!
   const postLatchNowISO = currentDeliveryNowISO();
   let postLatchDeferredUntil = null;
@@ -744,12 +765,12 @@ async function deliverText(env, row, message, opts = {}) {
   }
   if (postLatchDeferredUntil !== null) {
     let preLatchRollbackChanged = false;
-    if (preLatchedAt) {
+    if (markedInFlight && latchMode === 'scheduled') {
       const runRollback = () => env.DB.prepare(
         `UPDATE commitment_checkins
-            SET status = 'pending', delivered_at = NULL, attempts = CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END, next_attempt_at = ?, lease_until = NULL
-          WHERE id = ? AND status = 'sent' AND delivered_at = ? AND responded_at IS NULL`
-      ).bind(postLatchDeferredUntil || null, checkinId, preLatchedAt).run();
+            SET status = 'pending', delivered_at = NULL, next_attempt_at = ?, last_error = NULL, lease_until = NULL
+          WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL`
+      ).bind(postLatchDeferredUntil || null, checkinId, claimLeaseUntil).run();
       try {
         const rb = await runRollback();
         preLatchRollbackChanged = changed(rb);
@@ -757,30 +778,58 @@ async function deliverText(env, row, message, opts = {}) {
         try {
           const rbRetry = await runRollback();
           preLatchRollbackChanged = changed(rbRetry);
-        } catch { /* recovered on next healthy tick by recurring-series reconciliation */ }
+        } catch { /* remains status='sending' (delivered_at=NULL); lease sweep recovers one-shot & recurring */ }
+      }
+      return {
+        status: 'deferred',
+        detail: 'quiet_hours',
+        until: postLatchDeferredUntil,
+        preLatchRolledBack: true,
+        preLatchRollbackChanged,
+      };
+    }
+    if (markedInFlight && latchMode === 'escalation') {
+      const runEscRollback = () => env.DB.prepare(
+        `UPDATE commitment_checkins
+            SET escalation_retry_after = ?, last_error = NULL
+          WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+      ).bind(postLatchDeferredUntil || null, checkinId).run();
+      try {
+        await runEscRollback();
+      } catch {
+        try { await runEscRollback(); } catch { /* escalation_retry_after lease expires cleanly */ }
       }
     }
     return {
       status: 'deferred',
       detail: 'quiet_hours',
       until: postLatchDeferredUntil,
-      preLatchRolledBack: Boolean(preLatchedAt),
+      preLatchRolledBack: Boolean(markedInFlight),
       preLatchRollbackChanged,
     };
   }
 
   spendFetch(env);
-  const res = await fetch('https://api.telnyx.com/v2/messages', {
+  const fetchInit = {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
       'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
     },
     body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: outboundText }),
-  }).catch((e) => ({ ok: false, status: 0, _netErr: e && e.message }));
+  };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    fetchInit.signal = AbortSignal.timeout(TELNYX_FETCH_TIMEOUT_MS);
+  }
+  const res = await fetch('https://api.telnyx.com/v2/messages', fetchInit)
+    .catch((e) => ({ ok: false, status: 0, _netErr: (e && e.message) || 'network_error' }));
 
-  if (res.ok) return { status: 'sent', detail: 'text', preLatched: Boolean(preLatchedAt), preLatchedAt };
   const status = Number(res.status) || 0;
+  // HTTP 2xx or 409 Conflict (Telnyx idempotent duplicate in-progress/completed for identical Idempotency-Key)
+  if (res.ok || status === 409) {
+    return { status: 'sent', detail: 'text', idempotencyKey };
+  }
   if (!res._netErr && status >= 400 && status < 500 && typeof res.text === 'function') {
     const errBody = await res.text().catch(() => '');
     if (isTelnyxOptOutRejection(status, errBody)) {
@@ -789,26 +838,18 @@ async function deliverText(env, row, message, opts = {}) {
         status: 'skipped',
         detail: 'opted_out',
         carrierOptOut: true,
-        preLatched: Boolean(preLatchedAt),
-        preLatchedAt,
       };
     }
   }
-  // For scheduled SMS, only an explicit HTTP 4xx response (excluding 408 timeout)
-  // proves Telnyx rejected the request prior to acceptance; network errors, 408,
-  // and 5xx are uncertain and park fail-closed so lease sweep / retry never resends
-  // a potentially queued SMS.
-  const uncertainAcceptance = Boolean(res._netErr) || status === 0 || status === 408 || status >= 500;
-  const permanent = preLatchedAt
-    ? (uncertainAcceptance || isPermanentDeliveryError(status))
-    : (res._netErr ? false : isPermanentDeliveryError(status));
+  // Because every retry of this check-in carries the deterministic `Idempotency-Key`
+  // and identical `{ from, to, text }`, transient 5xx / 408 / 429 / network errors
+  // retry idempotently up to MAX_ATTEMPTS while permanent 4xx errors park failed.
+  const permanent = res._netErr ? false : isPermanentDeliveryError(status);
   return {
     status: 'failed',
     detail: (res._netErr || `telnyx_status_${status}`),
     permanent,
-    preLatched: Boolean(preLatchedAt),
-    preLatchedAt,
-    uncertainAcceptance,
+    idempotencyKey,
   };
 }
 
@@ -1158,13 +1199,10 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     }
 
     // FBQ-05 R2: every finishing write applies only while the row is still ours
-    // — 'sending' under this tick's lease, pre-latched 'sent' under preLatchedAt,
-    // or (no claim taken) still 'pending'.
-    const ours = outcome.preLatched
-      ? { sql: `status = 'sent' AND delivered_at = ?`, binds: [outcome.preLatchedAt] }
-      : claimed
-        ? { sql: `status = 'sending' AND lease_until = ?`, binds: [leaseUntil] }
-        : { sql: `status = 'pending'`, binds: [] };
+    // — 'sending' under this tick's lease, or (no claim taken) still 'pending'.
+    const ours = claimed
+      ? { sql: `status = 'sending' AND lease_until = ?`, binds: [leaseUntil] }
+      : { sql: `status = 'pending'`, binds: [] };
     if (outcome.status === 'sent') {
       // Instrument "the bro showed up" — a delivered nudge is the moat's core
       // signal (IMPROVEMENT_PLAN L1). Recorded on the send itself, whatever the
@@ -1180,15 +1218,13 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     let leftPending = false;
     let batchedNext = false;
     try {
-      if (outcome.status === 'sent' && outcome.preLatched) {
-        summary.sent++;
-        leftPending = true;
-      } else if (outcome.status === 'sent') {
-        const upd = env.DB.prepare(
+      if (outcome.status === 'sent') {
+        const makeSentUpd = () => env.DB.prepare(
           `UPDATE commitment_checkins
               SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
         ).bind(now, row.checkin_id, ...ours.binds);
+        const upd = makeSentUpd();
         // FBQ-09 R2: the finishing write and the next occurrence go in ONE batch
         // (one subrequest, one transaction). The finishing write stays conditional
         // on the lease; the insert only lands if it did. If the batch itself
@@ -1207,7 +1243,13 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             console.error('[checkins-cron] finish batch failed, writing alone:', safeErrorCategory(err));
           }
         }
-        if (!res) res = await upd.run();
+        if (!res) {
+          try {
+            res = await makeSentUpd().run();
+          } catch {
+            res = await makeSentUpd().run();
+          }
+        }
         if (changed(nextRes)) summary.materialized++;
         if (changed(res)) { summary.sent++; leftPending = true; } else summary.superseded++;
       } else if (outcome.status === 'deferred') {
@@ -1217,7 +1259,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         } else {
           const res = await env.DB.prepare(
             `UPDATE commitment_checkins
-                SET status = 'pending', next_attempt_at = ?, lease_until = NULL
+                SET status = 'pending', next_attempt_at = ?, last_error = NULL, lease_until = NULL
               WHERE id = ? AND ${ours.sql}`
           ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
           if (!changed(res)) summary.superseded++;
@@ -1412,13 +1454,16 @@ export async function runEscalations(rawEnv, opts = {}) {
       if (gate.skip) {
         outcome = { status: 'skipped', detail: gate.skip };
       } else {
-        // Claim the row atomically BEFORE any outbound Telnyx send so overlapping ticks
-        // or a post-send D1 write failure can NEVER emit a duplicate follow-up SMS.
+        // Claim the row under an expiring escalation_retry_after lease BEFORE any outbound Telnyx send
+        // (never writing permanent escalated_at before fetch succeeds, so pre-fetch failures recover
+        // while overlapping ticks cannot double-send and retries deduplicate via Telnyx Idempotency-Key).
+        const nowParsedMs = Date.parse(now);
+        const escClaimUntil = new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + SEND_LEASE_MIN * 60 * 1000).toISOString();
         let claim = null;
         try {
           claim = await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
-          ).bind(now, row.checkin_id).run();
+            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
+          ).bind(escClaimUntil, row.checkin_id, now).run();
         } catch (err) {
           console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
           summary.failed++;
@@ -1438,7 +1483,7 @@ export async function runEscalations(rawEnv, opts = {}) {
             expectedPhone: gate.verifiedPhone || null,
             checkinId: row.checkin_id || null,
             commitmentId: row.commitment_id || null,
-            claimedEscalatedAt: now,
+            escalationClaimUntil: escClaimUntil,
             latchMode: 'escalation',
             isEscalation: true,
             clockMs,
@@ -1447,41 +1492,44 @@ export async function runEscalations(rawEnv, opts = {}) {
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
         }
-        // Roll back escalated_at ONLY when deliverText deferred cleanly before any outbound HTTP attempt.
-        // On sent or any transport/uncertain failure, keep escalated_at latched fail-closed.
         if (outcome && outcome.status === 'deferred') {
-          try {
-            await env.DB.prepare(
-              `UPDATE commitment_checkins SET escalated_at = NULL, escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?`
-            ).bind(outcome.until || null, row.checkin_id, now).run();
-          } catch (err) {
-            console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
+          if (!outcome.preLatchRolledBack) {
+            try {
+              await env.DB.prepare(
+                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = NULL WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+              ).bind(outcome.until || null, row.checkin_id).run();
+            } catch (err) {
+              console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
+            }
           }
           summary.deferred++;
+          continue;
+        }
+        if (outcome && outcome.detail === 'pre_send_latch_failed') {
+          try {
+            await env.DB.prepare(
+              `UPDATE commitment_checkins SET last_error = 'pre_send_latch_failed' WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+            ).bind(row.checkin_id).run();
+          } catch { /* lease expires naturally */ }
+          summary.failed++;
           continue;
         }
       }
     }
 
-    if (claimedBeforeSend) {
-      if (outcome.status === 'sent') {
-        try {
-          await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalation_sent_at = ? WHERE id = ? AND escalated_at = ?`
-          ).bind(now, row.checkin_id, now).run();
-        } catch (err) {
-          console.error('[checkins-cron] escalation sent marker failed:', safeErrorCategory(err));
-        }
-      }
-    } else {
+    const writeFinalEscLatch = () => env.DB.prepare(
+      `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ?, escalation_retry_after = NULL, last_error = NULL WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+    ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
+    try {
+      await writeFinalEscLatch();
+    } catch (err) {
       try {
-        await env.DB.prepare(
-          `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ? AND COALESCE(escalated_at, '') = ''`
-        ).bind(now, null, row.checkin_id).run();
-      } catch (err) {
+        await writeFinalEscLatch();
+      } catch {
         console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
       }
     }
+    void claimedBeforeSend;
 
     if (outcome.status === 'sent') {
       summary.escalated++;

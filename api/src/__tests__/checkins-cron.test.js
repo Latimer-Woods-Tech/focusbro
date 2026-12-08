@@ -316,7 +316,7 @@ describe('permanent vs. transient delivery errors', () => {
     expect(up.params[1]).toBe(1);        // attempts bumped to 1
   });
 
-  it('retries a pre-acceptance 429 failure to the cap while parking uncertain 5xx SMS transport fail-closed', async () => {
+  it('still retries transient (429 and 5xx) failures idempotently via Idempotency-Key to the cap', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
     const db429 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
     const s429 = await runDueCheckins({ DB: db429, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
@@ -324,12 +324,14 @@ describe('permanent vs. transient delivery errors', () => {
     expect(s429.failed).toBe(0);
     expect(updateFor(db429, 'ci1').params[0]).toBe('pending');
 
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })));
+    const spy503 = vi.fn(async () => ({ ok: false, status: 503 }));
+    vi.stubGlobal('fetch', spy503);
     const db503 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
     const s503 = await runDueCheckins({ DB: db503, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
-    expect(s503.failed).toBe(1);
-    expect(s503.retry).toBe(0);
-    expect(updateFor(db503, 'ci1').params[0]).toBe('failed');
+    expect(s503.retry).toBe(1);
+    expect(s503.failed).toBe(0);
+    expect(updateFor(db503, 'ci1').params[0]).toBe('pending');
+    expect(spy503.mock.calls[0][1].headers['Idempotency-Key']).toBe('fb-sched-ci1');
   });
 });
 
