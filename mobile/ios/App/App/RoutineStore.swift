@@ -1,0 +1,298 @@
+import Foundation
+
+/// Validation failures when parsing untrusted morning routine input from the web bridge or disk.
+public enum RoutineError: Error, Equatable {
+    case hour
+    case minute
+    case steps
+    case step
+    case todayListTwice
+    case todayListLabel
+    case kind
+    case label
+    case labelLength
+    case labelChar
+}
+
+/// APP-LOCK1 Mechanism A morning routine model (iOS parity with Android `Routine.java`).
+/// Nothing on the iPhone is blocked in Mechanism A: the routine is a calm morning nudge with
+/// a native checklist screen and always-available skip and off controls.
+public struct Routine: Equatable {
+
+    public enum Kind: String, Equatable {
+        case todayList = "today-list"
+        case manual = "manual"
+    }
+
+    public struct Step: Equatable {
+        public let kind: Kind
+        /// The person's own words for a manual step (shown only on the native screen); empty for `.todayList`.
+        public let label: String
+
+        public init(kind: Kind, label: String) {
+            self.kind = kind
+            self.label = label
+        }
+    }
+
+    public static let maxSteps = 3
+    public static let maxLabel = 60
+
+    public let hour: Int
+    public let minute: Int
+    public let steps: [Step]
+
+    private init(hour: Int, minute: Int, steps: [Step]) {
+        self.hour = hour
+        self.minute = minute
+        self.steps = steps
+    }
+
+    /// Validate a routine from untrusted input:
+    /// - `hour` in `0...23`
+    /// - `minute` in `0...59`
+    /// - `1...3` steps
+    /// - at most one `"today-list"` step (with empty label)
+    /// - `"manual"` step labels `1...60` trimmed printable ASCII characters (`0x20...0x7E`)
+    public static func of(hour: Int, minute: Int, rawSteps: [(String, String)]) throws -> Routine {
+        guard (0...23).contains(hour) else { throw RoutineError.hour }
+        guard (0...59).contains(minute) else { throw RoutineError.minute }
+        guard !rawSteps.isEmpty && rawSteps.count <= maxSteps else { throw RoutineError.steps }
+
+        var parsed: [Step] = []
+        parsed.reserveCapacity(rawSteps.count)
+        var seenTodayList = false
+
+        for (rawKind, rawLabel) in rawSteps {
+            if rawKind == Kind.todayList.rawValue {
+                if seenTodayList { throw RoutineError.todayListTwice }
+                if !rawLabel.isEmpty { throw RoutineError.todayListLabel }
+                seenTodayList = true
+                parsed.append(Step(kind: .todayList, label: ""))
+            } else if rawKind == Kind.manual.rawValue {
+                let clean = try validateLabel(rawLabel)
+                parsed.append(Step(kind: .manual, label: clean))
+            } else {
+                throw RoutineError.kind
+            }
+        }
+
+        return Routine(hour: hour, minute: minute, steps: parsed)
+    }
+
+    private static func validateLabel(_ raw: String) throws -> String {
+        for scalar in raw.unicodeScalars {
+            guard (0x20...0x7E).contains(scalar.value) else {
+                throw RoutineError.labelChar
+            }
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !trimmed.isEmpty && trimmed.count <= maxLabel else {
+            throw RoutineError.labelLength
+        }
+        return trimmed
+    }
+}
+
+/// Minimal key-value abstraction backing `RoutineStore` so tests can inject an in-memory map.
+public protocol RoutineKeyValueStore: AnyObject {
+    func get(_ key: String) -> String?
+    func putAll(_ values: [String: String])
+    func clear()
+}
+
+/// Device-only `UserDefaults` backing store isolated in dedicated suite `"net.focusbro.app.focuslock"`.
+/// Never uses iCloud KVS, and marks the backing preferences plist excluded from iCloud/iTunes backups.
+public final class UserDefaultsRoutineKv: RoutineKeyValueStore {
+
+    public static let suiteName = "net.focusbro.app.focuslock"
+
+    private static let knownKeys = [
+        "v", "hh", "mm", "n",
+        "k0", "l0", "k1", "l1", "k2", "l2",
+        "d0", "d1", "d2",
+        "day", "skip"
+    ]
+
+    private let defaults: UserDefaults
+
+    public init(suiteName: String = UserDefaultsRoutineKv.suiteName) {
+        self.defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        Self.excludeSuitePlistFromBackup(suiteName: suiteName)
+    }
+
+    public func get(_ key: String) -> String? {
+        return defaults.string(forKey: key)
+    }
+
+    public func putAll(_ values: [String: String]) {
+        for (key, value) in values {
+            defaults.set(value, forKey: key)
+        }
+        Self.excludeSuitePlistFromBackup(suiteName: Self.suiteName)
+    }
+
+    public func clear() {
+        for key in Self.knownKeys {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.removePersistentDomain(forName: Self.suiteName)
+        Self.excludeSuitePlistFromBackup(suiteName: Self.suiteName)
+    }
+
+    private static func excludeSuitePlistFromBackup(suiteName: String) {
+        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let preferencesDir = libraryURL.appendingPathComponent("Preferences", isDirectory: true)
+        var plistURL = preferencesDir.appendingPathComponent("\(suiteName).plist", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: plistURL.path) else {
+            return
+        }
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? plistURL.setResourceValues(resourceValues)
+    }
+}
+
+/// Single device-only copy of the routine and today's completion (iOS parity with Android `RoutineStore.java`).
+/// Completion is retained for TODAY ONLY (`yyyy-MM-dd`); any earlier or later stored date is dropped on read/write.
+/// `"Turn routine off"` (`disable()`) wipes every stored key.
+public final class RoutineStore {
+
+    public static let suiteName = UserDefaultsRoutineKv.suiteName
+    static let version = "1"
+
+    private let kv: RoutineKeyValueStore
+
+    public init(kv: RoutineKeyValueStore = UserDefaultsRoutineKv()) {
+        self.kv = kv
+    }
+
+    /// Local calendar date formatted as `YYYY-MM-DD`.
+    public static func todayString(now: Date = Date(), calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: now)
+    }
+
+    /// Save a new routine and reset any prior completion so old ticks never carry over.
+    public func save(_ routine: Routine) {
+        kv.clear()
+        var values: [String: String] = [
+            "v": Self.version,
+            "hh": String(routine.hour),
+            "mm": String(routine.minute),
+            "n": String(routine.steps.count)
+        ]
+        for (index, step) in routine.steps.enumerated() {
+            values["k\(index)"] = step.kind.rawValue
+            values["l\(index)"] = step.label
+        }
+        kv.putAll(values)
+    }
+
+    /// Load the active routine, or `nil` when off. Unknown version or corrupt fields clear the store and read as off.
+    public func load() -> Routine? {
+        guard let storedVersion = kv.get("v") else { return nil }
+        guard storedVersion == Self.version,
+              let nRaw = kv.get("n"), let count = Int(nRaw),
+              let hhRaw = kv.get("hh"), let hour = Int(hhRaw),
+              let mmRaw = kv.get("mm"), let minute = Int(mmRaw),
+              count >= 1 && count <= Routine.maxSteps else {
+            kv.clear()
+            return nil
+        }
+        var rawSteps: [(String, String)] = []
+        rawSteps.reserveCapacity(count)
+        for index in 0..<count {
+            guard let kind = kv.get("k\(index)"), let label = kv.get("l\(index)") else {
+                kv.clear()
+                return nil
+            }
+            rawSteps.append((kind, label))
+        }
+        do {
+            return try Routine.of(hour: hour, minute: minute, rawSteps: rawSteps)
+        } catch {
+            kv.clear()
+            return nil
+        }
+    }
+
+    /// `"Turn routine off"`: deletes the routine and every completion flag.
+    public func disable() {
+        kv.clear()
+    }
+
+    /// Today's completion flags, one per step; drops stale dates first. Empty when off.
+    public func doneToday(today: String) -> [Bool] {
+        guard let routine = load() else { return [] }
+        roll(today: today, stepCount: routine.steps.count)
+        return (0..<routine.steps.count).map { index in
+            kv.get("d\(index)") == "1"
+        }
+    }
+
+    public func skippedToday(today: String) -> Bool {
+        guard let routine = load() else { return false }
+        roll(today: today, stepCount: routine.steps.count)
+        return kv.get("skip") == "1"
+    }
+
+    /// Web `/me/` reported a dateless today-list tick; the date is stamped natively here.
+    @discardableResult
+    public func ticked(today: String) -> Bool {
+        guard let routine = load() else { return false }
+        for (index, step) in routine.steps.enumerated() where step.kind == .todayList {
+            return mark(today: today, index: index, stepCount: routine.steps.count)
+        }
+        return false
+    }
+
+    /// Mark a manual step done from the NATIVE SwiftUI screen (never reachable from the web bridge).
+    @discardableResult
+    public func completeManual(today: String, index: Int) -> Bool {
+        guard let routine = load(),
+              index >= 0,
+              index < routine.steps.count,
+              routine.steps[index].kind == .manual else {
+            return false
+        }
+        return mark(today: today, index: index, stepCount: routine.steps.count)
+    }
+
+    /// Skip the routine for today from the NATIVE SwiftUI screen (never reachable from the web bridge).
+    public func skipToday(today: String) {
+        guard let routine = load() else { return }
+        roll(today: today, stepCount: routine.steps.count)
+        kv.putAll([
+            "day": today,
+            "skip": "1"
+        ])
+    }
+
+    private func mark(today: String, index: Int, stepCount: Int) -> Bool {
+        roll(today: today, stepCount: stepCount)
+        kv.putAll([
+            "day": today,
+            "d\(index)": "1"
+        ])
+        return true
+    }
+
+    private func roll(today: String, stepCount: Int) {
+        guard let storedDay = kv.get("day"), storedDay != today else { return }
+        var reset: [String: String] = [
+            "day": today,
+            "skip": ""
+        ]
+        for index in 0..<stepCount {
+            reset["d\(index)"] = ""
+        }
+        kv.putAll(reset)
+    }
+}
