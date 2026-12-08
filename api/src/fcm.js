@@ -14,10 +14,12 @@
 import { b64ToBytes, bytesToB64url, PUSH_TIMEOUT_MS } from './webpush.js';
 
 const ENC = new TextEncoder();
+const DEC = new TextDecoder();
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const PROJECT_ID_RE = /^[a-zA-Z0-9-]+$/;
 const MAX_CACHE_ENTRIES = 8;
+const MAX_FCM_RESPONSE_BYTES = 64 * 1024;
 
 /** In-isolate OAuth2 token cache keyed by projectId:clientEmail. */
 const tokenCache = new Map();
@@ -109,24 +111,87 @@ function pemToPkcs8Bytes(pem) {
   return b64ToBytes(stripped);
 }
 
-async function fetchWithTimeout(fetchFn, url, init, timeoutMs) {
+async function readBoundedResponseJson(res) {
+  if (!res) return null;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          total += value.byteLength;
+          if (total > MAX_FCM_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    if (total === 0) return null;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    try {
+      return JSON.parse(DEC.decode(merged));
+    } catch {
+      return null;
+    }
+  }
+  if (typeof res.text === 'function') {
+    const txt = await res.text().catch(() => '');
+    if (!txt || txt.length > MAX_FCM_RESPONSE_BYTES) return null;
+    try { return JSON.parse(txt); } catch { return null; }
+  }
+  if (typeof res.json === 'function') {
+    return await res.json().catch(() => null);
+  }
+  return null;
+}
+
+async function fetchJsonWithTimeout(fetchFn, url, init, timeoutMs) {
   let timer;
+  let activeBody = null;
   const ctl = new AbortController();
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => {
       ctl.abort();
-      resolve({ ok: false, status: 0, _netErr: 'fcm_timeout' });
+      if (activeBody && typeof activeBody.cancel === 'function') {
+        activeBody.cancel().catch(() => {});
+      }
+      resolve({ ok: false, status: 0, json: null, _netErr: 'fcm_timeout' });
     }, timeoutMs);
   });
-  try {
-    return await Promise.race([
-      fetchFn(url, { ...init, signal: ctl.signal }).catch((e) => ({
+  const work = (async () => {
+    try {
+      const res = await fetchFn(url, { ...init, signal: ctl.signal });
+      activeBody = res && res.body;
+      const json = await readBoundedResponseJson(res);
+      return {
+        ok: Boolean(res && res.ok),
+        status: (res && res.status) || 0,
+        json,
+        _netErr: res && res._netErr,
+      };
+    } catch (e) {
+      return {
         ok: false,
         status: 0,
-        _netErr: (e && e.message) || 'fcm_network_error',
-      })),
-      timeout,
-    ]);
+        json: null,
+        _netErr: ctl.signal.aborted ? 'fcm_timeout' : ((e && e.message) || 'fcm_network_error'),
+      };
+    }
+  })();
+  try {
+    return await Promise.race([work, timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -190,7 +255,7 @@ async function mintFcmAccessToken(serviceAccount, cacheKey, opts) {
   const assertion = `${signingInput}.${bytesToB64url(new Uint8Array(sigBuf))}`;
 
   if (typeof opts.onSubrequest === 'function') opts.onSubrequest();
-  const res = await fetchWithTimeout(
+  const res = await fetchJsonWithTimeout(
     fetchFn,
     GOOGLE_TOKEN_URL,
     {
@@ -205,7 +270,7 @@ async function mintFcmAccessToken(serviceAccount, cacheKey, opts) {
     throw new Error(res._netErr || `fcm_oauth_status_${res.status || 0}`);
   }
 
-  const json = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+  const json = res.json;
   if (!json || typeof json.access_token !== 'string' || !json.access_token) {
     throw new Error('fcm_oauth_missing_token');
   }
@@ -269,7 +334,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
 
     if (typeof opts.onSubrequest === 'function') opts.onSubrequest();
     const url = `https://fcm.googleapis.com/v1/projects/${account.projectId}/messages:send`;
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout(
       fetchFn,
       url,
       {
@@ -284,7 +349,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
     );
 
     if (res.ok) {
-      const okJson = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+      const okJson = res.json;
       return {
         ok: true,
         status: res.status || 200,
@@ -293,7 +358,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
       };
     }
 
-    const errJson = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+    const errJson = res.json;
     const details = Array.isArray(errJson?.error?.details) ? errJson.error.details : [];
     const unregistered = details.some(
       (d) =>
