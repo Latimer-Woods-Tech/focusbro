@@ -40,93 +40,58 @@ function truncateGsm7(text, maxSeptets, ellipsis = '...') {
   const ellCost = ellipsis ? measureSmsSegments(ellipsis).units : 0;
   const target = maxSeptets > ellCost + 2 ? maxSeptets - ellCost : maxSeptets;
   const useEll = maxSeptets > ellCost + 2 ? ellipsis : '';
-  let used = 0;
-  let out = '';
-  for (const ch of text) {
-    const cost = GSM7_EXT.has(ch) ? 2 : 1;
-    if (used + cost > target) break;
-    out += ch;
-    used += cost;
-  }
+  let used = 0; let out = '';
+  for (const ch of text) { const cost = GSM7_EXT.has(ch) ? 2 : 1; if (used + cost > target) break; out += ch; used += cost; }
   return out.trimEnd() + useEll;
 }
 
 function truncateUcs2(text, maxUnits, ellipsis = '...') {
   if (text.length <= maxUnits) return text;
   let marker = '';
-  if (maxUnits >= 12) {
-    if (text.includes('🔥')) marker = ' 🔥';
-    else if (text.includes('💪')) marker = ' 💪';
-  }
+  if (maxUnits >= 12) { if (text.includes('🔥')) marker = ' 🔥'; else if (text.includes('💪')) marker = ' 💪'; }
   const avail = maxUnits - marker.length;
   const ellLen = ellipsis ? ellipsis.length : 0;
   const target = avail > ellLen + 2 ? avail - ellLen : avail;
   const useEll = avail > ellLen + 2 ? ellipsis : '';
-  let used = 0;
-  let out = '';
-  for (const ch of text) {
-    if (used + ch.length > target) break;
-    out += ch;
-    used += ch.length;
-  }
+  let used = 0; let out = '';
+  for (const ch of text) { if (used + ch.length > target) break; out += ch; used += ch.length; }
   const trimmed = out.trimEnd();
-  const needMarker = marker && !trimmed.includes(marker.trim());
-  return trimmed + useEll + (needMarker ? marker : '');
+  return trimmed + useEll + (marker && !trimmed.includes(marker.trim()) ? marker : '');
 }
 
-/**
- * Fit variable prefix + intact reply/STOP suffix into <= 1 billed SMS segment.
- * Truncates ONLY prefix before appending suffix when suffix fits in 1 segment.
- */
 export function fitSingleSegmentSms(prefixRaw, suffixRaw = '', { separator = ' ', ellipsis = '...', normalizeTypographyIfNeeded = false } = {}) {
   let prefix = String(prefixRaw == null ? '' : prefixRaw);
   let suffix = String(suffixRaw == null ? '' : suffixRaw);
-
   const join = (p, s) => (p && s ? `${p}${separator}${s}` : (p || s));
   let candidate = join(prefix, suffix);
   if (measureSmsSegments(candidate).segments <= 1) return candidate;
-
   if (normalizeTypographyIfNeeded) {
-    const normP = normalizeTypographicGsm7(prefix);
-    const normS = normalizeTypographicGsm7(suffix);
+    const normP = normalizeTypographicGsm7(prefix); const normS = normalizeTypographicGsm7(suffix);
     const normCand = join(normP, normS);
     if (measureSmsSegments(normCand).encoding === 'gsm7') {
-      prefix = normP;
-      suffix = normS;
-      candidate = normCand;
+      prefix = normP; suffix = normS; candidate = normCand;
       if (measureSmsSegments(candidate).segments <= 1) return candidate;
     }
   }
-
-  const allGsm7 = measureSmsSegments(prefix).encoding === 'gsm7'
-    && measureSmsSegments(suffix).encoding === 'gsm7'
-    && measureSmsSegments(separator).encoding === 'gsm7'
-    && measureSmsSegments(ellipsis).encoding === 'gsm7';
-
-  if (!suffix) {
-    return allGsm7 ? truncateGsm7(prefix, 160, ellipsis) : truncateUcs2(prefix, 70, ellipsis);
-  }
-
+  const allGsm7 = [prefix, suffix, separator, ellipsis].every((s) => measureSmsSegments(s).encoding === 'gsm7');
+  if (!suffix) return allGsm7 ? truncateGsm7(prefix, 160, ellipsis) : truncateUcs2(prefix, 70, ellipsis);
   if (allGsm7) {
     const suffixUnits = measureSmsSegments(suffix).units;
     if (suffixUnits >= 160) return truncateGsm7(suffix, 160, '');
-    const sepUnits = prefix ? measureSmsSegments(separator).units : 0;
-    const budget = 160 - suffixUnits - sepUnits;
-    if (budget <= 0) return suffix;
-    return `${truncateGsm7(prefix, budget, ellipsis)}${separator}${suffix}`;
+    const budget = 160 - suffixUnits - (prefix ? measureSmsSegments(separator).units : 0);
+    return budget <= 0 ? suffix : `${truncateGsm7(prefix, budget, ellipsis)}${separator}${suffix}`;
   }
-
-  // UCS-2 (70 UTF-16 code units)
   if (suffix.length >= 70) return truncateUcs2(suffix, 70, '');
-  const sepLen = prefix ? separator.length : 0;
-  const budget = 70 - suffix.length - sepLen;
-  if (budget <= 0) return suffix;
-  return `${truncateUcs2(prefix, budget, ellipsis)}${separator}${suffix}`;
+  const budget = 70 - suffix.length - (prefix ? separator.length : 0);
+  return budget <= 0 ? suffix : `${truncateUcs2(prefix, budget, ellipsis)}${separator}${suffix}`;
 }
 
-export async function hashSmsScopeKey(raw) {
+export async function hashSmsScopeKey(raw, env) {
+  const secret = env && (env.SMS_SCOPE_SECRET || env.JWT_SECRET || env.JWT_SECRET_NEXT);
   const bytes = new TextEncoder().encode(`sms-scope:${String(raw || '')}`);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const digest = secret
+    ? await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', new TextEncoder().encode(String(secret)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), bytes)
+    : await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -146,26 +111,19 @@ function parseUtcBuckets(nowISO) {
 export async function readSmsCounterTotals(env, { scopeKey = 'all', secondaryScopeKey = null, nowISO } = {}) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function') throw new Error('missing_db');
   const { dayBucket, monthBucket } = parseUtcBuckets(nowISO);
-  const hashedKey = scopeKey === 'all' ? 'all' : await hashSmsScopeKey(scopeKey);
+  const hashedKey = scopeKey === 'all' ? 'all' : await hashSmsScopeKey(scopeKey, env);
   const hashedSecondary = (secondaryScopeKey && secondaryScopeKey !== 'all' && String(secondaryScopeKey) !== String(scopeKey))
-    ? await hashSmsScopeKey(secondaryScopeKey) : hashedKey;
+    ? await hashSmsScopeKey(secondaryScopeKey, env) : hashedKey;
   const row = await env.DB.prepare(
-    `SELECT
-       MAX(COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0),
-           COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date = ?2), 0)) AS user_day,
-       MAX(COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0),
-           COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date >= date(?2, '-29 days')), 0)) AS user_30d,
+    `SELECT MAX(COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0), COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date = ?2), 0)) AS user_day,
+       MAX(COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0), COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?4 AND bucket_date >= date(?2, '-29 days')), 0)) AS user_30d,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) AS global_day,
        COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) AS global_month`
   ).bind(hashedKey, dayBucket, monthBucket, hashedSecondary).first();
   if (!row) return { user_day: 0, user_30d: 0, global_day: 0, global_month: 0, dayBucket, monthBucket };
-  return {
-    user_day: Number(row.user_day) || 0, user_30d: Number(row.user_30d) || 0,
-    global_day: Number(row.global_day) || 0, global_month: Number(row.global_month) || 0, dayBucket, monthBucket,
-  };
+  return { user_day: Number(row.user_day) || 0, user_30d: Number(row.user_30d) || 0, global_day: Number(row.global_day) || 0, global_month: Number(row.global_month) || 0, dayBucket, monthBucket };
 }
 
-/** Atomically check and reserve segments across user_id + phone + global caps via DB.batch (fail-closed). */
 export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = null, segments = 1, nowISO } = {}) {
   const seg = Number(segments) || 0;
   if (!scopeKey || seg < 1 || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
@@ -173,59 +131,16 @@ export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = nu
     return { allowed: false, reason: 'refused_db_error' };
   }
   const { iso, dayBucket, monthBucket } = parseUtcBuckets(nowISO);
-  const key = await hashSmsScopeKey(scopeKey);
-  const key2 = (secondaryScopeKey && String(secondaryScopeKey) !== String(scopeKey))
-    ? await hashSmsScopeKey(secondaryScopeKey)
-    : key;
+  const key = await hashSmsScopeKey(scopeKey, env);
+  const key2 = (secondaryScopeKey && String(secondaryScopeKey) !== String(scopeKey)) ? await hashSmsScopeKey(secondaryScopeKey, env) : key;
   const stamp = `${iso}#${randomNonce()}`;
-
   try {
-    // s1 conditionally inserts/increments the primary user/phone bucket ONLY when ALL caps
-    // (including secondaryScopeKey when distinct) have room, stamping updated_at = stamp.
-    const s1 = env.DB.prepare(
-      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-       SELECT 'user', ?1, ?2, ?4, ?5
-        WHERE COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY}
-          AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D}
-          AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY}
-          AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D}
-          AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.GLOBAL_DAILY}
-          AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) + ?4 <= ${SMS_CAPS.GLOBAL_MONTHLY}
-       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
-         segments = sms_send_counters.segments + excluded.segments,
-         updated_at = excluded.updated_at`
-    ).bind(key, dayBucket, monthBucket, seg, stamp, key2);
-
-    const s2 = env.DB.prepare(
-      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-       SELECT 'global', 'all', ?2, ?3, ?4
-        WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2 AND updated_at = ?4)
-       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
-         segments = sms_send_counters.segments + excluded.segments,
-         updated_at = excluded.updated_at`
-    ).bind(key, dayBucket, seg, stamp);
-
-    const s3 = env.DB.prepare(
-      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-       SELECT 'global', 'all', ?3, ?4, ?5
-        WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2 AND updated_at = ?5)
-       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
-         segments = sms_send_counters.segments + excluded.segments,
-         updated_at = excluded.updated_at`
-    ).bind(key, dayBucket, monthBucket, seg, stamp);
-
+    const s1 = env.DB.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) SELECT 'user', ?1, ?2, ?4, ?5 WHERE COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY} AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D} AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.USER_DAILY} AND COALESCE((SELECT SUM(segments) FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?6 AND bucket_date >= date(?2, '-29 days')), 0) + ?4 <= ${SMS_CAPS.USER_30D} AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?2), 0) + ?4 <= ${SMS_CAPS.GLOBAL_DAILY} AND COALESCE((SELECT segments FROM sms_send_counters WHERE scope = 'global' AND scope_key = 'all' AND bucket_date = ?3), 0) + ?4 <= ${SMS_CAPS.GLOBAL_MONTHLY} ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET segments = sms_send_counters.segments + excluded.segments, updated_at = excluded.updated_at`).bind(key, dayBucket, monthBucket, seg, stamp, key2);
+    const s2 = env.DB.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) SELECT 'global', 'all', ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2 AND updated_at = ?4) ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET segments = sms_send_counters.segments + excluded.segments, updated_at = excluded.updated_at`).bind(key, dayBucket, seg, stamp);
+    const s3 = env.DB.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) SELECT 'global', 'all', ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?2 AND updated_at = ?5) ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET segments = sms_send_counters.segments + excluded.segments, updated_at = excluded.updated_at`).bind(key, dayBucket, monthBucket, seg, stamp);
     const batchStmts = [s1, s2, s3];
-    if (key2 !== key) {
-      const s1b = env.DB.prepare(
-        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-         SELECT 'user', ?2, ?3, ?4, ?5
-          WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?3 AND updated_at = ?5)
-         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
-           segments = sms_send_counters.segments + excluded.segments,
-           updated_at = excluded.updated_at`
-      ).bind(key, key2, dayBucket, seg, stamp);
-      batchStmts.push(s1b);
-    }
+    if (key2 !== key) batchStmts.push(env.DB.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) SELECT 'user', ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sms_send_counters WHERE scope = 'user' AND scope_key = ?1 AND bucket_date = ?3 AND updated_at = ?5) ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET segments = sms_send_counters.segments + excluded.segments, updated_at = excluded.updated_at`).bind(key, key2, dayBucket, seg, stamp));
+    batchStmts.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE length(bucket_date) = 10 AND bucket_date < date(?1, '-31 days')`).bind(dayBucket));
 
     const res = await env.DB.batch(batchStmts);
     if (!Array.isArray(res) || res.length < batchStmts.length || !res[0] || !res[0].meta) {
@@ -255,7 +170,6 @@ export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = nu
   }
 }
 
-/** Inbound webhook loop guard (<=1 unclear/checkin_id, <=3 replies/phone/rolling 60m; fail-closed). */
 export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = null, isUnclear = false, nowISO } = {}) {
   if (!phone || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
     console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', detail: 'loop_guard_db_missing' }));
@@ -263,32 +177,17 @@ export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = nul
   }
   const { iso, ms } = parseUtcBuckets(nowISO);
   const cutoff = new Date(ms - SMS_CAPS.REPLY_WINDOW_MINUTES * 60 * 1000).toISOString();
-  const hPhone = await hashSmsScopeKey(phone);
-  const pLo = `phone:${hPhone}:`;
-  const pHi = `phone:${hPhone};`;
-  const slotKey = `${pLo}${iso}#${randomNonce()}`;
-
+  const uCutoff = new Date(ms - 48 * 3600 * 1000).toISOString();
+  const hPhone = await hashSmsScopeKey(phone, env);
+  const pLo = `phone:${hPhone}:`; const pHi = `phone:${hPhone};`; const slotKey = `${pLo}${iso}#${randomNonce()}`;
   try {
-    const pruneStmt = env.DB.prepare(
-      `DELETE FROM sms_reply_guard WHERE guard_key >= ?1 AND guard_key < ?2 AND window_start <= ?3`
-    ).bind(pLo, pHi, cutoff);
-
+    const pruneStmt = env.DB.prepare(`DELETE FROM sms_reply_guard WHERE (guard_key >= 'phone:' AND guard_key < 'phone;' AND window_start <= ?1) OR (guard_key >= 'unclear:' AND guard_key < 'unclear;' AND window_start <= ?2)`).bind(cutoff, uCutoff);
     if (isUnclear && checkinId) {
-      const unclearKey = `unclear:${await hashSmsScopeKey(checkinId)}`;
+      const unclearKey = `unclear:${await hashSmsScopeKey(checkinId, env)}`;
       const res = await env.DB.batch([
         pruneStmt,
-        env.DB.prepare(
-          `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
-           SELECT ?1, 1, ?2, ?3
-            WHERE COALESCE((SELECT count FROM sms_reply_guard WHERE guard_key = ?1), 0) < ${SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT}
-              AND (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?4 AND guard_key < ?5 AND window_start > ?6) < ${SMS_CAPS.REPLY_WINDOW_LIMIT}
-           ON CONFLICT(guard_key) DO UPDATE SET count = sms_reply_guard.count + 1, updated_at = excluded.updated_at`
-        ).bind(unclearKey, iso, slotKey, pLo, pHi, cutoff),
-        env.DB.prepare(
-          `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
-           SELECT ?1, 1, ?2, ?2
-            WHERE EXISTS (SELECT 1 FROM sms_reply_guard WHERE guard_key = ?3 AND updated_at = ?1)`
-        ).bind(slotKey, iso, unclearKey),
+        env.DB.prepare(`INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at) SELECT ?1, 1, ?2, ?3 WHERE COALESCE((SELECT count FROM sms_reply_guard WHERE guard_key = ?1), 0) < ${SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT} AND (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?4 AND guard_key < ?5 AND window_start > ?6) < ${SMS_CAPS.REPLY_WINDOW_LIMIT} ON CONFLICT(guard_key) DO UPDATE SET count = sms_reply_guard.count + 1, updated_at = excluded.updated_at`).bind(unclearKey, iso, slotKey, pLo, pHi, cutoff),
+        env.DB.prepare(`INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at) SELECT ?1, 1, ?2, ?2 WHERE EXISTS (SELECT 1 FROM sms_reply_guard WHERE guard_key = ?3 AND updated_at = ?1)`).bind(slotKey, iso, unclearKey),
       ]);
       if (!res || !res[2] || !res[2].meta || !(Number(res[2].meta.changes) > 0)) {
         const uRow = await env.DB.prepare(`SELECT count FROM sms_reply_guard WHERE guard_key = ?1`).bind(unclearKey).first();
@@ -299,14 +198,9 @@ export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = nul
       }
       return { allowed: true };
     }
-
     const res = await env.DB.batch([
       pruneStmt,
-      env.DB.prepare(
-        `INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at)
-         SELECT ?1, 1, ?2, ?2
-          WHERE (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?3 AND guard_key < ?4 AND window_start > ?5) < ${SMS_CAPS.REPLY_WINDOW_LIMIT}`
-      ).bind(slotKey, iso, pLo, pHi, cutoff),
+      env.DB.prepare(`INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at) SELECT ?1, 1, ?2, ?2 WHERE (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?3 AND guard_key < ?4 AND window_start > ?5) < ${SMS_CAPS.REPLY_WINDOW_LIMIT}`).bind(slotKey, iso, pLo, pHi, cutoff),
     ]);
     if (!res || !res[1] || !res[1].meta || !(Number(res[1].meta.changes) > 0)) {
       console.warn(JSON.stringify({ event: 'sms_loop_guard_suppressed', reason: 'phone_hourly_limit' }));

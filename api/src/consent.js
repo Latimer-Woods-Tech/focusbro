@@ -401,32 +401,13 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
     if (!to || !text) return false;
 
     const isOtp = opts && opts.bypassOutboundGate === 'otp';
-    const isCompliance = Boolean(opts && opts.allowWhenOutboundOff === true);
-
-    if (!isOtp && !isCompliance && !isSmsOutboundEnabled(env)) {
-      return false;
-    }
-
-    const suffix = (opts && typeof opts.suffix === 'string') ? opts.suffix : '';
-    const outboundText = isOtp
-      ? String(text)
-      : fitSingleSegmentSms(text, suffix, { normalizeTypographyIfNeeded: true });
-
+    if (!isOtp && !(opts && opts.allowWhenOutboundOff === true) && !isSmsOutboundEnabled(env)) return false;
+    const outboundText = isOtp ? String(text) : fitSingleSegmentSms(text, (opts && typeof opts.suffix === 'string') ? opts.suffix : '', { normalizeTypographyIfNeeded: true });
     if (!isOtp && opts && opts.inboundLoopGuard) {
-      const loop = await checkAndRecordReplyLoopGuard(env, {
-        phone: to,
-        checkinId: opts.checkinId || null,
-        isUnclear: Boolean(opts.isUnclear),
-        nowISO: opts.nowISO,
-      });
+      const loop = await checkAndRecordReplyLoopGuard(env, { phone: to, checkinId: opts.checkinId || null, isUnclear: Boolean(opts.isUnclear), nowISO: opts.nowISO });
       if (!loop.allowed) return false;
     }
-    const cap = await reserveSmsSegments(env, {
-      scopeKey: (opts && opts.scopeKey) || to,
-      secondaryScopeKey: to,
-      segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1,
-      nowISO: opts && opts.nowISO,
-    });
+    const cap = await reserveSmsSegments(env, { scopeKey: (opts && opts.scopeKey) || to, secondaryScopeKey: to, segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1, nowISO: opts && opts.nowISO });
     if (!cap.allowed) return false;
 
     const res = await fetch('https://api.telnyx.com/v2/messages', {

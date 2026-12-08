@@ -424,23 +424,15 @@ async function settleSuspects(env, suspects, anyPushOk) {
   }
 }
 
-/**
- * Choose a reply/STOP suffix that fits inside 1 SMS segment alongside the prefix:
- * full checkinReplyHint when GSM-7 fits, or a compact reply+STOP hint when UCS-2
- * (70 UTF-16 code units) or tight GSM-7 budget requires it.
- */
 function smsReplyStopHint(prefix, fullHint) {
   const full = String(fullHint || '');
   if (!full) return '';
-  const probe = measureSmsSegments(`${prefix}\n${full}`);
-  if (probe.segments <= 1) return full;
+  if (measureSmsSegments(`${prefix}\n${full}`).segments <= 1) return full;
   const normPrefix = normalizeTypographicGsm7(prefix);
   const normFull = normalizeTypographicGsm7(full);
   if (measureSmsSegments(normPrefix).encoding === 'gsm7' && measureSmsSegments(normFull).encoding === 'gsm7') {
-    const pUnits = measureSmsSegments(normPrefix).units;
-    const fUnits = measureSmsSegments(normFull).units;
-    if (pUnits + 1 + fUnits <= 160) return normFull;
-    return 'Reply DONE, LATER to try again, or HELP ME START. STOP=end';
+    return (measureSmsSegments(normPrefix).units + 1 + measureSmsSegments(normFull).units <= 160)
+      ? normFull : 'Reply DONE, LATER to try again, or HELP ME START. STOP=end';
   }
   return 'Reply DONE or LATER. STOP=end';
 }
@@ -448,13 +440,8 @@ function smsReplyStopHint(prefix, fullHint) {
 function truncateTitleForSms(title, maxLen) {
   const raw = String(title || 'the thing');
   if (raw.length <= maxLen) return raw;
-  let out = '';
-  let used = 0;
-  for (const ch of raw) {
-    if (used + ch.length > maxLen - 3) break;
-    out += ch;
-    used += ch.length;
-  }
+  let out = ''; let used = 0;
+  for (const ch of raw) { if (used + ch.length > maxLen - 3) break; out += ch; used += ch.length; }
   return out.trimEnd() + '...';
 }
 
@@ -462,60 +449,34 @@ function buildSmsCheckinPrefix({ opener, title, persona, seed, isEscalation = fa
   const copyFn = isEscalation ? escalationCopy : checkinPromptCopy;
   const fullNudge = copyFn({ title, persona, seed });
   const full = opener ? `${opener}\n\n${fullNudge}` : fullNudge;
-  if (measureSmsSegments(full).segments <= 1) {
-    // Still trim title first if title alone is huge so reply hint room remains
-    if (String(title || '').length <= 36) return full;
-  }
-  const shortTitle = truncateTitleForSms(title, opener ? 22 : 36);
-  const shortNudge = copyFn({ title: shortTitle, persona, seed });
+  if (measureSmsSegments(full).segments <= 1 && String(title || '').length <= 36) return full;
+  const shortNudge = copyFn({ title: truncateTitleForSms(title, opener ? 22 : 36), persona, seed });
   return opener ? `${opener}\n\n${shortNudge}` : shortNudge;
 }
 
 async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
-  if (!env || !env.STRIPE_SECRET_KEY) return;
-  if (budget && budget[REFUND_CHECKED]) return;
+  if (!env || !env.STRIPE_SECRET_KEY || (budget && budget[REFUND_CHECKED])) return;
   if (budget) budget[REFUND_CHECKED] = true;
-  await recheckDueProRefunds(env, {
-    nowISO,
-    spendFetch: (n) => spendFetch(env, n),
-  });
+  await recheckDueProRefunds(env, { nowISO, spendFetch: (n) => spendFetch(env, n) });
 }
 
-/** Deliver over SMS via Telnyx, gated by SMS_OUTBOUND_ENABLED === '1', 1-segment cap, and fail-closed D1 counters. */
 async function deliverText(env, row, message, opts = {}) {
   if (!isSmsOutboundEnabled(env)) {
-    const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER))
-      && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
+    const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER)) && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
     return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
   }
-  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) {
-    return { status: 'skipped', detail: 'text_not_configured' };
-  }
-
+  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) return { status: 'skipped', detail: 'text_not_configured' };
   const user = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(row.user_id).first();
   const to = user && typeof user.phone === 'string' ? user.phone.trim() : '';
   if (!to) return { status: 'skipped', detail: 'no_phone' };
-
   const suffix = typeof opts.suffix === 'string' ? opts.suffix : '';
-  const outboundText = fitSingleSegmentSms(message, suffix, {
-    separator: suffix ? '\n' : '',
-    normalizeTypographyIfNeeded: true,
-  });
-
-  const cap = await reserveSmsSegments(env, {
-    scopeKey: row.user_id || to,
-    secondaryScopeKey: to,
-    segments: 1,
-    nowISO: opts.nowISO,
-  });
-  if (env && env[BUDGET] && cap.counts) {
-    env[BUDGET][SMS_METER] = cap.counts;
-  }
+  const outboundText = fitSingleSegmentSms(message, suffix, { separator: suffix ? '\n' : '', normalizeTypographyIfNeeded: true });
+  const cap = await reserveSmsSegments(env, { scopeKey: row.user_id || to, secondaryScopeKey: to, segments: 1, nowISO: opts.nowISO });
+  if (env && env[BUDGET] && cap.counts) env[BUDGET][SMS_METER] = cap.counts;
   if (!cap.allowed) {
-    if (cap.reason === 'cap_exhausted') {
-      return { status: 'skipped', detail: 'sms_cap_exhausted', fallbackToPush: true };
-    }
-    return { status: 'failed', detail: 'refused_db_error', permanent: false };
+    return cap.reason === 'cap_exhausted'
+      ? { status: 'skipped', detail: 'sms_cap_exhausted', fallbackToPush: true }
+      : { status: 'failed', detail: 'refused_db_error', permanent: false };
   }
 
   spendFetch(env);
@@ -848,13 +809,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
   await settleSuspects(env, tickSuspects, tickPushOk);
   const meterCounts = (budget && budget[SMS_METER]) || null;
-  console.log(JSON.stringify({
-    event: 'sms_meter',
-    outbound_enabled: isSmsOutboundEnabled(rawEnv),
-    ...(meterCounts ? { global_day: meterCounts.global_day, global_month: meterCounts.global_month } : {}),
-    sent: summary.sent,
-    skipped: summary.skipped,
-  }));
+  console.log(JSON.stringify({ event: 'sms_meter', outbound_enabled: isSmsOutboundEnabled(rawEnv), ...(meterCounts ? { global_day: meterCounts.global_day, global_month: meterCounts.global_month } : {}), sent: summary.sent, skipped: summary.skipped }));
   return summary;
 }
 

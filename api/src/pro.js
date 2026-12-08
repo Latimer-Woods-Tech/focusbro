@@ -74,7 +74,7 @@ export function proConfirmingCopy() { return 'Thanks — confirming your payment
 export function proClaimCopy() { return 'Add an email and a password so Pro stays with you on every device, even if this browser forgets you.'; }
 export function proRecoveryCopy() { return 'Already bought Pro and cleared your browser or switched devices? Reply to your Stripe receipt or email support@focusbro.net to re-link your Pro purchase.'; }
 export function proCheckoutErrorCopy() { return 'Checkout could not start just now — nothing was charged. Try again in a moment.'; }
-export function proReportPreviewCopy() { return 'The full weekly report is part of Pro: the shape of your week, your rhythms and what\u2019s next, your own notes read back, and a copy you can share with a coach.'; }
+export function proReportPreviewCopy() { return 'The full weekly report is part of Pro: the shape of your week, your rhythms and what’s next, your own notes read back, and a copy you can share with a coach.'; }
 export function proCeilingNoteCopy() { return 'Text follow-ups are part of Pro and are waiting on carrier approval. Your choice is saved for when texts go live.'; }
 export function proChannelNoteCopy() { return 'Text check-ins are part of Pro and are waiting on carrier approval. Until texts go live, this check-in arrives as a push notification.'; }
 
@@ -324,64 +324,43 @@ export async function recheckPaidPurchases(env, userId, { nowISO } = {}) {
   return summary;
 }
 
-/**
- * Bounded cron refund recheck (#466): re-read at most CRON_REFUND_RECHECK_LIMIT (2)
- * due paid pro_purchases rows per tick for users with active text consent or open
- * check-ins whose refund_checked_at is older than REFUND_RECHECK_MS. Uses the same
- * read-only Checkout Session GET with STRIPE_SECRET_KEY (no webhook, no widened scope).
- * Partial refund keeps Pro; full refund / lost dispute stamps refunded_at so text
- * delivery & escalations stop without waiting for a /pro/ visit.
- */
+/** Bounded cron refund recheck (#466): re-reads <=2 due paid rows/tick for active text/checkin users. */
 export async function recheckDueProRefunds(env, { nowISO, limit = CRON_REFUND_RECHECK_LIMIT, spendFetch } = {}) {
   const summary = { checked: 0, revoked: 0 };
   if (!env || !env.DB || !env.STRIPE_SECRET_KEY) return summary;
   const nowMs = nowISO ? Date.parse(nowISO) : Date.now();
-  const now = new Date(Number.isNaN(nowMs) ? Date.now() : nowMs).toISOString();
-  const cutoff = new Date((Number.isNaN(nowMs) ? Date.now() : nowMs) - REFUND_RECHECK_MS).toISOString();
+  const baseMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+  const now = new Date(baseMs).toISOString();
+  const cutoff = new Date(baseMs - REFUND_RECHECK_MS).toISOString();
   const cap = Math.min(CRON_REFUND_RECHECK_LIMIT, Math.max(1, Number(limit) || CRON_REFUND_RECHECK_LIMIT));
   let rows = [];
   try {
     const res = await env.DB.prepare(
-      `SELECT pp.id, pp.user_id, pp.stripe_session_id
-         FROM pro_purchases pp
-        WHERE pp.status = 'paid'
-          AND pp.refunded_at IS NULL
-          AND (pp.refund_checked_at IS NULL OR pp.refund_checked_at < ?)
-          AND (
-            EXISTS (SELECT 1 FROM contact_consent cc
-                     WHERE cc.user_id = pp.user_id AND cc.channel = 'text' AND cc.status = 'granted')
-            OR EXISTS (SELECT 1 FROM commitment_checkins ck
-                        JOIN commitments m ON m.id = ck.commitment_id
-                       WHERE ck.user_id = pp.user_id AND m.status = 'active'
-                         AND ck.responded_at IS NULL
-                         AND (ck.status IN ('pending', 'sending') OR (ck.status = 'sent' AND ck.escalated_at IS NULL)))
-          )
-        ORDER BY COALESCE(pp.refund_checked_at, '1970-01-01T00:00:00.000Z') ASC, pp.paid_at ASC
-        LIMIT ?`
+      `SELECT pp.id, pp.user_id, pp.stripe_session_id FROM pro_purchases pp
+        WHERE pp.status = 'paid' AND pp.refunded_at IS NULL AND (pp.refund_checked_at IS NULL OR pp.refund_checked_at < ?)
+          AND (EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = pp.user_id AND cc.channel = 'text' AND cc.status = 'granted')
+               OR EXISTS (SELECT 1 FROM commitment_checkins ck JOIN commitments m ON m.id = ck.commitment_id
+                           WHERE ck.user_id = pp.user_id AND m.status = 'active' AND ck.responded_at IS NULL
+                             AND (ck.status IN ('pending', 'sending') OR (ck.status = 'sent' AND ck.escalated_at IS NULL))))
+        ORDER BY COALESCE(pp.refund_checked_at, '1970-01-01T00:00:00.000Z') ASC, pp.paid_at ASC LIMIT ?`
     ).bind(cutoff, cap).all();
     rows = (res && res.results) || [];
-  } catch (err) {
-    console.warn('[pro] cron refund scan unavailable:', err && err.message);
-    return summary;
-  }
+  } catch (err) { console.warn('[pro] cron refund scan unavailable:', err && err.message); return summary; }
   for (const row of rows) {
     if (typeof spendFetch === 'function') spendFetch(1);
     const res = await stripeRequest(env, `/checkout/sessions/${encodeURIComponent(row.stripe_session_id)}?expand[]=payment_intent.latest_charge.dispute`);
     const s = res.data || {};
-    const ours = res.ok && s.id === row.stripe_session_id && s.client_reference_id === row.user_id
-      && s.metadata && s.metadata.app === PRO_METADATA_APP;
+    const ours = res.ok && s.id === row.stripe_session_id && s.client_reference_id === row.user_id && s.metadata && s.metadata.app === PRO_METADATA_APP;
     try {
       if (ours && chargeWasReturned(s)) {
         await env.DB.prepare(`UPDATE pro_purchases SET refunded_at = ?, refund_checked_at = ? WHERE id = ? AND refunded_at IS NULL`).bind(now, now, row.id).run();
         summary.revoked++;
       } else {
-        const stamp = ours ? now : new Date((Number.isNaN(nowMs) ? Date.now() : nowMs) - REFUND_RECHECK_MS + REFUND_RETRY_MS).toISOString();
+        const stamp = ours ? now : new Date(baseMs - REFUND_RECHECK_MS + REFUND_RETRY_MS).toISOString();
         await env.DB.prepare(`UPDATE pro_purchases SET refund_checked_at = ? WHERE id = ?`).bind(stamp, row.id).run();
       }
       if (ours) summary.checked++;
-    } catch (err) {
-      console.error('[pro] cron refund write failed:', err && err.message);
-    }
+    } catch (err) { console.error('[pro] cron refund write failed:', err && err.message); }
   }
   return summary;
 }

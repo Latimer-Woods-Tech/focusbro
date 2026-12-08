@@ -514,19 +514,5 @@ CREATE TABLE IF NOT EXISTS phone_verifications (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
--- ── SMS SEND COUNTERS & REPLY LOOP GUARD (FB-MR-01, migration 0020) ──
-CREATE TABLE IF NOT EXISTS sms_send_counters (
-  scope TEXT NOT NULL,
-  scope_key TEXT NOT NULL,
-  bucket_date TEXT NOT NULL,
-  segments INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (scope, scope_key, bucket_date)
-);
-
-CREATE TABLE IF NOT EXISTS sms_reply_guard (
-  guard_key TEXT PRIMARY KEY,
-  count INTEGER NOT NULL DEFAULT 0,
-  window_start TEXT NOT NULL,
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+CREATE TABLE IF NOT EXISTS sms_send_counters (scope TEXT NOT NULL, scope_key TEXT NOT NULL, bucket_date TEXT NOT NULL, segments INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (scope, scope_key, bucket_date));
+CREATE TABLE IF NOT EXISTS sms_reply_guard (guard_key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, window_start TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
