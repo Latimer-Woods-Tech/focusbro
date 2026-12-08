@@ -5,13 +5,13 @@ name: Android Release — build + sign (AAB + APK)
 # deploys ARE its updates. This workflow only builds the native shell.
 #
 # Triggers:
-#   - workflow_dispatch: signed AAB + APK; optional Firebase App Distribution
-#     to the emails in `distribute_to`.
-#   - tags android-vX.Y.Z: signed AAB + APK (versionName from the tag).
+#   - workflow_dispatch on main: signed AAB + APK; optional Firebase App
+#     Distribution to the emails in `distribute_to`. There is NO tag or push
+#     trigger (G1587: WIF requires refs/heads/main).
 #   - pull_request touching mobile/** or this file: job `unsigned` only, an
 #     UNSIGNED debug compile. It has contents: read, NO id-token, NO GCP auth, NO
 #     secrets and no signing. Signing runs only in job `signed`, which is limited
-#     to tags and workflow_dispatch on main. Never distributes.
+#     to workflow_dispatch on refs/heads/main. Never distributes.
 #
 # Secrets: GCP Secret Manager (factory-495015) via WIF ONLY — no GitHub secrets
 # (Standing Law 3). factory-sa needs secretAccessor on:
@@ -36,9 +36,6 @@ on:
         description: 'Release notes shown in the tester invite'
         required: false
         default: 'FocusBro for Android — test build.'
-  push:
-    tags:
-      - 'android-v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     paths:
       - 'mobile/**'
@@ -103,8 +100,8 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
   signed:
-    # Release path only: tags and workflow_dispatch on main. Never a pull_request.
-    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    # Release path only: workflow_dispatch on refs/heads/main (G1587). Never a tag push or pull_request.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       id-token: write   # WIF → GCP Secret Manager (this job only)
@@ -172,8 +169,6 @@ jobs:
         run: |
           if [ -n "${{ inputs.version_name }}" ]; then
             VERSION_NAME="${{ inputs.version_name }}"
-          elif [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
-            VERSION_NAME="${GITHUB_REF_NAME#android-v}"
           else
             VERSION_NAME=$(node -p "require('./mobile/package.json').version")
           fi

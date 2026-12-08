@@ -14,8 +14,7 @@ def chk(n, c): res.append((n, bool(c)))
 def perms(j): return (jobs.get(j) or {}).get("permissions") or {}
 top = d.get("permissions") or {}
 chk("workflow-level permissions have no id-token", "id-token" not in top)
-chk("has pull_request, tag push and workflow_dispatch", "pull_request" in on and "workflow_dispatch" in on and "push" in on)
-chk("push trigger is tags only", "branches" not in (on["push"] or {}) and "tags" in (on["push"] or {}))
+chk("has pull_request and workflow_dispatch, with NO push/tag trigger (G1587)", "pull_request" in on and "workflow_dispatch" in on and "push" not in on)
 chk("unsigned and signed jobs exist", "unsigned" in jobs and "signed" in jobs)
 u = json.dumps(jobs.get("unsigned", {}))
 chk("unsigned has no id-token", "id-token" not in perms("unsigned"))
@@ -76,7 +75,8 @@ def evaluate(expr, ctx):
     return bool(r)
 FIX = [
  ("pull_request", "refs/pull/1/merge", False, True),
- ("push", "refs/tags/android-v1.2.3", True, False),
+ ("push", "refs/tags/android-v1.2.3", False, False),
+ ("push", "refs/heads/main", False, False),
  ("workflow_dispatch", "refs/heads/main", True, False),
  ("workflow_dispatch", "refs/heads/feature-x", False, False),
 ]
@@ -90,3 +90,23 @@ chk("no self-hosted runners", all("self-hosted" not in json.dumps(j.get("runs-on
 for n, o in res: print(("PASS " if o else "FAIL ") + n)
 sys.exit(0 if all(o for _, o in res) else 1)
 PY
+
+# Mutant self-check (only when invoked on the default workflow, avoiding recursion):
+# Re-introducing a tag push trigger MUST fail this guard.
+if [ "${1:-}" = "" ]; then
+  TMP_MUTANT="$(mktemp)"
+  trap 'rm -f "$TMP_MUTANT"' EXIT
+  python3 -I - "$WF" "$TMP_MUTANT" <<'PYM'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+on = d.get(True, d.get("on"))
+on["push"] = {"tags": ["android-v[0-9]+.[0-9]+.[0-9]+"]}
+with open(sys.argv[2], "w") as f:
+    yaml.safe_dump(d, f)
+PYM
+  if bash "${BASH_SOURCE[0]}" "$TMP_MUTANT" >/dev/null 2>&1; then
+    echo "FAIL mutant tag-push workflow unexpectedly passed"
+    exit 1
+  fi
+  echo "PASS mutant tag-push workflow rejected"
+fi
