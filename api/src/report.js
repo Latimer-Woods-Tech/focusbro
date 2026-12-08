@@ -660,7 +660,10 @@ ${pageNav([{ href: '/me/', label: 'Your words' }, { href: '/', label: 'Home' }, 
   function hide(id) { el(id).classList.add('hidden'); }
 
   fetch('/auth/session?probe=1', { cache: 'no-store' })
-    .then(function (s) { return s && s.ok ? s.json() : { authenticated: false }; })
+    .then(function (s) {
+      if (!s || !s.ok) throw new Error('load');
+      return s.json();
+    })
     .then(function (sess) {
       if (!sess || !sess.authenticated) { show('signin'); throw new Error('signin'); }
       return fetch('/api/me/report', { cache: 'no-store' });

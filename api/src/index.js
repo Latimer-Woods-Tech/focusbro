@@ -1645,7 +1645,7 @@ router.get('/auth/session', async (request, env) => {
     }, 200);
   } catch (error) {
     console.error('[AUTH] Session status error:', error.message);
-    return anonymous();
+    return jsonResponse({ error: 'Session check temporarily unavailable' }, 503);
   }
 });
 

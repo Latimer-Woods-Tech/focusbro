@@ -40,7 +40,7 @@ function makeMiniDom(ids) {
   const elements = new Map();
   const makeEl = (id = '') => {
     const classes = new Set(
-      ['signin', 'report', 'app', 'pro-preview', 'err', 'signinErr', 'inviteMsg', 's-run-wrap', 'kept-note', 'milestone'].includes(id)
+      ['signin', 'report', 'app', 'pro-preview', 'err', 'loadErr', 'signinErr', 'inviteMsg', 's-run-wrap', 'kept-note', 'milestone'].includes(id)
         ? ['hidden']
         : []
     );
@@ -429,6 +429,32 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(elements.get('signin').classList.contains('hidden')).toBe(true);
   });
 
+  it('/me/report surfaces an actionable retry error (#err) instead of #signin on transient 5xx or network probe failures', async () => {
+    const html = renderReportPage();
+    const script = extractInlineScript(html);
+
+    for (const failureMode of ['http503', 'network']) {
+      const { document, elements } = makeMiniDom([
+        'intro', 'signin', 'report', 'headline', 's-week', 's-run-wrap', 's-run', 's-total',
+        'spark', 'momentum-summary', 'kept-note', 'showed-up', 'milestone', 'rhythms-intro',
+        'rhythms', 'next-step', 'report-actions', 'action-note', 'pro-preview', 'pro-preview-copy',
+        'err', 'copy', 'share', 'download',
+      ]);
+      const fakeFetch = async () => {
+        if (failureMode === 'network') throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify({ error: 'Session check temporarily unavailable' }), { status: 503 });
+      };
+      const storage = { getItem: () => null, removeItem() {} };
+      const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
+      run(document, { location: { href: '' } }, storage, {}, fakeFetch);
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(elements.get('signin').classList.contains('hidden')).toBe(true);
+      expect(elements.get('err').classList.contains('hidden')).toBe(false);
+      expect(elements.get('err').textContent).toContain('Try again in a moment');
+    }
+  });
+
   it('live Worker /coach/ serves renderCoachPage() as its single source of truth with zero 401 requests when signed out (both empty storage and expired legacy token)', async () => {
     const { default: worker } = await import('../index.js');
     const env = {
@@ -443,9 +469,9 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(html).toBe(renderCoachPage());
     const script = extractInlineScript(html);
 
-    async function runCoachBoot(initialToken) {
+    async function runCoachBoot(initialToken, customFetch = null) {
       const { document, elements } = makeMiniDom([
-        'intro', 'signin', 'signinForm', 'email', 'password', 'signinErr',
+        'intro', 'loadErr', 'loadErrMsg', 'retryLoad', 'signin', 'signinForm', 'email', 'password', 'signinErr',
         'app', 'inviteForm', 'inviteEmail', 'inviteLabel', 'inviteMsg',
         'digest', 'roster', 'signout',
       ]);
@@ -458,6 +484,11 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
       };
       const liveFetch = async (url, init = {}) => {
         calls.push(url);
+        if (customFetch) {
+          const res = await customFetch(url, init);
+          statuses.push(res.status);
+          return res;
+        }
         const res = await worker.fetch(new Request(`https://focusbro.net${url}`, init), { ...env, ENV: 'production' }, {});
         statuses.push(res.status);
         return res;
@@ -484,7 +515,24 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(staleBoot.elements.get('signin').classList.contains('hidden')).toBe(false);
     expect(staleBoot.elements.get('app').classList.contains('hidden')).toBe(true);
 
-    // 3. Direct POST /auth/exchange without ?probe=1 still returns 401 for existing API callers
+    // 3. Transient 503 on /auth/session?probe=1 or /auth/exchange?probe=1 shows #loadErr (retry UI),
+    // keeps #signin hidden, and preserves localStorage token during outage!
+    const transientProbe = await runCoachBoot(
+      null,
+      async () => new Response(JSON.stringify({ error: 'D1 unavailable' }), { status: 503 }),
+    );
+    expect(transientProbe.elements.get('loadErr').classList.contains('hidden')).toBe(false);
+    expect(transientProbe.elements.get('signin').classList.contains('hidden')).toBe(true);
+
+    const transientExchange = await runCoachBoot(
+      'valid.legacy.jwt',
+      async () => new Response(JSON.stringify({ error: 'D1 unavailable' }), { status: 503 }),
+    );
+    expect(transientExchange.elements.get('loadErr').classList.contains('hidden')).toBe(false);
+    expect(transientExchange.elements.get('signin').classList.contains('hidden')).toBe(true);
+    expect(transientExchange.getStoredToken()).toBe('valid.legacy.jwt');
+
+    // 4. Direct POST /auth/exchange without ?probe=1 still returns 401 for existing API callers
     const directExchange = await worker.fetch(
       new Request('https://focusbro.net/auth/exchange', {
         method: 'POST',

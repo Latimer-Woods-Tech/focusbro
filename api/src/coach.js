@@ -1863,6 +1863,11 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
   .digest-voice .digest-voice-words { display: block; font-size: 14px; line-height: 1.5; word-break: break-word; }
 </style>
 
+<div id="loadErr" class="card hidden">
+  <p class="err" id="loadErrMsg">Could not load your coach dashboard just now. Try again in a moment.</p>
+  <button type="button" id="retryLoad">Try again</button>
+</div>
+
 <div id="signin" class="card hidden">
   <p class="muted">Sign in to see your roster.</p>
   <form id="signinForm">
@@ -2175,14 +2180,35 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
       .catch(function () { panel.innerHTML = '<div class="muted">Could not load their rhythm just now.</div>'; show(panel); a.textContent = 'View rhythm'; });
   });
 
+  function showLoadError() {
+    hide(el('signin'));
+    hide(el('app'));
+    if (el('loadErr')) show(el('loadErr'));
+  }
+
   function loadRoster() {
     fetch('/api/coach/clients', { headers: authHeaders(), cache: 'no-store' })
       .then(function (r) {
         if (r.status === 401) { throw new Error('unauthorized'); }
+        if (!r.ok) { throw new Error('transient'); }
         return r.json();
       })
-      .then(function (data) { hide(el('signin')); show(el('app')); render(data); })
-      .catch(function () { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} show(el('signin')); hide(el('app')); });
+      .then(function (data) {
+        if (el('loadErr')) hide(el('loadErr'));
+        hide(el('signin'));
+        show(el('app'));
+        render(data);
+      })
+      .catch(function (err) {
+        if (err && err.message === 'unauthorized') {
+          try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+          if (el('loadErr')) hide(el('loadErr'));
+          show(el('signin'));
+          hide(el('app'));
+          return;
+        }
+        showLoadError();
+      });
   }
 
   el('signinForm').addEventListener('submit', function (ev) {
@@ -2239,10 +2265,12 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
 
   function probeCookieSession() {
     fetch('/auth/session?probe=1', { cache: 'no-store' }).then(function (response) {
-      return response && response.ok ? response.json() : { authenticated: false };
+      if (!response || !response.ok) throw new Error('probe_failed');
+      return response.json();
     }).then(function (sess) {
+      if (el('loadErr')) hide(el('loadErr'));
       if (sess && sess.authenticated) loadRoster(); else show(el('signin'));
-    }).catch(function () { show(el('signin')); });
+    }).catch(function () { showLoadError(); });
   }
 
   function restoreCoachSession() {
@@ -2252,17 +2280,25 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + legacyToken }
       }).then(function (response) {
-        return response && response.ok ? response.json() : { success: false };
+        if (!response || !response.ok) throw new Error('exchange_failed');
+        return response.json();
       }).then(function (data) {
         try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+        if (el('loadErr')) hide(el('loadErr'));
         if (data && data.success) loadRoster(); else probeCookieSession();
       }).catch(function () {
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        probeCookieSession();
+        showLoadError();
       });
       return;
     }
     probeCookieSession();
+  }
+
+  if (el('retryLoad')) {
+    el('retryLoad').addEventListener('click', function () {
+      hide(el('loadErr'));
+      restoreCoachSession();
+    });
   }
 
   restoreCoachSession();
