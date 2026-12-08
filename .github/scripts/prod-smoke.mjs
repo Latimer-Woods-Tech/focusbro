@@ -6,9 +6,14 @@
  * schedule against https://focusbro.net because it issues strictly unauthenticated
  * GET requests and writes zero production rows.
  *
- * Kill-switch: set PROD_SMOKE_OFF=1 to skip network probing cleanly.
+ * Kill-switch: set PROD_SMOKE_OFF=1 to skip ONLY the extended Layer A surface
+ * probes (HTML routes, /sw.js, /api/pro/status, 401 boundaries). The /health
+ * liveness, schema parity, and cron delivery checks ALWAYS run so PROD_SMOKE_OFF=1
+ * can never silence a dead or degraded delivery cron (#74).
  */
 import { fileURLToPath } from 'node:url';
+
+export const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
 export const PUBLIC_HTML_ROUTES = Object.freeze([
   '/',
@@ -28,6 +33,9 @@ export function parseCliArgs(argv = [], env = process.env) {
   let baseUrl = env.PROD_SMOKE_URL || 'https://focusbro.net';
   let expectSha = env.EXPECT_BUILD_SHA || '';
   let paceMs = env.PROD_SMOKE_PACE_MS !== undefined ? Number(env.PROD_SMOKE_PACE_MS) : 40;
+  let timeoutMs = env.PROD_SMOKE_TIMEOUT_MS !== undefined
+    ? Number(env.PROD_SMOKE_TIMEOUT_MS)
+    : DEFAULT_FETCH_TIMEOUT_MS;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -46,6 +54,11 @@ export function parseCliArgs(argv = [], env = process.env) {
       i += 1;
     } else if (arg.startsWith('--pace-ms=')) {
       paceMs = Number(arg.slice('--pace-ms='.length));
+    } else if (arg === '--timeout-ms' && argv[i + 1]) {
+      timeoutMs = Number(argv[i + 1]);
+      i += 1;
+    } else if (arg.startsWith('--timeout-ms=')) {
+      timeoutMs = Number(arg.slice('--timeout-ms='.length));
     }
   }
 
@@ -53,6 +66,7 @@ export function parseCliArgs(argv = [], env = process.env) {
     baseUrl: String(baseUrl).replace(/\/+$/, ''),
     expectSha: String(expectSha || '').trim(),
     paceMs: Number.isFinite(paceMs) && paceMs > 0 ? paceMs : 0,
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_FETCH_TIMEOUT_MS,
   };
 }
 
@@ -93,7 +107,7 @@ function validateHtmlDocument(html, routeLabel, failures) {
 }
 
 /**
- * Execute the GET-only Layer A production smoke suite.
+ * Execute the GET-only Layer A production smoke & cron heartbeat suite.
  *
  * @param {object} [options]
  * @param {string} [options.baseUrl]
@@ -101,17 +115,14 @@ function validateHtmlDocument(html, routeLabel, failures) {
  * @param {typeof fetch} [options.fetchImpl]
  * @param {Record<string, string | undefined>} [options.env]
  * @param {number} [options.paceMs]
+ * @param {number} [options.timeoutMs]
  * @param {(msg: string) => void} [options.log]
  * @returns {Promise<{ ok: boolean, skipped: boolean, checks: number, failures: string[], buildSha: string | null }>}
  */
 export async function runProdSmoke(options = {}) {
   const env = options.env ?? process.env;
   const log = options.log ?? console.log;
-
-  if (String(env.PROD_SMOKE_OFF || '') === '1') {
-    log('[prod-smoke] skipped (PROD_SMOKE_OFF=1)');
-    return { ok: true, skipped: true, checks: 0, failures: [], buildSha: null };
-  }
+  const skipExtended = String(env.PROD_SMOKE_OFF || '') === '1';
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== 'function') {
@@ -121,6 +132,9 @@ export async function runProdSmoke(options = {}) {
   const baseUrl = String(options.baseUrl || env.PROD_SMOKE_URL || 'https://focusbro.net').replace(/\/+$/, '');
   const expectSha = String(options.expectSha ?? env.EXPECT_BUILD_SHA ?? '').trim();
   const paceMs = Number.isFinite(options.paceMs) && options.paceMs > 0 ? options.paceMs : 0;
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_FETCH_TIMEOUT_MS;
 
   const failures = [];
   let checks = 0;
@@ -133,6 +147,7 @@ export async function runProdSmoke(options = {}) {
       const response = await fetchImpl(`${baseUrl}${path}`, {
         method: 'GET',
         redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           Accept: accept,
           'Cache-Control': 'no-cache',
@@ -145,7 +160,7 @@ export async function runProdSmoke(options = {}) {
     }
   }
 
-  // 1. GET /health
+  // 1. GET /health (ALWAYS executed — PROD_SMOKE_OFF=1 never silences cron/health alarms)
   {
     const { response, error } = await get('/health', 'application/json');
     if (error || !response) {
@@ -167,14 +182,15 @@ export async function runProdSmoke(options = {}) {
         if (!body.cron || typeof body.cron !== 'object') {
           failures.push('GET /health: missing cron telemetry block');
         } else {
+          const summaryJson = JSON.stringify(body.cron.last_summary ?? null);
           if (body.cron.stale === true) {
             failures.push(
-              `GET /health: delivery cron is stale (last_tick=${body.cron.last_tick ?? 'none'}, age_s=${body.cron.age_seconds ?? 'unknown'})`,
+              `GET /health: delivery cron is stale (last_tick=${body.cron.last_tick ?? 'none'}, age_s=${body.cron.age_seconds ?? 'unknown'}, threshold_s=${body.cron.threshold_seconds ?? 'unknown'}, last_summary=${summaryJson})`,
             );
           }
           if (body.cron.delivery_degraded === true) {
             failures.push(
-              `GET /health: delivery cron is degraded (fail_streak=${body.cron.fail_streak ?? 'unknown'})`,
+              `GET /health: delivery cron is degraded (fail_streak=${body.cron.fail_streak ?? 'unknown'}, threshold=${body.cron.degraded_streak_threshold ?? 'unknown'}, last_summary=${summaryJson})`,
             );
           }
         }
@@ -185,6 +201,14 @@ export async function runProdSmoke(options = {}) {
         }
       }
     }
+  }
+
+  if (skipExtended) {
+    const ok = failures.length === 0;
+    log(
+      `[prod-smoke] extended Layer A checks skipped (PROD_SMOKE_OFF=1) result=${ok ? 'PASS' : 'FAIL'} checks=${checks} failures=${failures.length} build_sha=${buildSha ?? 'unknown'}`,
+    );
+    return { ok, skipped: true, checks, failures, buildSha };
   }
 
   // 2. Public HTML routes + security headers
@@ -260,6 +284,7 @@ async function main() {
     baseUrl: args.baseUrl,
     expectSha: args.expectSha,
     paceMs: args.paceMs,
+    timeoutMs: args.timeoutMs,
     env: process.env,
   });
 
