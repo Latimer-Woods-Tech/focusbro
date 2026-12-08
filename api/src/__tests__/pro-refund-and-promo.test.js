@@ -191,19 +191,14 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
       await call(env, req('POST', '/api/pro/checkout', { cookie: g.cookie, body: {} }));
       Object.assign(stripe.state.sessions[`cs_test_${i}`], { status: 'complete', payment_status: 'paid' });
       expect((await status(env, g.cookie)).pro).toBe(true);
-      env.DB.sqlite.prepare('UPDATE users SET phone = ?, phone_verified_at = datetime(\'now\') WHERE id = ?')
-        .run(`+1555765000${i}`, g.userId);
-      env.DB.sqlite.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at)
-        VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')`).run('cc' + i, g.userId, `+1555765000${i}`);
-      env.DB.sqlite.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
-        VALUES (?, ?, 'start taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')`).run('cm' + i, g.userId);
-      env.DB.sqlite.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
-        VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`).run('ci' + i, 'cm' + i, g.userId);
+      env.DB.sqlite.prepare("UPDATE users SET phone = ?, phone_verified_at = datetime('now') WHERE id = ?").run(`+1555765000${i}`, g.userId);
+      env.DB.sqlite.prepare("INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')").run('cc' + i, g.userId, `+1555765000${i}`);
+      env.DB.sqlite.prepare("INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'start taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')").run('cm' + i, g.userId);
+      env.DB.sqlite.prepare("INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')").run('ci' + i, 'cm' + i, g.userId);
       env.DB.sqlite.prepare('UPDATE pro_purchases SET refund_checked_at = ? WHERE user_id = ?').run('2026-07-04T00:00:00.000Z', g.userId);
       users.push(g);
     }
 
-    // Full refund on all sessions, but 1 tick may examine at most 2 rows
     stripe.state.charge = { id: 'ch_1', amount: 999, amount_refunded: 999, refunded: true, dispute: null };
     const beforeCalls = stripe.fetchSpy.mock.calls.length;
     const r = await recheckDueProRefunds(env, { nowISO: '2026-07-06T16:00:00.000Z' });
@@ -211,7 +206,6 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
     expect(r.revoked).toBe(2);
     expect(stripe.fetchSpy.mock.calls.length - beforeCalls).toBe(2);
 
-    // Partial refund on 3rd user keeps Pro; full-refunded users get NO text escalation even without visiting /pro/
     stripe.state.charge = { id: 'ch_3', amount: 999, amount_refunded: 400, refunded: false, dispute: null };
     const combinedFetch = vi.fn(async (url, init) => {
       if (String(url).startsWith('https://api.stripe.com/v1/')) return stripe.fetchSpy(url, init);
@@ -228,25 +222,17 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
     expect(row(env, users[2].userId).refunded_at).toBeNull();
   });
 
-  it('#467: guest checkout records Stripe customer receipt email on reconcile, and /pro/ renders calm cookie-loss recovery copy pointing to support@focusbro.net', async () => {
+  it('#467: guest checkout records receipt email on reconcile and /pro/ renders cookie-loss recovery copy', async () => {
     const env = makeEnv();
     const g = await startGuest(env);
     await call(env, req('POST', '/api/pro/checkout', { cookie: g.cookie, body: {} }));
-    Object.assign(stripe.state.sessions.cs_test_1, {
-      status: 'complete',
-      payment_status: 'paid',
-      customer_details: { email: 'buyer@example.com' },
-    });
+    Object.assign(stripe.state.sessions.cs_test_1, { status: 'complete', payment_status: 'paid', customer_details: { email: 'buyer@example.com' } });
     expect((await status(env, g.cookie)).pro).toBe(true);
     expect(row(env, g.userId).receipt_email).toBe('buyer@example.com');
-
-    // Signed-out visitor and fresh guest who lost cookie both see calm recovery help line on /pro/
     const signedOutHtml = renderProPage({ available: true, signedIn: false });
     expect(signedOutHtml).toContain('support@focusbro.net');
     expect(signedOutHtml).toMatch(/Stripe receipt/i);
-
-    const newGuestHtml = renderProPage({ available: true, signedIn: true, guest: true, pro: false });
-    expect(newGuestHtml).toContain('support@focusbro.net');
+    expect(renderProPage({ available: true, signedIn: true, guest: true, pro: false })).toContain('support@focusbro.net');
     expect(proCopySurface().some((s) => s.includes('support@focusbro.net'))).toBe(true);
   });
 });
