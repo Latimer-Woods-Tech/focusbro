@@ -491,41 +491,88 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
   } catch { /* best-effort D1 convergence */ }
 }
 
+export const SMS_DISPATCH_WINDOW_MS = 15_000;
+export const SMS_DISPATCH_SAFETY_MARGIN_MS = 1_000;
+export const SMS_MIN_FETCH_BUDGET_MS = 1_500;
+
+export function resolveSmsDispatchClock(env, opts) {
+  if (opts && typeof opts.clockMs === 'function') return opts.clockMs;
+  if (env && typeof env.__smsClockMs === 'function') return env.__smsClockMs;
+  return () => Date.now();
+}
+
 /**
  * Wait for any already-linearized in-flight Telnyx HTTP dispatch for `userId`
- * (`last_error LIKE '__sms_inflight__:%' | '__sms_esc_inflight__:%'`) to settle
- * and clear its marker in D1 before returning a web opt-out / preference-change
- * response, ensuring linearizable opt-out ordering across Worker invocations.
+ * (`commitment_checkins.last_error LIKE '__sms%inflight__:%'` OR
+ * `sms_send_counters.scope = 'inflight_user'`) to settle and clear its marker in
+ * D1 before returning a web opt-out / preference-change response, ensuring
+ * linearizable opt-out ordering across cron deliveries and conversational replies.
  */
-export async function drainInFlightSmsDispatches(env, userId) {
+export async function drainInFlightSmsDispatches(env, userId, opts = {}) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !userId) return;
-  const hardCapMs = 15_000;
+  const clockMs = resolveSmsDispatchClock(env, opts);
+  const hardCapMs = SMS_DISPATCH_WINDOW_MS + 1_000;
   const monoNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
     ? () => performance.now()
     : () => Date.now();
   const t0 = monoNow();
   while (monoNow() - t0 < hardCapMs) {
-    let row = null;
+    const nowMs = clockMs();
+    let hasActive = false;
     try {
       const st = env.DB.prepare(
         `SELECT last_error FROM commitment_checkins
           WHERE user_id = ?
-            AND (last_error LIKE '__sms_inflight__:%' OR last_error LIKE '__sms_esc_inflight__:%')
-          LIMIT 1`
+            AND (last_error LIKE '__sms_inflight__:%' OR last_error LIKE '__sms_esc_inflight__:%')`
       );
-      if (!st || typeof st.bind !== 'function') return;
-      const bound = st.bind(userId);
-      if (!bound || typeof bound.first !== 'function') return;
-      row = await bound.first();
+      if (st && typeof st.bind === 'function') {
+        const bound = st.bind(userId);
+        let rows = [];
+        if (bound && typeof bound.all === 'function') {
+          const res = await bound.all();
+          rows = (res && Array.isArray(res.results)) ? res.results : [];
+        } else if (bound && typeof bound.first === 'function') {
+          const one = await bound.first();
+          if (one) rows = [one];
+        }
+        for (const r of rows) {
+          const marker = r && typeof r.last_error === 'string' ? r.last_error : '';
+          const colonIdx = marker.indexOf(':');
+          const untilISO = colonIdx >= 0 ? marker.slice(colonIdx + 1) : '';
+          const untilMs = Date.parse(untilISO);
+          if (!Number.isNaN(untilMs) && untilMs > nowMs) {
+            hasActive = true;
+            break;
+          }
+        }
+      }
     } catch {
-      return;
+      // non-fatal on minimal fake-D1 doubles
     }
-    const marker = row && typeof row.last_error === 'string' ? row.last_error : '';
-    if (!marker) return;
-    const colonIdx = marker.indexOf(':');
-    const untilISO = colonIdx >= 0 ? marker.slice(colonIdx + 1) : '';
-    const untilMs = Date.parse(untilISO);
-    if (Number.isNaN(untilMs) || untilMs <= Date.now()) return;
+
+    if (!hasActive) {
+      try {
+        const st2 = env.DB.prepare(
+          `SELECT updated_at FROM sms_send_counters
+            WHERE scope = 'inflight_user' AND scope_key = ? AND updated_at > ?
+            ORDER BY updated_at DESC LIMIT 1`
+        );
+        if (st2 && typeof st2.bind === 'function') {
+          const bound2 = st2.bind(userId, new Date(nowMs).toISOString());
+          if (bound2 && typeof bound2.first === 'function') {
+            const row2 = await bound2.first();
+            const untilMs2 = row2 && typeof row2.updated_at === 'string' ? Date.parse(row2.updated_at) : NaN;
+            if (!Number.isNaN(untilMs2) && untilMs2 > nowMs) {
+              hasActive = true;
+            }
+          }
+        }
+      } catch {
+        // non-fatal on minimal fake-D1 doubles
+      }
+    }
+
+    if (!hasActive) return;
     await new Promise((r) => setTimeout(r, 20));
   }
 }
@@ -545,37 +592,74 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
     const cap = await reserveSmsSegments(env, { scopeKey: (opts && opts.scopeKey) || to, secondaryScopeKey: to, segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1, nowISO: opts && opts.nowISO });
     if (!cap.allowed) return false;
 
+    const dispatchClockMs = resolveSmsDispatchClock(env, opts);
+    let dispatchUntilMs = 0;
+    let dispatchNonce = null;
+    const trimmedTo = String(to).trim();
+    const consentUserId = (opts && opts.userId)
+      || (opts && opts.scopeKey && String(opts.scopeKey).trim() !== trimmedTo ? String(opts.scopeKey).trim() : null);
+
     if (!isOtp && !(opts && opts.allowWhenOutboundOff === true)) {
-      const trimmedTo = String(to).trim();
-      const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
-      const stillConsented = consentUserId
-        ? await env.DB.prepare(
-            `SELECT 1 AS ok FROM contact_consent c INNER JOIN users u ON u.id = c.user_id WHERE c.user_id = ? AND c.channel = 'text' AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL LIMIT 1`
-          ).bind(consentUserId, trimmedTo, trimmedTo).first()
-        : await env.DB.prepare(
-            `SELECT 1 AS ok FROM contact_consent c INNER JOIN users u ON u.id = c.user_id WHERE c.channel = 'text' AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL LIMIT 1`
-          ).bind(trimmedTo, trimmedTo).first();
-      if (!stillConsented) return false;
+      dispatchUntilMs = dispatchClockMs() + SMS_DISPATCH_WINDOW_MS;
+      const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
+      dispatchNonce = `inflight:${crypto.randomUUID()}`;
+      const ins = await env.DB.prepare(
+        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+         SELECT 'inflight_user', u.id, ?, 1, ?
+           FROM users u
+          INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
+          WHERE u.phone IS NOT NULL AND TRIM(u.phone) = ?
+            AND u.phone_verified_at IS NOT NULL
+            AND c.status = 'granted'
+            AND c.phone IS NOT NULL AND TRIM(c.phone) = ?
+            AND (? IS NULL OR u.id = ?)
+          LIMIT 1`
+      ).bind(dispatchNonce, dispatchUntilISO, trimmedTo, trimmedTo, consentUserId, consentUserId).run();
+      if (!(ins && ins.meta && ins.meta.changes > 0)) return false;
     }
 
-    const res = await fetch('https://api.telnyx.com/v2/messages', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text: outboundText }),
-    }).catch(() => ({ ok: false }));
-    if (res && res.ok) return true;
-    const status = Number(res && res.status) || 0;
-    if (!isOtp && status >= 400 && status < 500 && res && typeof res.text === 'function') {
-      const errBody = await res.text().catch(() => '');
-      if (isTelnyxOptOutRejection(status, errBody)) {
-        const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
-        await revokeCarrierOptOutConsent(env, { to, userId: consentUserId });
+    try {
+      let fetchTimeoutMs = 10_000;
+      if (dispatchNonce) {
+        // Synchronous remaining-budget check — ZERO awaits between D1 latch return and fetch(...)!
+        fetchTimeoutMs = dispatchUntilMs - dispatchClockMs() - SMS_DISPATCH_SAFETY_MARGIN_MS;
+        if (fetchTimeoutMs < SMS_MIN_FETCH_BUDGET_MS) {
+          return false;
+        }
+      }
+      const fetchInit = {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text: outboundText }),
+      };
+      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        fetchInit.signal = AbortSignal.timeout(fetchTimeoutMs);
+      }
+      const res = await fetch('https://api.telnyx.com/v2/messages', fetchInit).catch(() => ({ ok: false }));
+      if (res && res.ok) return true;
+      const status = Number(res && res.status) || 0;
+      if (!isOtp && status >= 400 && status < 500 && res && typeof res.text === 'function') {
+        const errBody = await res.text().catch(() => '');
+        if (isTelnyxOptOutRejection(status, errBody)) {
+          await revokeCarrierOptOutConsent(env, { to, userId: consentUserId });
+        }
+      }
+      return false;
+    } finally {
+      if (dispatchNonce) {
+        const clearInflight = () => env.DB.prepare(
+          `DELETE FROM sms_send_counters WHERE scope = 'inflight_user' AND (bucket_date = ? OR updated_at <= ?)`
+        ).bind(dispatchNonce, new Date(dispatchClockMs()).toISOString()).run();
+        try {
+          await clearInflight();
+        } catch {
+          try { await clearInflight(); } catch { /* expires at dispatchUntilISO */ }
+        }
       }
     }
-    return false;
   } catch (err) {
     console.error('[consent] sendSms error:', err && err.message);
     return false;

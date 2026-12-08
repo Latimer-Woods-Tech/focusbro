@@ -331,7 +331,7 @@ describe('permanent vs. transient delivery errors', () => {
     expect(s503.retry).toBe(1);
     expect(s503.failed).toBe(0);
     expect(updateFor(db503, 'ci1').params[0]).toBe('pending');
-    expect(spy503.mock.calls[0][1].headers['Idempotency-Key']).toBe('fb-sched-ci1');
+    expect(spy503.mock.calls[0][1].headers['Idempotency-Key']).toMatch(/^fb-sched-[0-9a-f]{48}$/);
   });
 });
 

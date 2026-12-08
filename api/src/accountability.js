@@ -250,6 +250,18 @@ const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
  * Never throws on the index. Returns 'moved' | 'merged' | 'none'.
  */
 export async function rependCheckin(env, { checkinId, userId, scheduledFor, requireVerifiedSmsPhone = null }) {
+  let nextScheduledFor = scheduledFor;
+  try {
+    const existing = await env.DB.prepare(
+      `SELECT scheduled_for FROM commitment_checkins WHERE id = ? AND user_id = ?`
+    ).bind(checkinId, userId).first();
+    if (existing && typeof existing.scheduled_for === 'string' && existing.scheduled_for === nextScheduledFor) {
+      const parsedMs = Date.parse(nextScheduledFor);
+      nextScheduledFor = Number.isFinite(parsedMs)
+        ? new Date(parsedMs + 1).toISOString()
+        : `${nextScheduledFor}#1`;
+    }
+  } catch { /* non-fatal on minimal fake-D1 doubles */ }
   const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
   const smsGuardSql = trimmedSmsPhone
     ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
@@ -258,16 +270,16 @@ export async function rependCheckin(env, { checkinId, userId, scheduledFor, requ
   const moved = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'pending', scheduled_for = ?, attempts = 0, last_error = NULL, responded_at = NULL,
-            next_attempt_at = NULL
+            next_attempt_at = NULL, escalated_at = NULL, escalation_retry_after = NULL
       WHERE id = ? AND user_id = ? AND NOT ${OPEN_TWIN_AT}${smsGuardSql}`
-  ).bind(scheduledFor, checkinId, userId, scheduledFor, ...smsGuardBinds).run();
+  ).bind(nextScheduledFor, checkinId, userId, nextScheduledFor, ...smsGuardBinds).run();
   if (moved && moved.meta && moved.meta.changes > 0) return 'moved';
   const merged = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'skipped', last_error = 'duplicate_occurrence', lease_until = NULL,
             responded_at = datetime('now')
       WHERE id = ? AND user_id = ? AND ${OPEN_TWIN_AT}${smsGuardSql}`
-  ).bind(checkinId, userId, scheduledFor, ...smsGuardBinds).run();
+  ).bind(checkinId, userId, nextScheduledFor, ...smsGuardBinds).run();
   return merged && merged.meta && merged.meta.changes > 0 ? 'merged' : 'none';
 }
 
