@@ -87,6 +87,13 @@ for ev, ref, es, eu in FIX:
         except Exception as x: got = "error: %s" % x
         chk("%s on %s %s -> %s" % (j, ev, ref, exp), got is exp)
 chk("no self-hosted runners", all("self-hosted" not in json.dumps(j.get("runs-on", "")) for j in jobs.values()))
+run_blocks = [s.get("run", "") for j in jobs.values() for s in (j.get("steps") or []) if "run" in s]
+chk("no GitHub expression interpolation inside any run: shell block", all("${{" not in r for r in run_blocks))
+signed_steps = [s.get("name", "") for s in (jobs.get("signed", {}).get("steps") or [])]
+wif_idx = next((i for i, n in enumerate(signed_steps) if "Authenticate to GCP" in n), -1)
+ver_idx = next((i for i, n in enumerate(signed_steps) if "Determine version" in n), -1)
+cap_idx = next((i for i, n in enumerate(signed_steps) if "Capacitor sync" in n), -1)
+chk("Determine version and Capacitor sync run before WIF auth", 0 <= ver_idx < wif_idx and 0 <= cap_idx < wif_idx)
 for n, o in res: print(("PASS " if o else "FAIL ") + n)
 sys.exit(0 if all(o for _, o in res) else 1)
 PY
@@ -109,4 +116,17 @@ PYM
     exit 1
   fi
   echo "PASS mutant tag-push workflow rejected"
+
+  python3 -I - "$WF" "$TMP_MUTANT" <<'PYM2'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+d["jobs"]["signed"]["steps"][1]["run"] = 'echo "${{ inputs.version_name }}"'
+with open(sys.argv[2], "w") as f:
+    yaml.safe_dump(d, f)
+PYM2
+  if bash "${BASH_SOURCE[0]}" "$TMP_MUTANT" >/dev/null 2>&1; then
+    echo "FAIL mutant shell-interpolation workflow unexpectedly passed"
+    exit 1
+  fi
+  echo "PASS mutant shell-interpolation workflow rejected"
 fi
