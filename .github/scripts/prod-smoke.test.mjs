@@ -70,10 +70,12 @@ function makeMockProdFetch(overrides = {}) {
 
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url);
+    const reqHeaders = new Headers(init.headers || {});
     calls.push({
       pathname: parsed.pathname,
       method: init.method || 'GET',
       hasSignal: Boolean(init.signal && typeof init.signal.aborted === 'boolean'),
+      authorization: reqHeaders.get('authorization'),
     });
 
     if (overrides.routes && typeof overrides.routes[parsed.pathname] === 'function') {
@@ -448,5 +450,75 @@ describe('#465 Layer A — GET-only production smoke probe', () => {
         }, `GET ${protectedRoute} (unauth): expected HTTP 401 or 403, got 200`);
       });
     }
+
+    it('#471(c) sends Authorization: Bearer <HEALTH_DETAIL_TOKEN> ONLY on /health and never leaks it to other probes', async () => {
+      const { fetchImpl, calls } = makeMockProdFetch({ buildSha: 'sha-tok' });
+      const result = await runProdSmoke({
+        baseUrl: 'https://focusbro.net',
+        expectSha: 'sha-tok',
+        env: { HEALTH_DETAIL_TOKEN: 'secret-health-tok' },
+        fetchImpl,
+        log: () => {},
+      });
+      assert.equal(result.ok, true);
+      const healthCall = calls.find((c) => c.pathname === '/health');
+      assert.equal(healthCall?.authorization, 'Bearer secret-health-tok');
+      for (const c of calls.filter((x) => x.pathname !== '/health')) {
+        assert.equal(c.authorization, null, `expected no Authorization header on ${c.pathname}`);
+      }
+    });
+
+    it('#471(c) accepts minimal { status: "ok", ok: true } ONLY when unauthenticated and no expectSha is requested', async () => {
+      const minimalHealthy = makeMockProdFetch({
+        routes: {
+          '/health': () => new Response(JSON.stringify({ status: 'ok', ok: true }), {
+            status: 200,
+            headers: makeHeaders({ 'content-type': 'application/json' }),
+          }),
+        },
+      });
+      const okRes = await runProdSmoke({
+        baseUrl: 'https://focusbro.net',
+        env: {},
+        fetchImpl: minimalHealthy.fetchImpl,
+        log: () => {},
+      });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.buildSha, null);
+
+      // Fails closed when HEALTH_DETAIL_TOKEN was configured (e.g. token rejected by Worker)
+      await expectSingleFailure({
+        routes: {
+          '/health': () => new Response(JSON.stringify({ status: 'ok', ok: true }), {
+            status: 200,
+            headers: makeHeaders({ 'content-type': 'application/json' }),
+          }),
+        },
+      }, 'GET /health: expected schema_in_step === true', {
+        env: { HEALTH_DETAIL_TOKEN: 'rejected-token' },
+      });
+
+      // Fails closed when expectSha was requested against a minimal response
+      await expectSingleFailure({
+        routes: {
+          '/health': () => new Response(JSON.stringify({ status: 'ok', ok: true }), {
+            status: 200,
+            headers: makeHeaders({ 'content-type': 'application/json' }),
+          }),
+        },
+      }, 'build_sha mismatch', {
+        expectSha: 'sha-expected',
+      });
+
+      // Fails closed when minimal /health reports degraded (503 or ok: false)
+      await expectSingleFailure({
+        routes: {
+          '/health': () => new Response(JSON.stringify({ status: 'degraded', ok: false }), {
+            status: 503,
+            headers: makeHeaders({ 'content-type': 'application/json' }),
+          }),
+        },
+      }, 'GET /health: expected HTTP 200, got 503');
+    });
   });
 });

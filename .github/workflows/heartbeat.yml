@@ -39,4 +39,5 @@ jobs:
         env:
           EXPECT_BUILD_SHA: ${{ inputs.expect_sha || '' }}
           PROD_SMOKE_OFF: ${{ vars.PROD_SMOKE_OFF || '' }}
+          HEALTH_DETAIL_TOKEN: ${{ secrets.HEALTH_DETAIL_TOKEN }}
         run: node .github/scripts/prod-smoke.mjs --url https://focusbro.net

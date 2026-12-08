@@ -81,8 +81,13 @@ jobs:
       # cf-cache-status), so a stale read is propagation, not cache.
       run: |
         set -euo pipefail
+        auth_cfg="$(mktemp)"
+        trap 'rm -f "$auth_cfg"' EXIT
+        if [ -n "${HEALTH_DETAIL_TOKEN:-}" ]; then
+          printf 'header = "Authorization: Bearer %s"\n' "${HEALTH_DETAIL_TOKEN}" > "$auth_cfg"
+        fi
         deadline=$((SECONDS + 180))
-        until [ "$(curl -s -H 'Cache-Control: no-cache' https://focusbro.net/health | python3 -c 'import sys,json;print(json.load(sys.stdin).get("build_sha",""))' 2>/dev/null)" = "$GITHUB_SHA" ]; do
+        until [ "$(curl -s -K "$auth_cfg" -H 'Cache-Control: no-cache' https://focusbro.net/health | python3 -c 'import sys,json;print(json.load(sys.stdin).get("build_sha",""))' 2>/dev/null)" = "$GITHUB_SHA" ]; do
           [ $SECONDS -lt $deadline ] || { echo "::error::/health never reported $GITHUB_SHA within 180s"; exit 1; }
           echo "waiting for the edge to serve $GITHUB_SHA…"; sleep 5
         done
@@ -99,6 +104,8 @@ jobs:
           done
           [ "$ok" = "1" ] || { echo "::error::$s still carries a bundler helper, fails to parse, or is not 200 after propagation"; exit 1; }
         done
+      env:
+        HEALTH_DETAIL_TOKEN: ${{ secrets.HEALTH_DETAIL_TOKEN }}
 
     - name: Verify the CSP is enforced on a guide page and reported on the app shell
       # G299: the policy is enforced on the guides layer (no inline script
@@ -179,13 +186,20 @@ jobs:
         echo "Check https://dash.cloudflare.com for detailed logs"
     
     - name: Verify deployment
+      env:
+        HEALTH_DETAIL_TOKEN: ${{ secrets.HEALTH_DETAIL_TOKEN }}
       run: |
         set -euo pipefail
+        auth_cfg="$(mktemp)"
+        trap 'rm -f "$auth_cfg"' EXIT
+        if [ -n "${HEALTH_DETAIL_TOKEN:-}" ]; then
+          printf 'header = "Authorization: Bearer %s"\n' "${HEALTH_DETAIL_TOKEN}" > "$auth_cfg"
+        fi
         base="https://focusbro.net"
         expected="${GITHUB_SHA}"
 
         for attempt in $(seq 1 12); do
-          health="$(curl --fail --silent --show-error --max-time 10 \
+          health="$(curl --fail --silent --show-error --max-time 10 -K "$auth_cfg" \
             "${base}/health?release=${expected}" || true)"
           homepage="$(curl --fail --silent --show-error --max-time 10 \
             "${base}/?release=${expected}" || true)"

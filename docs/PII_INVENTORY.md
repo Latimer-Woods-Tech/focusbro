@@ -3,7 +3,7 @@
 | Data | Location | Purpose | Removal |
 |---|---|---|---|
 | Account email and profile fields | D1 `users` | Authentication and account recovery | Account lifecycle controls |
-| User-selected cloud snapshot | D1 `user_data_snapshots`, KV `user:{id}:latest` | Optional multi-device sync | `POST /privacy/delete` removes synced copies |
+| User-selected cloud snapshot (retired HTTP endpoints) | D1 `user_data_snapshots`, KV `user:{id}:latest` | Legacy cloud sync table (HTTP routes `/sync/data`, `/sync/devices`, `/sync/history`, and `POST /privacy/delete` answer `410 Gone`) | Account deletion (`POST /api/account/delete` / `/account/delete`) removes rows and KV keys |
 | Sync device/action metadata | D1 `sync_logs`, `audit_logs` | Reliability and security operations | Operational retention policy |
 | Mobile number, consent wording, quiet hours, `phone_verified_at`; pending code hash (never the code) in `phone_verifications` | D1 `users`, `phone_verifications` | Text check-ins only, and only to a number confirmed by a one-time code; one confirmed number per account; STOP revokes | Account deletion; a pending code expires or is deleted on success or lockout |
 | Words (titles, schedule, time zone, tone), check-in answers and notes | D1 `commitments`, check-in rows | The person's own check-ins | Account deletion |

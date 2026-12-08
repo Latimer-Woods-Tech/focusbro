@@ -53,6 +53,43 @@ describe('#465 Layer A — prod-smoke.mjs contract against real Worker routes an
     expect(result.failures).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.buildSha).toBe('contract-sha-465');
+
+    // Token-gated /health contract (#471c):
+    const gatedEnv = { ...env, HEALTH_DETAIL_TOKEN: 'smoke-detail-secret-471c' };
+    const fetchGated = (url, init) => worker.fetch(new Request(url, init), gatedEnv, { waitUntil() {} });
+
+    // 1. Authenticated smoke caller gets full detail + buildSha check
+    const authedSmoke = await runProdSmoke({
+      baseUrl: 'https://focusbro.net',
+      expectSha: 'contract-sha-465',
+      env: { HEALTH_DETAIL_TOKEN: 'smoke-detail-secret-471c' },
+      log: () => {},
+      fetchImpl: fetchGated,
+    });
+    expect(authedSmoke.failures).toEqual([]);
+    expect(authedSmoke.ok).toBe(true);
+    expect(authedSmoke.buildSha).toBe('contract-sha-465');
+
+    // 2. External unauthenticated smoke caller (no token, no expectSha) passes minimal healthy /health
+    const minimalSmoke = await runProdSmoke({
+      baseUrl: 'https://focusbro.net',
+      env: {},
+      log: () => {},
+      fetchImpl: fetchGated,
+    });
+    expect(minimalSmoke.failures).toEqual([]);
+    expect(minimalSmoke.ok).toBe(true);
+    expect(minimalSmoke.buildSha).toBeNull();
+
+    // 3. Wrong token fails closed because detail fields were requested but stripped
+    const wrongTokenSmoke = await runProdSmoke({
+      baseUrl: 'https://focusbro.net',
+      env: { HEALTH_DETAIL_TOKEN: 'wrong-token' },
+      log: () => {},
+      fetchImpl: fetchGated,
+    });
+    expect(wrongTokenSmoke.ok).toBe(false);
+    expect(wrongTokenSmoke.failures.some((f) => f.includes('schema_in_step'))).toBe(true);
   });
 
   it('executes the complete node:test single-guard rejection suite in PR CI', () => {

@@ -68,13 +68,20 @@ suite('FBQ-03: authenticated mutable reads send Cache-Control: no-store', () => 
     }
   });
 
-  it('a per-person write answer is no-store too (privacy delete)', async () => {
+  it('per-person write answers (and retired privacy/delete) are no-store too', async () => {
     const env = makeEnv();
     const g = await worker.fetch(req('POST', '/auth/guest', { body: {} }), env, ctx);
     const cookie = g.headers.get('Set-Cookie').split(';')[0];
-    const r = await worker.fetch(req('POST', '/privacy/delete', { cookie, body: {} }), env, ctx);
-    expect(r.status).toBe(200);
-    expect(r.headers.get('Cache-Control')).toMatch(/\bno-store\b/);
+    const created = await worker.fetch(req('POST', '/api/commitments', {
+      cookie,
+      body: { title: 'open the draft', start_at: '2099-01-01T15:00:00.000Z', persona: 'ally', channel: 'push' },
+    }), env, ctx);
+    expect(created.status).toBe(201);
+    expect(created.headers.get('Cache-Control')).toMatch(/\bno-store\b/);
+
+    const retired = await worker.fetch(req('POST', '/privacy/delete', { cookie, body: {} }), env, ctx);
+    expect(retired.status).toBe(410);
+    expect(retired.headers.get('Cache-Control')).toMatch(/\bno-store\b/);
   });
 
   it('the page scripts and the native bridge fetch those reads with cache: no-store (R2)', () => {
