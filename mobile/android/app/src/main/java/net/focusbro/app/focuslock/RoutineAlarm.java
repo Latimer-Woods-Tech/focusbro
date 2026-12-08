@@ -23,33 +23,64 @@ public final class RoutineAlarm extends BroadcastReceiver {
     static final String CHANNEL = "routine";
     static final int NOTIFICATION_ID = 7101;
 
-    @Override
-    public void onReceive(Context context, Intent intent) {
-        RoutineStore store = Prefs.store(context);
-        Routine r = store.load();
-        if (r == null) return;
-        String today = Prefs.today();
+    /** True when today's routine has already been skipped or every step is done, so today's nudge must not fire. */
+    static boolean isSuppressedToday(RoutineStore store, String today) {
+        if (store.skippedToday(today)) return true;
         boolean[] done = store.doneToday(today);
-        boolean allDone = done.length > 0;
-        for (boolean d : done) allDone &= d;
-        if (!store.skippedToday(today) && !allDone) notifyRoutine(context);
-        schedule(context, r);
+        if (done.length == 0) return false;
+        for (boolean d : done) {
+            if (!d) return false;
+        }
+        return true;
     }
 
-    /** Arm the next occurrence (today if still ahead, else tomorrow). Safe to call repeatedly: one PendingIntent, replaced. */
-    public static void schedule(Context context, Routine r) {
-        AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-        if (am == null) return;
-        Calendar at = Calendar.getInstance();
+    /**
+     * Pure alarm-fire decision seam exercised by {@link #onReceive(Context, Intent)}: notifies iff a routine is active and today
+     * is neither skipped nor fully completed, and returns {@code true} whenever the routine remains active so tomorrow stays armed.
+     */
+    static boolean onAlarmFired(RoutineStore store, String today, Runnable notifier) {
+        Routine r = store.load();
+        if (r == null) return false;
+        if (!isSuppressedToday(store, today)) {
+            notifier.run();
+        }
+        return true;
+    }
+
+    /**
+     * Compute the next alarm timestamp in epoch millis: today at {@code r.hour:r.minute:00.000} when still in the future
+     * AND today is not already skipped or completed in {@code store}; otherwise tomorrow at {@code r.hour:r.minute:00.000}.
+     */
+    static long nextTriggerMillis(Routine r, RoutineStore store, String today, Calendar now) {
+        Calendar at = (Calendar) now.clone();
         at.set(Calendar.HOUR_OF_DAY, r.hour);
         at.set(Calendar.MINUTE, r.minute);
         at.set(Calendar.SECOND, 0);
         at.set(Calendar.MILLISECOND, 0);
-        if (at.getTimeInMillis() <= System.currentTimeMillis()) at.add(Calendar.DAY_OF_YEAR, 1);
+        boolean suppressToday = store != null && today != null && isSuppressedToday(store, today);
+        if (at.getTimeInMillis() <= now.getTimeInMillis() || suppressToday) {
+            at.add(Calendar.DAY_OF_YEAR, 1);
+        }
+        return at.getTimeInMillis();
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        RoutineStore store = Prefs.store(context);
+        if (!onAlarmFired(store, Prefs.today(), () -> notifyRoutine(context))) return;
+        Routine r = store.load();
+        if (r != null) schedule(context, r);
+    }
+
+    /** Arm the next occurrence (today if still ahead and unsuppressed, else tomorrow). Safe to call repeatedly: one PendingIntent, replaced. */
+    public static void schedule(Context context, Routine r) {
+        AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        long triggerAtMillis = nextTriggerMillis(r, Prefs.store(context), Prefs.today(), Calendar.getInstance());
         PendingIntent pi = alarmIntent(context);
         boolean exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms();
-        if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at.getTimeInMillis(), pi);
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at.getTimeInMillis(), pi);
+        if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi);
+        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi);
     }
 
     public static void cancel(Context context) {

@@ -116,8 +116,13 @@ public final class FileBackedRoutineKv: RoutineKeyValueStore {
     public let directoryURL: URL
     public let fileURL: URL
     private let lock = NSLock()
+    private let excludeFromBackup: (URL) throws -> Void
 
-    public init(baseDirectory: URL? = nil, purgeLegacyUserDefaultsSuite: Bool = true) {
+    public init(
+        baseDirectory: URL? = nil,
+        purgeLegacyUserDefaultsSuite: Bool = true,
+        excludeFromBackup: ((URL) throws -> Void)? = nil
+    ) {
         let root: URL
         if let baseDirectory = baseDirectory {
             root = baseDirectory
@@ -128,6 +133,7 @@ public final class FileBackedRoutineKv: RoutineKeyValueStore {
         }
         self.directoryURL = root.appendingPathComponent(Self.suiteName, isDirectory: true)
         self.fileURL = self.directoryURL.appendingPathComponent(Self.fileName, isDirectory: false)
+        self.excludeFromBackup = excludeFromBackup ?? Self.enforceExcludedFromBackup
         if purgeLegacyUserDefaultsSuite {
             UserDefaults.standard.removePersistentDomain(forName: Self.suiteName)
         }
@@ -172,7 +178,7 @@ public final class FileBackedRoutineKv: RoutineKeyValueStore {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            try Self.enforceExcludedFromBackup(at: directoryURL)
+            try excludeFromBackup(directoryURL)
 
             let encoded = try PropertyListSerialization.data(
                 fromPropertyList: dict,
@@ -181,7 +187,7 @@ public final class FileBackedRoutineKv: RoutineKeyValueStore {
             )
             try encoded.write(to: fileURL, options: [.atomic])
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-            try Self.enforceExcludedFromBackup(at: fileURL)
+            try excludeFromBackup(fileURL)
         } catch {
             // Fail closed: never leave un-excluded routine data on disk if backup exclusion or write fails.
             try? FileManager.default.removeItem(at: fileURL)
@@ -221,6 +227,20 @@ public final class RoutineStore {
 
     public init(kv: RoutineKeyValueStore = FileBackedRoutineKv()) {
         self.kv = kv
+    }
+
+    public convenience init(
+        baseDirectory: URL? = nil,
+        purgeLegacyUserDefaultsSuite: Bool = true,
+        excludeFromBackup: ((URL) throws -> Void)?
+    ) {
+        self.init(
+            kv: FileBackedRoutineKv(
+                baseDirectory: baseDirectory,
+                purgeLegacyUserDefaultsSuite: purgeLegacyUserDefaultsSuite,
+                excludeFromBackup: excludeFromBackup
+            )
+        )
     }
 
     /// Local calendar date formatted as `YYYY-MM-DD`.
@@ -664,8 +684,14 @@ public protocol RoutineNotificationCenterClient: AnyObject {
 /// XPC completion whose generation was superseded, eliminating TOCTOU races between background callbacks and opt-out.
 public final class RoutineNotificationCoordinator {
 
+    private struct ActivePlannedEntry: Equatable {
+        let item: PlannedRoutineNotification
+        let useTimeSensitive: Bool
+    }
+
     private let lock = NSRecursiveLock()
     private var generation: UInt64 = 0
+    private var activePlanByIdentifier: [String: ActivePlannedEntry] = [:]
     public private(set) var lastSchedulingFailed: Bool = false
 
     public init() {}
@@ -691,6 +717,7 @@ public final class RoutineNotificationCoordinator {
         lock.lock()
         generation &+= 1
         cancelGen = generation
+        activePlanByIdentifier.removeAll()
         lastSchedulingFailed = false
         let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
         client.removePending(identifiers: windowIds)
@@ -723,6 +750,7 @@ public final class RoutineNotificationCoordinator {
         lock.lock()
         generation &+= 1
         opGen = generation
+        activePlanByIdentifier.removeAll()
         let snapshotNow = now()
         let windowIds = RoutineNotificationPlan.windowIdentifiers(now: snapshotNow, calendar: calendar)
         client.removePending(identifiers: windowIds)
@@ -828,15 +856,29 @@ public final class RoutineNotificationCoordinator {
             var anyFailed = budgetedPlan.count < freshPlan.count
             var remaining = budgetedPlan.count
             if remaining == 0 {
+                self.activePlanByIdentifier.removeAll()
                 self.lastSchedulingFailed = anyFailed
                 self.lock.unlock()
                 onCompletion?(!anyFailed)
                 return
             }
 
+            var nextActive: [String: ActivePlannedEntry] = [:]
+            nextActive.reserveCapacity(budgetedPlan.count)
+            for planned in budgetedPlan {
+                nextActive[planned.identifier] = ActivePlannedEntry(
+                    item: planned,
+                    useTimeSensitive: useTimeSensitive
+                )
+            }
+            self.activePlanByIdentifier = nextActive
+
             let stateLock = NSLock()
             for item in budgetedPlan {
                 guard self.generation == opGen, store.load() != nil else {
+                    if store.load() == nil {
+                        self.activePlanByIdentifier.removeAll()
+                    }
                     self.lock.unlock()
                     onCompletion?(true)
                     return
@@ -845,9 +887,12 @@ public final class RoutineNotificationCoordinator {
                     if let self = self {
                         self.lock.lock()
                         if self.generation != opGen || store.load() == nil {
-                            // Superseded while XPC add was in flight: scrub the inserted notification immediately.
-                            client.removePending(identifiers: [item.identifier])
-                            client.removeDelivered(identifiers: [item.identifier])
+                            self.reconcileSupersededCompletionLocked(
+                                identifier: item.identifier,
+                                targetGen: opGen,
+                                client: client,
+                                store: store
+                            )
                         }
                         self.lock.unlock()
                     }
@@ -874,6 +919,49 @@ public final class RoutineNotificationCoordinator {
                 }
             }
             self.lock.unlock()
+        }
+    }
+
+    /// Reconciles an in-flight `addPlanned` completion whose generation was superseded:
+    /// - If the routine is disabled (`store.load() == nil`) or the active generation does not own `identifier`,
+    ///   scrubs `identifier` from pending and delivered notifications.
+    /// - If a newer active generation owns `identifier` (e.g. `.morning.daily` replaced with an updated wake time),
+    ///   re-applies the active generation's request instead of deleting it so the newer schedule is never lost or overwritten.
+    private func reconcileSupersededCompletionLocked(
+        identifier: String,
+        targetGen: UInt64,
+        client: RoutineNotificationCenterClient,
+        store: RoutineStore
+    ) {
+        guard store.load() != nil else {
+            activePlanByIdentifier.removeAll()
+            client.removePending(identifiers: [identifier])
+            client.removeDelivered(identifiers: [identifier])
+            return
+        }
+        guard generation != targetGen else { return }
+        if let active = activePlanByIdentifier[identifier] {
+            let activeGen = generation
+            client.addPlanned(active.item, useTimeSensitive: active.useTimeSensitive) { [weak self] repairErr in
+                guard let self = self else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if self.generation == activeGen && store.load() != nil {
+                    if repairErr != nil {
+                        self.lastSchedulingFailed = true
+                    }
+                } else {
+                    self.reconcileSupersededCompletionLocked(
+                        identifier: active.item.identifier,
+                        targetGen: activeGen,
+                        client: client,
+                        store: store
+                    )
+                }
+            }
+        } else {
+            client.removePending(identifiers: [identifier])
+            client.removeDelivered(identifiers: [identifier])
         }
     }
 }
