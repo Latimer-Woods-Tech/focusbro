@@ -132,14 +132,18 @@ suite('POST /api/consent (real D1)', () => {
     expect(row(env, 'SELECT phone FROM users WHERE id = ?', b.id).phone).toBeNull();
   });
 
-  it('re-granting is an upsert (one row) that clears a prior opt-out', async () => {
+  it('re-granting requires fresh_assent:true after opt-out and is an upsert (one row) that clears the prior opt-out', async () => {
     const env = makeEnv();
     const me = await register(env, 'regrant@example.com');
     await grant(env, me, { channel: 'text', agree: true, phone: PHONE });
     await optOut(env, me);
     expect(consentRow(env, me.id).status).toBe('revoked');
 
-    expect((await grant(env, me, { channel: 'text', agree: true, phone: PHONE })).status).toBe(200);
+    // Omitted fresh_assent (e.g. a stale pre-deploy tab) cannot undo an opt-out
+    expect((await grant(env, me, { channel: 'text', agree: true, phone: PHONE })).status).toBe(409);
+    expect(consentRow(env, me.id).status).toBe('revoked');
+
+    expect((await grant(env, me, { channel: 'text', agree: true, fresh_assent: true, phone: PHONE })).status).toBe(200);
     expect(count(env, 'SELECT COUNT(*) AS n FROM contact_consent WHERE user_id = ?', me.id)).toBe(1);
     expect(consentRow(env, me.id)).toMatchObject({ status: 'granted', revoked_at: null, revoke_source: null });
   });

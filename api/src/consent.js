@@ -547,14 +547,23 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
     if (!cap.allowed) return false;
 
     const dispatchClockMs = resolveSmsDispatchClock(env, opts);
+    const dispatchNowMs = dispatchClockMs();
+    const dispatchNowISO = new Date(dispatchNowMs).toISOString();
     let dispatchUntilMs = 0;
     let dispatchNonce = null;
     const trimmedTo = String(to).trim();
     const consentUserId = (opts && opts.userId)
       || (opts && opts.scopeKey && String(opts.scopeKey).trim() !== trimmedTo ? String(opts.scopeKey).trim() : null);
 
+    if (isOtp && consentUserId) {
+      const delLock = await env.DB.prepare(
+        `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
+      ).bind(consentUserId, dispatchNowISO).first().catch(() => null);
+      if (delLock && delLock.locked) return false;
+    }
+
     if (!isOtp && !(opts && opts.allowWhenOutboundOff === true)) {
-      dispatchUntilMs = dispatchClockMs() + SMS_DISPATCH_WINDOW_MS;
+      dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
       const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
       dispatchNonce = `inflight:${crypto.randomUUID()}`;
       const ins = await env.DB.prepare(
@@ -567,8 +576,14 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
             AND c.status = 'granted'
             AND c.phone IS NOT NULL AND TRIM(c.phone) = ?
             AND (? IS NULL OR u.id = ?)
+            AND NOT EXISTS (
+              SELECT 1 FROM sms_send_counters dlk
+               WHERE dlk.scope = 'deleting_user'
+                 AND dlk.scope_key = u.id
+                 AND dlk.updated_at > ?
+            )
           LIMIT 1`
-      ).bind(dispatchNonce, dispatchUntilISO, trimmedTo, trimmedTo, consentUserId, consentUserId).run();
+      ).bind(dispatchNonce, dispatchUntilISO, trimmedTo, trimmedTo, consentUserId, consentUserId, dispatchNowISO).run();
       if (!(ins && ins.meta && ins.meta.changes > 0)) return false;
     }
 
@@ -763,6 +778,14 @@ export function registerConsentRoutes(router, ctx) {
         return jsonResponse({ error: 'Tell me clearly whether you are turning text check-ins on.' }, 400);
       }
       const isPrecheckedSettingsSave = body.fresh_assent === false;
+      const consentClockMs = resolveSmsDispatchClock(env);
+      const lockCheckISO = new Date(consentClockMs()).toISOString();
+      const deletingLock = await env.DB.prepare(
+        `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
+      ).bind(auth.userId, lockCheckISO).first();
+      if (deletingLock && deletingLock.locked) {
+        return jsonResponse({ error: 'Account deletion is in progress.' }, 409);
+      }
       const now = new Date().toISOString();
 
       if (isPrecheckedSettingsSave) {
@@ -777,9 +800,21 @@ export function registerConsentRoutes(router, ctx) {
           `UPDATE contact_consent
               SET quiet_start = ?, quiet_end = ?, timezone = ?, updated_at = datetime('now')
             WHERE user_id = ? AND channel = ? AND status = 'granted'
-              AND phone IS NOT NULL AND TRIM(phone) = ?${followupGuardSql}`
-        ).bind(quietStart, quietEnd, timezone, auth.userId, channel, phone).run();
+              AND phone IS NOT NULL AND TRIM(phone) = ?${followupGuardSql}
+              AND NOT EXISTS (
+                SELECT 1 FROM sms_send_counters dlk
+                 WHERE dlk.scope = 'deleting_user'
+                   AND dlk.scope_key = contact_consent.user_id
+                   AND dlk.updated_at > ?
+              )`
+        ).bind(quietStart, quietEnd, timezone, auth.userId, channel, phone, lockCheckISO).run();
         if (!(upd && upd.meta && upd.meta.changes > 0)) {
+          const lockedAfter = await env.DB.prepare(
+            `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
+          ).bind(auth.userId, new Date(consentClockMs()).toISOString()).first();
+          if (lockedAfter && lockedAfter.locked) {
+            return jsonResponse({ error: 'Account deletion is in progress.' }, 409);
+          }
           return jsonResponse({
             error: 'Text check-ins were turned off — check the box to turn them back on.',
             needs_fresh_assent: true,
@@ -791,21 +826,40 @@ export function registerConsentRoutes(router, ctx) {
         // When body.consent_version is omitted (e.g. a pre-deploy tab showing the old
         // scheduled-only wording), never silently upgrade to follow-up consent; preserve
         // existing follow-up consent only when already granted on this exact phone.
+        // Transitioning an existing 'revoked' row back to 'granted' requires explicit
+        // body.fresh_assent === true so a pre-deploy tab omitting fresh_assent can never
+        // silently undo an opt-out committed in another tab or over SMS STOP.
         const id = generateUUID();
         const explicitFlag = explicitVersionProvided ? 1 : 0;
+        const freshFlag = body.fresh_assent === true ? 1 : 0;
         const updateUserStmt = env.DB.prepare(
-          `UPDATE users SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
-                  phone = ?1, updated_at = datetime('now') WHERE id = ?2`,
-        ).bind(phone, auth.userId);
+          `UPDATE users
+              SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
+                  phone = ?1,
+                  updated_at = datetime('now')
+            WHERE id = ?2
+              AND (?3 = 1 OR NOT EXISTS (
+                SELECT 1 FROM contact_consent cc
+                 WHERE cc.user_id = users.id AND cc.channel = ?4 AND cc.status != 'granted'
+              ))
+              AND NOT EXISTS (
+                SELECT 1 FROM sms_send_counters dlk
+                 WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = users.id AND dlk.updated_at > ?5
+              )`,
+        ).bind(phone, auth.userId, freshFlag, channel, lockCheckISO);
         const upsertConsentStmt = env.DB.prepare(
           `INSERT INTO contact_consent
              (id, user_id, channel, status, consent_text, consent_version, phone,
               quiet_start, quiet_end, timezone, granted_at, revoked_at, revoke_source, updated_at)
-           VALUES (?, ?, ?, 'granted', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
+           SELECT ?1, ?2, ?3, 'granted', ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, datetime('now')
+            WHERE NOT EXISTS (
+              SELECT 1 FROM sms_send_counters dlk
+               WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = ?2 AND dlk.updated_at > ?12
+            )
            ON CONFLICT(user_id, channel) DO UPDATE SET
              status = 'granted',
              consent_text = CASE
-               WHEN ? = 0
+               WHEN ?11 = 0
                  AND contact_consent.status = 'granted'
                  AND contact_consent.phone IS NOT NULL
                  AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
@@ -817,7 +871,7 @@ export function registerConsentRoutes(router, ctx) {
                ELSE excluded.consent_text
              END,
              consent_version = CASE
-               WHEN ? = 0
+               WHEN ?11 = 0
                  AND contact_consent.status = 'granted'
                  AND contact_consent.phone IS NOT NULL
                  AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
@@ -835,14 +889,32 @@ export function registerConsentRoutes(router, ctx) {
              granted_at = excluded.granted_at,
              revoked_at = NULL,
              revoke_source = NULL,
-             updated_at = datetime('now')`
+             updated_at = datetime('now')
+           WHERE (?13 = 1 OR contact_consent.status = 'granted')
+             AND NOT EXISTS (
+               SELECT 1 FROM sms_send_counters dlk
+                WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = contact_consent.user_id AND dlk.updated_at > ?12
+             )`
         ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
-               quietStart, quietEnd, timezone, now, explicitFlag, explicitFlag);
+               quietStart, quietEnd, timezone, now, explicitFlag, lockCheckISO, freshFlag);
+        let upsertRes;
         if (typeof env.DB.batch === 'function') {
-          await env.DB.batch([updateUserStmt, upsertConsentStmt]);
+          [, upsertRes] = await env.DB.batch([updateUserStmt, upsertConsentStmt]);
         } else {
           await updateUserStmt.run();
-          await upsertConsentStmt.run();
+          upsertRes = await upsertConsentStmt.run();
+        }
+        if (!(upsertRes && upsertRes.meta && upsertRes.meta.changes > 0)) {
+          const lockedAfter = await env.DB.prepare(
+            `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
+          ).bind(auth.userId, new Date(consentClockMs()).toISOString()).first();
+          if (lockedAfter && lockedAfter.locked) {
+            return jsonResponse({ error: 'Account deletion is in progress.' }, 409);
+          }
+          return jsonResponse({
+            error: 'Text check-ins were turned off — check the box to turn them back on.',
+            needs_fresh_assent: true,
+          }, 409);
         }
       }
       const savedConsent = await env.DB.prepare(
@@ -1040,13 +1112,20 @@ export function registerConsentRoutes(router, ctx) {
       // START/YES only means "resume" when the person is actually opted out.
       // Otherwise a bare "yes" is an answer to a check-in, not a re-subscribe.
       if (isStartKeyword(text)) {
+        const startLockISO = new Date(resolveSmsDispatchClock(env)()).toISOString();
         const res = await env.DB.prepare(
           `UPDATE contact_consent
               SET status = 'granted', revoked_at = NULL, revoke_source = NULL, updated_at = datetime('now')
             WHERE user_id = ? AND channel = 'text' AND status = 'revoked'
               AND COALESCE(revoke_source, '') != 'phone_changed'
-              AND phone IS NOT NULL AND TRIM(phone) = ?`
-        ).bind(user.id, phone).run();
+              AND phone IS NOT NULL AND TRIM(phone) = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM sms_send_counters dlk
+                 WHERE dlk.scope = 'deleting_user'
+                   AND dlk.scope_key = contact_consent.user_id
+                   AND dlk.updated_at > ?
+              )`
+        ).bind(user.id, phone, startLockISO).run();
         if (res && res.meta && res.meta.changes) {
           await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
           return finish({ ok: true, action: 'opted_in' });

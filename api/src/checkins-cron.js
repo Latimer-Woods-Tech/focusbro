@@ -556,12 +556,19 @@ async function deliverText(env, row, message, opts = {}) {
   const claimLeaseUntil = (opts && typeof opts.claimLeaseUntil === 'string' && opts.claimLeaseUntil) || null;
   const escalationClaimUntil = (opts && typeof opts.escalationClaimUntil === 'string' && opts.escalationClaimUntil) || null;
   const claimedScheduledFor = (row && typeof row.scheduled_for === 'string' && row.scheduled_for) ? row.scheduled_for : null;
+  const dispatchClockMs = resolveSmsDispatchClock(env, opts);
 
   const readPostMeterState = () => env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
             c.status AS consent_status, c.phone AS consent_phone,
             c.consent_version AS consent_version, c.consent_text AS consent_text,
             c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
+            EXISTS (
+              SELECT 1 FROM sms_send_counters dlk
+               WHERE dlk.scope = 'deleting_user'
+                 AND dlk.scope_key = u.id
+                 AND dlk.updated_at > ?
+            ) AS deleting_user,
             CASE WHEN ? IS NULL THEN 'active'
                  ELSE (SELECT m.status FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
             END AS commitment_status,
@@ -599,6 +606,7 @@ async function deliverText(env, row, message, opts = {}) {
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
   ).bind(
+    new Date(dispatchClockMs()).toISOString(),
     commitmentId, commitmentId,
     commitmentId, commitmentId,
     checkinId, checkinId,
@@ -621,6 +629,9 @@ async function deliverText(env, row, message, opts = {}) {
     || 'UTC';
 
   const evaluateFreshState = (state, evalNowISO) => {
+    if (state && Number(state.deleting_user) === 1) {
+      return { blocked: { status: 'skipped', detail: 'opted_out', fallbackToPush: false } };
+    }
     const stateTo = state && typeof state.phone === 'string' ? state.phone.trim() : '';
     const stateConsentedPhone = state && typeof state.consent_phone === 'string' ? state.consent_phone.trim() : '';
     if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
@@ -702,7 +713,6 @@ async function deliverText(env, row, message, opts = {}) {
   if (checked.blocked) return checked.blocked;
 
   const { recipientTz, nightOpts, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz } = checked;
-  const dispatchClockMs = resolveSmsDispatchClock(env, opts);
   const fromNumber = String(env.TELNYX_FROM_NUMBER || '').trim();
   const occurrenceStamp = opts.isEscalation
     ? `${(row && row.scheduled_for) || ''}|${(row && row.delivered_at) || ''}`
@@ -783,6 +793,8 @@ async function deliverText(env, row, message, opts = {}) {
       ? `\n            AND (COALESCE(c.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(c.consent_text, '')) LIKE '%follow-up%')`
       : '';
     const scheduledChannelSql = latchMode === 'scheduled' ? ` AND m.channel = 'text'` : '';
+    const dispatchNowMs = dispatchClockMs();
+    const dispatchNowISO = new Date(dispatchNowMs).toISOString();
     const consentAndParentExistsSql =
       `AND EXISTS (
          SELECT 1 FROM users u
@@ -796,10 +808,16 @@ async function deliverText(env, row, message, opts = {}) {
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
             AND COALESCE(TRIM(c.timezone), '') = ?
        )
+       AND NOT EXISTS (
+         SELECT 1 FROM sms_send_counters dlk
+          WHERE dlk.scope = 'deleting_user'
+            AND dlk.scope_key = commitment_checkins.user_id
+            AND dlk.updated_at > ?
+       )
        AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active'${scheduledChannelSql})
        AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`;
-    const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz];
-    dispatchUntilMs = dispatchClockMs() + SMS_DISPATCH_WINDOW_MS;
+    const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz, dispatchNowISO];
+    dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
     const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
     dispatchNonce = `inflight:${crypto.randomUUID()}`;
 

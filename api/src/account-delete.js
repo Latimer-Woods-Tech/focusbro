@@ -29,7 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
-import { hashSmsScopeKey, drainInFlightSmsDispatches, isOptOutDrainUnavailableError } from './sms-gate.js';
+import { hashSmsScopeKey, drainInFlightSmsDispatches, isOptOutDrainUnavailableError, resolveSmsDispatchClock } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -151,8 +151,8 @@ export function buildDeletionStatements(env, userId, tables, phones = [], smsKey
       if (step.table === 'sms_send_counters') {
         const userIdx = smsKeys.scopeKeys.length + 1;
         const whereSql = smsKeys.scopeKeys.length
-          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope = 'inflight_user' AND scope_key = ?${userIdx})`
-          : `scope = 'inflight_user' AND scope_key = ?1`;
+          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user') AND scope_key = ?${userIdx})`
+          : `scope IN ('inflight_user', 'deleting_user') AND scope_key = ?1`;
         statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE ${whereSql}`).bind(...smsKeys.scopeKeys, userId));
       } else {
         const conds = []; const args = [];
@@ -195,51 +195,64 @@ export async function deleteAccount(env, userId) {
     unclearKeys: checkinIds,
   };
 
-  // Stage 1: Durably revoke any granted contact_consent rows before draining so
-  // zero new cron or reply SMS preLatch can succeed while in-flight sends settle.
-  // Snapshot prior granted rows so a non-drain Stage 3 batch failure restores
-  // all-or-nothing state cleanly.
-  let priorGrantedConsent = [];
-  if (tables.has('contact_consent')) {
-    const snap = await env.DB.prepare(
-      `SELECT id, status, revoked_at, revoke_source, updated_at
-         FROM contact_consent
-        WHERE user_id = ? AND status = 'granted'`
-    ).bind(userId).all();
-    priorGrantedConsent = (snap && snap.results) || [];
-    if (priorGrantedConsent.length > 0) {
-      await env.DB.prepare(
-        `UPDATE contact_consent
-            SET status = 'revoked',
-                revoked_at = datetime('now'),
-                revoke_source = 'account_delete',
-                updated_at = datetime('now')
-          WHERE user_id = ? AND status = 'granted'`
-      ).bind(userId).run();
+  // Stage 1: Acquire an atomic 'deleting_user' lock in sms_send_counters before
+  // draining so zero concurrent consent grants (POST /api/consent or START) and
+  // zero new cron/reply SMS preLatches can succeed while in-flight sends settle
+  // or between Stage 2 finishing and Stage 3's deletion batch executing — without
+  // mutating contact_consent in a way that could ever overwrite a concurrent STOP.
+  const clockMs = resolveSmsDispatchClock(env);
+  const lockUntilISO = new Date(clockMs() + 60_000).toISOString();
+  if (tables.has('sms_send_counters')) {
+    await env.DB.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('deleting_user', ?, 'lock', 1, ?)
+       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
+         segments = 1,
+         updated_at = excluded.updated_at`
+    ).bind(userId, lockUntilISO).run();
+  }
+
+  // Stage 2: Drain any already-authorized in-flight Telnyx dispatches. On
+  // persistent D1 marker-read failure (503 OptOutDrainUnavailableError), apply a
+  // one-way best-effort contact_consent revocation (never restored) while keeping
+  // users/sessions alive so the user can retry cleanly once D1 recovers.
+  if (tables.has('sms_send_counters')) {
+    try {
+      await drainInFlightSmsDispatches(env, userId);
+    } catch (drainErr) {
+      if (isOptOutDrainUnavailableError(drainErr) && tables.has('contact_consent')) {
+        try {
+          await env.DB.prepare(
+            `UPDATE contact_consent
+                SET status = 'revoked',
+                    revoked_at = COALESCE(revoked_at, datetime('now')),
+                    revoke_source = CASE
+                      WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
+                      THEN 'phone_changed'
+                      ELSE 'account_delete'
+                    END,
+                    updated_at = datetime('now')
+              WHERE user_id = ? AND status = 'granted'`
+          ).bind(userId).run();
+        } catch { /* best-effort one-way stop */ }
+      }
+      throw drainErr;
     }
   }
 
-  // Stage 2: Drain any already-authorized in-flight Telnyx dispatches (failing
-  // closed with 503 OptOutDrainUnavailableError while leaving contact_consent
-  // revoked and the user's session intact for a clean retry).
-  if (tables.has('sms_send_counters')) {
-    await drainInFlightSmsDispatches(env, userId);
-  }
-
-  // Stage 3: Execute the full all-or-nothing account deletion batch.
+  // Stage 3: Execute the full all-or-nothing account deletion batch (removing
+  // 'user', 'inflight_user', and 'deleting_user' rows in sms_send_counters in the
+  // exact same transaction that deletes users and contact_consent).
   const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
   try {
     await env.DB.batch(statements);
   } catch (batchErr) {
-    if (priorGrantedConsent.length > 0 && tables.has('contact_consent')) {
+    if (tables.has('sms_send_counters')) {
       try {
-        const restoreStmts = priorGrantedConsent.map((r) => env.DB.prepare(
-          `UPDATE contact_consent
-              SET status = ?, revoked_at = ?, revoke_source = ?, updated_at = ?
-            WHERE id = ? AND user_id = ?`
-        ).bind(r.status, r.revoked_at ?? null, r.revoke_source ?? null, r.updated_at ?? null, r.id, userId));
-        await env.DB.batch(restoreStmts);
-      } catch { /* best-effort rollback */ }
+        await env.DB.prepare(
+          `DELETE FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ?`
+        ).bind(userId).run();
+      } catch { /* best-effort lock cleanup */ }
     }
     throw batchErr;
   }

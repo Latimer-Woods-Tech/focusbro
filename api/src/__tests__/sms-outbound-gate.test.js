@@ -645,7 +645,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     // Once user explicitly submits SMS opt-in for +15557650002, SMS check-ins go to +15557650002.
     const rOptIn = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: 'text', phone: '+15557650002', agree: true, timezone: 'UTC' }),
+      body: JSON.stringify({ channel: 'text', phone: '+15557650002', agree: true, fresh_assent: true, timezone: 'UTC' }),
     }), envOn);
     expect(rOptIn.status).toBe(200);
     expect(await rOptIn.json()).toMatchObject({ ok: true, phone_verified: true, status: 'granted' });
@@ -5074,8 +5074,8 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     });
 
     await new Promise((r) => setTimeout(r, 45));
-    // Consent is already revoked so zero new SMS can latch, while account deletion blocks before returning 200!
-    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    // Atomic deleting_user lock is active in sms_send_counters so zero new SMS can latch, while account deletion blocks before returning 200!
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = 'u1'`).get().n).toBe(1);
     expect(deleteDone).toBe(false);
     expect(cookieClearedCount).toBe(0);
 
@@ -5134,5 +5134,312 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(cookieClearedCount).toBe(1);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM contact_consent WHERE user_id = 'u1'`).get().n).toBe(0);
+  });
+
+  it('P1: pre-deploy tab omitting both consent_version and fresh_assent cannot undo an opt-out (returns 409, keeps status="revoked", and sends ZERO scheduled SMS)', async () => {
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    // Tab 1 opts out -> contact_consent.status becomes 'revoked'
+    const optOutRes = await handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(optOutRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Pre-deploy Tab 2 (Agree already checked before deploy; omits BOTH consent_version and fresh_assent!) tries to save quiet hours:
+    const preDeployStaleRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        phone: '+15557650001',
+        quiet_start: 22,
+        quiet_end: 7,
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(preDeployStaleRes.status).toBe(409);
+    expect(await preDeployStaleRes.json()).toMatchObject({ needs_fresh_assent: true });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Even if pre-deploy Tab 2 submitted a different phone while omitting fresh_assent, users.phone is NOT mutated and consent stays 'revoked'!
+    const preDeployDiffPhoneRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        phone: '+15557659999',
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(preDeployDiffPhoneRes.status).toBe(409);
+    expect(db.sqlite.prepare(`SELECT phone FROM users WHERE id = 'u1'`).get().phone).toBe('+15557650001');
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Scheduled cron check-in sends ZERO Telnyx SMS!
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_predeploy_optout_0', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spy0 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy0);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy0)).toHaveLength(0);
+
+    // Explicit fresh_assent: true re-enables SMS cleanly
+    const freshRegrantRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        fresh_assent: true,
+        phone: '+15557650001',
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(freshRegrantRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('granted');
+  });
+
+  it('P1: deleteAccount uses atomic deleting_user lock in sms_send_counters so Stage-3 failure NEVER overwrites a concurrent STOP and post-drain concurrent grants/cron sends are blocked until Stage 3 commits', async () => {
+    const secret = 's'.repeat(40);
+    const postInbound = makeInboundPoster();
+    const cHandlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { cHandlers['GET ' + p] = h; }, post: (p, h) => { cHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+    const delHandlers = {};
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async (_tok, _sec, envArg) => {
+          const u = await envArg.DB.prepare(`SELECT id FROM users WHERE id = 'u1'`).first();
+          return u ? { sub: 'u1' } : null;
+        },
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res, cookieStr) => {
+          const headers = new Headers(res.headers);
+          headers.set('Set-Cookie', cookieStr);
+          return new Response(res.body, { status: res.status, headers });
+        },
+        expiredSessionCookie: () => '__Host-focusbro_session=; Max-Age=0; Path=/; HttpOnly; Secure',
+        scriptResponse: () => new Response(''),
+      },
+    );
+    const callDelete = (envArg) => delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      envArg,
+    );
+
+    // (a) Concurrent STOP commits after Stage 1 starts, then Stage 3's final deletion batch fails:
+    // contact_consent.status MUST remain 'revoked' (never restored to 'granted'!) and scheduled SMS sends ZERO texts!
+    db.sqlite.exec(`CREATE TRIGGER fail_stage3_user_del BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT, 'stage3_boom'); END;`);
+    let notifyDrainStartedA;
+    const drainStartedA = new Promise((r) => { notifyDrainStartedA = r; });
+    let releaseDrainA;
+    const drainBarrierA = new Promise((r) => { releaseDrainA = r; });
+
+    const pauseInDrainDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  notifyDrainStartedA();
+                  await drainBarrierA;
+                  return bound.first();
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyStopConfirm = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStopConfirm);
+
+    const delFailPromise = callDelete({ DB: pauseInDrainDb, JWT_SECRET: secret });
+    await drainStartedA;
+
+    // Inbound STOP commits while deleteAccount is in Stage 2!
+    const stopRes = await postInbound(
+      { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      'evt_stop_during_del_fail',
+      'STOP',
+      '+15557650001',
+    );
+    expect(stopRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'revoked',
+      revoke_source: 'sms',
+    });
+
+    // Resume Stage 2 -> Stage 3 batch aborts with 500 -> STOP revocation MUST survive untouched!
+    releaseDrainA();
+    const delFailRes = await delFailPromise;
+    expect(delFailRes.status).toBe(500);
+    expect(db.sqlite.prepare(`SELECT status, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'revoked',
+      revoke_source: 'sms',
+    });
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = 'u1'`).get().n).toBe(0);
+
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_after_del_stop', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spyAfterStop = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyAfterStop);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyAfterStop)).toHaveLength(0);
+
+    // (b) Drop trigger, re-grant u1, and pause right AFTER Stage 2 drain observes an empty queue and BEFORE Stage 3 DB.batch runs:
+    // concurrent fresh grant (POST /api/consent fresh_assent:true), inbound START, and cron runDueCheckins MUST ALL be blocked by deleting_user!
+    db.sqlite.exec(`DROP TRIGGER fail_stage3_user_del;`);
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`);
+    seedCm(db, { id: 'ci_post_drain_gap', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyBeforeStage3Batch;
+    const beforeStage3Batch = new Promise((r) => { notifyBeforeStage3Batch = r; });
+    let releaseStage3Batch;
+    const stage3BatchBarrier = new Promise((r) => { releaseStage3Batch = r; });
+
+    const pauseBeforeStage3Db = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /DELETE FROM users\b/i.test(String((st && st._sql) || '')))) {
+          notifyBeforeStage3Batch();
+          await stage3BatchBarrier;
+        }
+        return db.batch(stmts);
+      },
+    };
+
+    const spyGap = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyGap);
+
+    const delOkPromise = callDelete({ DB: pauseBeforeStage3Db, JWT_SECRET: secret });
+    await beforeStage3Batch;
+
+    // Drain has ALREADY finished, Stage 3 DB.batch has NOT run yet:
+    // 1) Concurrent fresh POST /api/consent (fresh_assent: true) is rejected with 409!
+    const concurrentGrantRes = await cHandlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        fresh_assent: true,
+        phone: '+15557650001',
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: secret });
+    expect(concurrentGrantRes.status).toBe(409);
+
+    // 2) Concurrent cron tick runDueCheckins AND conversational sendSms see deleting_user and make ZERO Telnyx calls!
+    const sGapCron = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sGapCron.sent).toBe(0);
+    expect(
+      await sendSms({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, '+15557650001', 'Reply during delete', undefined, { scopeKey: 'u1' }),
+    ).toBe(false);
+    expect(telnyxCalls(spyGap)).toHaveLength(0);
+
+    // 3) Concurrent inbound START on a revoked row is also blocked by deleting_user (never re-enables consent or sends opt-in SMS!)
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked' WHERE user_id = 'u1' AND channel = 'text'`);
+    const startDuringDel = await postInbound(
+      { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      'evt_start_during_del',
+      'START',
+      '+15557650001',
+    );
+    expect(startDuringDel.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(telnyxCalls(spyGap)).toHaveLength(0);
+
+    // 4) Resume Stage 3 DB.batch -> completes cleanly with 200 and leaves ZERO rows for u1!
+    releaseStage3Batch();
+    const delOkRes = await delOkPromise;
+    expect(delOkRes.status).toBe(200);
+    expect(await delOkRes.json()).toEqual({ deleted: true });
+    expect(telnyxCalls(spyGap)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
+  });
+
+  it('P2: isolates Stage-3 sms_send_counters marker cleanup by seeding expired inflight_user and stale deleting_user rows not cleared by send finally or drain', async () => {
+    const secret = 's'.repeat(40);
+    const delHandlers = {};
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res) => res,
+        expiredSessionCookie: () => '',
+        scriptResponse: () => new Response(''),
+      },
+    );
+
+    // Seed expired inflight_user and stale deleting_user rows in the past so drainInFlightSmsDispatches returns immediately
+    // without touching them, and no deliverText/sendSms finally block runs to delete them: ONLY Stage 3 buildDeletionStatements can remove them!
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:expired-orphan', 1, '2026-01-01T00:00:00.000Z'),
+              ('deleting_user', 'u1', 'stale-lock', 1, '2026-01-01T00:00:00.000Z')`
+    ).run();
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(2);
+
+    const delRes = await delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(delRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
   });
 });
