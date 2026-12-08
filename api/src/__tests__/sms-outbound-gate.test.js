@@ -1,12 +1,4 @@
-/**
- * Slice TB-1a (FB-MR-01):
- *   - SMS_OUTBOUND_ENABLED default-off gate (exact '1' required; pinned "0" in wrangler.toml [env.production].vars)
- *   - Web Push fallback when a scheduled text check-in is gated off or hits an SMS cap
- *   - STOP & HELP webhook confirmations allowed while SMS_OUTBOUND_ENABLED !== '1', still 1-segment + loop-guarded + D1-capped
- *   - 1-segment encoding-aware truncation (GSM-7 basic=1, GSM-7 ext=2 <=160; UCS-2/emoji <=70 UTF-16 units) preserving reply/STOP suffix
- *   - Per-number inbound reply loop guard (<=1 unclear per open checkin_id, <=3 replies/phone/60m)
- *   - Atomic DB.batch fail-closed D1 billed-segment counters (5/user/day, 60/user/30d, 200/global/day, 2500/global/month, 2000 warn)
- */
+/** Slice TB-1a (FB-MR-01): SMS_OUTBOUND_ENABLED gate, Push fallback, 1-segment truncator, loop guard & D1 caps. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +18,22 @@ const realSuite = DatabaseSync ? describe : describe.skip;
 const DAYTIME = '2026-07-06T16:00:00.000Z';
 const TELNYX_BASE = { TELNYX_API_KEY: 'k', TELNYX_FROM_NUMBER: '+15550001111', TELNYX_PUBLIC_KEY: 'pub' };
 const telnyxCalls = (spy) => spy.mock.calls.filter(([u]) => String(u).includes('telnyx.com'));
+
+function makeInboundPoster() {
+  const handlers = {};
+  const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+  registerConsentRoutes(router, {
+    getAuthToken: () => null, verifyToken: async () => null,
+    jsonResponse: (body, status = 200) => new Response(JSON.stringify(body), { status }),
+    generateUUID: () => crypto.randomUUID(),
+    verifyInboundSignature: async () => true,
+  });
+  return (env, id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
+    method: 'POST',
+    headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
+    body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
+  }), env);
+}
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -161,19 +169,7 @@ realSuite('SMS_OUTBOUND_ENABLED default-off gate + Web Push fallback + STOP/HELP
   });
 
   it('inbound webhook: non-STOP/HELP replies update D1 state and return 200 with ZERO Telnyx fetches when off; STOP & HELP DO send 1-segment confirmation', async () => {
-    const handlers = {};
-    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
-    registerConsentRoutes(router, {
-      getAuthToken: () => null, verifyToken: async () => null,
-      jsonResponse: (body, status = 200) => new Response(JSON.stringify(body), { status }),
-      generateUUID: () => crypto.randomUUID(),
-      verifyInboundSignature: async () => true,
-    });
-    const postInbound = (env, id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
-      method: 'POST',
-      headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
-      body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
-    }), env);
+    const postInbound = makeInboundPoster();
 
     db.sqlite.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
       VALUES ('cm1', 'u1', 'file taxes', '2026-07-06T15:00:00.000Z', 'text', 'UTC', 'active')`).run();
@@ -231,14 +227,7 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
   it('suppresses >=2nd unclear reply for the same open checkin_id and >3 replies per phone per 60m with sms_loop_guard_suppressed', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const handlers = {};
-    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
-    registerConsentRoutes(router, {
-      getAuthToken: () => null, verifyToken: async () => null,
-      jsonResponse: (body, status = 200) => new Response(JSON.stringify(body), { status }),
-      generateUUID: () => crypto.randomUUID(),
-      verifyInboundSignature: async () => true,
-    });
+    const postInbound = makeInboundPoster();
     db.sqlite.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
       VALUES ('cm1', 'u1', 'file taxes', '2026-07-06T15:00:00.000Z', 'text', 'UTC', 'active')`).run();
     db.sqlite.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
@@ -247,11 +236,7 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
     const envOn = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
-    const post = (id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
-      method: 'POST',
-      headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
-      body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
-    }), envOn);
+    const post = (id, text) => postInbound(envOn, id, text);
 
     // 1st unclear reply on ci1 -> sends 1 SMS
     const r1 = await post('e1', 'blargle');
@@ -378,21 +363,12 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(DAYTIME));
-      const handlers = {};
-      const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
-      registerConsentRoutes(router, {
-        getAuthToken: () => null, verifyToken: async () => null,
-        jsonResponse: (body, status = 200) => new Response(JSON.stringify(body), { status }),
-        generateUUID: () => crypto.randomUUID(),
-        verifyInboundSignature: async () => true,
-      });
-
+      const postInbound = makeInboundPoster();
       db.sqlite.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
         VALUES ('cm1', 'u1', 'open the tax folder', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active')`).run();
       for (let i = 1; i <= 5; i++) {
-        const ts = `2026-07-06T15:5${i}:00.000Z`;
         db.sqlite.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
-          VALUES (?, 'cm1', 'u1', ?, 'text', 'pending')`).run(`ci_cap_${i}`, ts);
+          VALUES (?, 'cm1', 'u1', ?, 'text', 'pending')`).run(`ci_cap_${i}`, `2026-07-06T15:5${i}:00.000Z`);
       }
 
       const spy = vi.fn(async () => ({ ok: true, status: 200 }));
@@ -403,11 +379,7 @@ realSuite('Inbound webhook loop guard + atomic fail-closed D1 billed-segment cap
       expect(s.sent).toBe(5);
       expect(telnyxCalls(spy)).toHaveLength(5);
 
-      const post = (id, text) => handlers['POST /api/webhooks/telnyx/inbound'](new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
-        method: 'POST',
-        headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
-        body: JSON.stringify({ data: { id, event_type: 'message.received', payload: { from: { phone_number: '+15557650001' }, text } } }),
-      }), envOn);
+      const post = (id, text) => postInbound(envOn, id, text);
 
       for (let h = 1; h <= 3; h++) {
         const r = await post(`evt_help_after_5_${h}`, 'HELP');

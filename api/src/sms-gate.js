@@ -1,20 +1,4 @@
-// ════════════════════════════════════════════════════════════
-// FOCUSBRO — OUTBOUND SMS GATE, 1-SEGMENT ENCODING, LOOP GUARD & D1 CAPS (FB-MR-01)
-// ════════════════════════════════════════════════════════════
-// Every outbound carrier SMS (scheduled check-ins, escalations, return nudges,
-// and inbound webhook replies) flows through these guards:
-//   1. Default-off runtime flag: requires exact env.SMS_OUTBOUND_ENABLED === '1'
-//      (STOP and HELP compliance replies remain active while off).
-//   2. 1-segment encoding-aware truncation: GSM-7 basic = 1 septet, GSM-7 ext
-//      (^ { } \ [ ~ ] | €) = 2 septets (limit 160); any non-GSM-7 / UCS-2 / emoji
-//      char switches to UCS-2 (limit 70 UTF-16 code units). Variable prefix /
-//      title is truncated BEFORE appending the reply/STOP suffix so the message
-//      is always <= 1 billed segment and the suffix survives intact.
-//   3. Per-number inbound webhook loop guard: <= 1 unclear reply per open
-//      checkin_id AND <= 3 outbound replies per normalized phone per rolling 60m.
-//   4. Atomic DB.batch fail-closed D1 billed-segment counters:
-//      5/user-or-phone/UTC-day, 60/user-or-phone/rolling-30d,
-//      200/global/UTC-day, 2500/global/UTC-month (warning at >= 2000/month).
+// Outbound SMS gate, 1-segment GSM-7/UCS-2 truncator, inbound loop guard & atomic D1 caps (FB-MR-01).
 
 export const SMS_CAPS = Object.freeze({
   USER_DAILY: 5,
@@ -37,11 +21,7 @@ export function isSmsOutboundEnabled(env) {
   return Boolean(env && env.SMS_OUTBOUND_ENABLED === '1');
 }
 
-/**
- * Replace typographic punctuation (curly quotes/apostrophes, em/en-dashes,
- * ellipsis) with GSM-7 ASCII equivalents so prose without emojis stays in 160-septet
- * GSM-7 instead of dropping to 70-unit UCS-2.
- */
+/** Replace typographic quotes/dashes/ellipsis with GSM-7 ASCII equivalents. */
 export function normalizeTypographicGsm7(str) {
   return String(str == null ? '' : str)
     .replace(/[\u2018\u2019]/g, "'")
@@ -50,11 +30,7 @@ export function normalizeTypographicGsm7(str) {
     .replace(/\u2026/g, '...');
 }
 
-/**
- * Measure SMS encoding, unit count, single-segment limit, and billed segments.
- * @param {string} raw
- * @returns {{ encoding: 'gsm7'|'ucs2', units: number, limit: 160|70, segments: number }}
- */
+/** Measure SMS encoding, unit count, single-segment limit, and billed segments. */
 export function measureSmsSegments(raw) {
   const text = String(raw == null ? '' : raw);
   if (!text.length) return { encoding: 'gsm7', units: 0, limit: 160, segments: 0 };
@@ -233,14 +209,7 @@ export async function readSmsCounterTotals(env, { scopeKey = 'all', secondarySco
   };
 }
 
-/**
- * Atomically check and reserve `segments` (always 1) across all four caps using
- * env.DB.batch([...]), enforcing per-user/phone limits across BOTH `scopeKey`
- * (e.g. user_id) and optional `secondaryScopeKey` (e.g. destination E.164 phone)
- * so scheduled check-ins and inbound STOP/HELP replies share one 5/day & 60/30d cap.
- * FAILS CLOSED on any missing DB / missing batch / D1 throw:
- * refuses send, logs refused_db_error, and returns { allowed: false, reason: 'refused_db_error' }.
- */
+/** Atomically check and reserve segments across user_id + phone + global caps via DB.batch (fail-closed). */
 export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = null, segments = 1, nowISO } = {}) {
   const seg = Number(segments) || 0;
   if (!scopeKey || seg < 1 || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
@@ -339,12 +308,7 @@ export async function reserveSmsSegments(env, { scopeKey, secondaryScopeKey = nu
   }
 }
 
-/**
- * Per-number inbound webhook reply loop guard:
- *   1. <= 1 unclear reply per open checkin_id
- *   2. <= 3 outbound webhook replies per normalized phone per rolling 60-minute window
- * Fails closed on DB errors.
- */
+/** Inbound webhook loop guard (<=1 unclear/checkin_id, <=3 replies/phone/60m; fail-closed). */
 export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = null, isUnclear = false, nowISO } = {}) {
   if (!phone || !env || !env.DB || typeof env.DB.prepare !== 'function' || typeof env.DB.batch !== 'function') {
     console.error(JSON.stringify({ event: 'sms_gate', status: 'refused_db_error', detail: 'loop_guard_db_missing' }));
