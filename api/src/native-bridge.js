@@ -648,6 +648,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     } catch (e) {}
   }
   function getPushRegFlag() { return lsGet(PUSH_REG_KEY) === '1'; }
+  function setPushRegFlag(on) { if (on) lsSet(PUSH_REG_KEY, '1'); else lsDel(PUSH_REG_KEY); }
   function isMobilePushPlatform() { return platform === 'android' || platform === 'ios'; }
   function validPushToken(raw) {
     if (typeof raw !== 'string') return null;
@@ -675,13 +676,16 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         if (hadRegistered) return unregisterPushDevice().then(function () { return { ok: false, skipped: 'permission' }; });
         return { ok: false, skipped: 'permission' };
       }
+      var hadPriorReg = Boolean(lastRegisteredToken || getPushRegFlag());
       currentPushToken = tok;
+      setPushRegFlag(true);
       return origFetch.call(w, '/api/push/device', {
         method: 'POST', credentials: 'same-origin', headers: pushHeaders(),
         body: JSON.stringify({ platform: platform, token: tok })
       }).then(function (r) {
-        if (r && r.status === 401) { lastRegisteredToken = null; lsDel(PUSH_REG_KEY); return { ok: false, status: 401 }; }
-        if (r && r.ok) { lastRegisteredToken = tok; lsSet(PUSH_REG_KEY, '1'); return { ok: true, platform: platform }; }
+        if (r && r.status === 401) { lastRegisteredToken = null; setPushRegFlag(false); return { ok: false, status: 401 }; }
+        if (r && r.status === 400) { if (!hadPriorReg) setPushRegFlag(false); return { ok: false, status: 400 }; }
+        if (r && r.ok) { lastRegisteredToken = tok; setPushRegFlag(true); return { ok: true, platform: platform }; }
         return { ok: false, status: r ? r.status : 0 };
       }, function () { return { ok: false, skipped: 'error' }; });
     }, function () {

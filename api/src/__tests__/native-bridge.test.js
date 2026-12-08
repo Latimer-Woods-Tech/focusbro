@@ -358,7 +358,7 @@ describe('background soundscape + keep-awake', () => {
 });
 
 describe('cross-device mobile push registration consumer (/api/push/device)', () => {
-  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true, initialStorage = {}, initialDeleteStatus = 200 } = {}) {
+  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true, initialStorage = {}, initialDeleteStatus = 200, initialPostStatus = 200 } = {}) {
     const base = boot({ native: false });
     const doc = makeDoc();
     const listeners = {};
@@ -385,13 +385,25 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     };
     const App = { addListener: on('App') };
     const calls = [];
+    const signals = [];
     let stallDeletePush = false;
+    let failPostPush = false;
+    let postPushStatus = initialPostStatus;
     let deletePushStatus = initialDeleteStatus;
     let commitmentsStatus = 200;
     const fetch = vi.fn((input, init = {}) => {
       const url = typeof input === 'string' ? input : input.url;
       const method = (init && init.method) || 'GET';
-      calls.push({ url, method, body: init && init.body ? JSON.parse(init.body) : null });
+      calls.push({
+        url,
+        method,
+        body: init && init.body ? JSON.parse(init.body) : null,
+      });
+      signals.push({ url, method, signal: (init && init.signal) || null });
+      if (method === 'POST' && url === '/api/push/device') {
+        if (failPostPush) return Promise.reject(new Error('network_drop_after_commit'));
+        return Promise.resolve({ ok: postPushStatus >= 200 && postPushStatus < 300, status: postPushStatus, json: () => Promise.resolve({}) });
+      }
       if (method === 'DELETE' && url === '/api/push/device') {
         if (stallDeletePush) return new Promise(() => { /* never resolves */ });
         if (deletePushStatus === 0) return Promise.reject(new Error('offline'));
@@ -431,8 +443,11 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       App,
       fetch,
       calls,
+      signals,
       listeners,
       setStallDeletePush(v) { stallDeletePush = v; },
+      setFailPostPush(v) { failPostPush = v; },
+      setPostPushStatus(v) { postPushStatus = v; },
       setDeletePushStatus(s) { deletePushStatus = s; },
       setCommitmentsStatus(s) { commitmentsStatus = s; },
     };
@@ -647,11 +662,44 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     b.calls.length = 0;
     b.setStallDeletePush(true);
 
-    // Trigger first resume: DELETE hangs forever -> times out after ~25ms, keeping fb_push_reg='1' and clearing in-flight lock
+    // Trigger first resume: DELETE hangs forever -> times out after ~25ms, aborts signal, keeps fb_push_reg='1', and clears in-flight lock
     b.listeners['App:resume']();
-    await new Promise((r) => setTimeout(r, 45));
+    await new Promise((r) => setTimeout(r, 0));
+    const hungDeletes = b.signals.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    const hungSig = hungDeletes[hungDeletes.length - 1].signal;
     expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(hungSig).toBeTruthy();
+    expect(hungSig.aborted).toBe(false);
+    await new Promise((r) => setTimeout(r, 45));
+    expect(hungSig.aborted).toBe(true);
     expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    // Also test pre-POST fb_push_reg persistence when POST response is lost mid-flight:
+    const lostPost = bootWithPush({ receive: 'granted', platform: 'android' });
+    lostPost.setFailPostPush(true);
+    const lostTok = 'fcm_lost_response_after_d1_commit_1234567890';
+    lostPost.listeners['PN:registration']({ value: lostTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lostPost.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(lostPost.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(JSON.stringify(lostPost.win.localStorage.s)).not.toContain(lostTok);
+
+    const reopenAfterLostPost = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { ...lostPost.win.localStorage.s },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reopenAfterLostPost.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(reopenAfterLostPost.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // Deterministic 400 / 401 on fresh registration clears pre-POST fb_push_reg marker:
+    for (const status of [400, 401]) {
+      const rejected = bootWithPush({ receive: 'granted', platform: 'android', initialPostStatus: status });
+      rejected.listeners['PN:registration']({ value: 'fcm_rejected_fresh_post_token_1234567890123' });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(rejected.win.localStorage.getItem('fb_push_reg')).toBeNull();
+    }
 
     // Network recovers on second resume -> retries DELETE /api/push/device and clears fb_push_reg!
     b.calls.length = 0;

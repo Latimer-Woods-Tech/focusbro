@@ -1900,4 +1900,113 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(remaining).toHaveLength(3);
     expect(remaining).not.toContain('fcm_batch_rollback_4th_token_99999999999999');
   });
+
+  it('P1: re-checks 21:00 local daytime cutoff at lookupNowISO before FCM send and attaches bounded android.ttl + apns-expiration', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-pwreset-test');
+    const fcmEnv = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const { cookie, userId } = await createGuestSession(fcmEnv);
+
+    const regRes = await worker.fetch(
+      makeReq('POST', '/api/push/device', {
+        cookie,
+        body: { platform: 'android', token: 'fcm_night_cutoff_ttl_device_token_1234567890' },
+      }),
+      fcmEnv,
+      CTX
+    );
+    expect(regRes.status).toBe(200);
+
+    // Seed dormant user in America/New_York (EDT = UTC-4 in June), clearing fresh 2026-12 session analytics first
+    fcmEnv.DB.sqlite.prepare('DELETE FROM analytics_events WHERE user_id = ?').run(userId);
+    const oldActivityISO = '2026-06-01 14:00:00';
+    fcmEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, persona, start_at, timezone, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'ally', '2026-06-01T14:00:00.000Z', 'America/New_York', 'active', ?, ?)`
+      )
+      .run('cmt-night-ttl-1', userId, 'Evening wind down', oldActivityISO, oldActivityISO);
+    fcmEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, event_data, created_at)
+         VALUES (?, 'commitment_created', '{}', ?)`
+      )
+      .run(userId, oldActivityISO);
+
+    // (a) Admitted at 20:59:58 EDT (2026-06-16T00:59:58.000Z); clockMs advances +5000ms (to 21:00:03 EDT) during cold OAuth!
+    resetFcmTokenCache();
+    let clockNowMs = Date.parse('2026-06-16T00:59:58.000Z');
+    const fcmBodiesA = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        clockNowMs += 5000; // Crosses 21:00:00 EDT to 21:00:03 EDT while OAuth is in-flight!
+        return new Response(
+          JSON.stringify({ access_token: 'ya29.night-cutoff-token', expires_in: 3600, token_type: 'Bearer' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('fcm.googleapis.com/v1/projects/') && url.endsWith('/messages:send')) {
+        fcmBodiesA.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ name: 'projects/focusbro-test-proj/messages/night-a' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error('Unexpected fetch URL: ' + url);
+    });
+
+    try {
+      const summaryA = await runReturnNudges(fcmEnv, {
+        now: '2026-06-16T00:59:58.000Z',
+        clockMs: () => clockNowMs,
+      });
+      // Zero FCM messages:send calls after crossing 21:00 local cutoff!
+      expect(fcmBodiesA).toHaveLength(0);
+      expect(summaryA.nudged).toBe(0);
+      expect(summaryA.deferred).toBe(1);
+
+      // (b) Admitted on a later daytime evening at 20:45:00 EDT (2026-06-16T24:45 -> 2026-06-17T00:45:00.000Z):
+      // Exactly 900s (15m) remain until 21:00:00 EDT -> android.ttl === '900s' and matching apns-expiration!
+      const admit2045ISO = '2026-06-17T00:45:00.000Z';
+      const admit2045Ms = Date.parse(admit2045ISO);
+      const fcmBodiesB = [];
+      globalThis.fetch = vi.fn(async (input, init = {}) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(
+            JSON.stringify({ access_token: 'ya29.evening-ttl-token', expires_in: 3600, token_type: 'Bearer' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('fcm.googleapis.com/v1/projects/') && url.endsWith('/messages:send')) {
+          fcmBodiesB.push(JSON.parse(init.body));
+          return new Response(JSON.stringify({ name: 'projects/focusbro-test-proj/messages/night-b' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error('Unexpected fetch URL: ' + url);
+      });
+
+      const summaryB = await runReturnNudges(fcmEnv, {
+        now: admit2045ISO,
+        clockMs: () => admit2045Ms,
+      });
+      expect(summaryB.nudged).toBe(1);
+      expect(fcmBodiesB).toHaveLength(1);
+      expect(fcmBodiesB[0].message.android).toEqual({
+        priority: 'high',
+        ttl: '900s',
+      });
+      expect(fcmBodiesB[0].message.apns).toEqual({
+        headers: {
+          'apns-priority': '10',
+          'apns-expiration': String(Math.floor(admit2045Ms / 1000) + 900),
+        },
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

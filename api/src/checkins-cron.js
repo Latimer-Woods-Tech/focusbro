@@ -452,24 +452,43 @@ function resolveLookupNowISO(baseNowISO, startedAtMs, clockMs) {
   return new Date(baseMs + elapsedMs).toISOString();
 }
 
+const MAX_FCM_TTL_SECONDS = 3600;
+
+/**
+ * Compute remaining seconds until the daytime window closes (e.g. 21:00 local cutoff),
+ * capped to MAX_FCM_TTL_SECONDS (3600s). Returns 0 if lookupNowISO is already outside daytime.
+ */
+function computeDaytimeFcmTtlSeconds(lookupNowISO, timezone) {
+  if (!withinReturnDaytime(lookupNowISO, timezone)) return 0;
+  const nowMs = Date.parse(lookupNowISO);
+  if (Number.isNaN(nowMs)) return MAX_FCM_TTL_SECONDS;
+  const cutoffISO = nextInstantWhere(lookupNowISO, (iso) => !withinReturnDaytime(iso, timezone));
+  if (!cutoffISO) return MAX_FCM_TTL_SECONDS;
+  const cutoffMs = Date.parse(cutoffISO);
+  if (Number.isNaN(cutoffMs)) return MAX_FCM_TTL_SECONDS;
+  const remainingSec = Math.floor((cutoffMs - nowMs) / 1000);
+  if (remainingSec <= 0) return 0;
+  return Math.min(MAX_FCM_TTL_SECONDS, remainingSec);
+}
+
 async function prepareVerifiedMobilePushDelivery(env, userId, baseNowISO, startedAtMs, clockMs) {
-  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null };
   const initialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null, lookupNowISO: initialNowISO };
   const initial = await queryMobilePushTokens(env, userId, initialNowISO);
-  if (initial.length === 0) return { devices: [], accessToken: null, error: null };
+  if (initial.length === 0) return { devices: [], accessToken: null, error: null, lookupNowISO: initialNowISO };
 
   const cached = peekFcmAccessToken(env);
   if (cached) {
-    return { devices: initial, accessToken: cached, error: null };
+    return { devices: initial, accessToken: cached, error: null, lookupNowISO: initialNowISO };
   }
 
   const auth = await ensureFcmAccessToken(env, { onSubrequest: () => spendFetch(env, 1) });
-  if (!auth.ok) {
-    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error' };
-  }
   const postOauthNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  if (!auth.ok) {
+    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error', lookupNowISO: postOauthNowISO };
+  }
   const verified = await queryMobilePushTokens(env, userId, postOauthNowISO);
-  return { devices: verified, accessToken: auth.accessToken, error: null };
+  return { devices: verified, accessToken: auth.accessToken, error: null, lookupNowISO: postOauthNowISO };
 }
 
 /** Deliver over Web Push (aes128gcm E2EE) and/or generic privacy-safe FCM HTTP v1. */
@@ -519,16 +538,38 @@ async function deliverPush(env, row, message) {
 
   const mobilePrep = hasFcm
     ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO, row._startedAtMs, row._clockMs)
-    : { devices: [], accessToken: null, error: null };
+    : { devices: [], accessToken: null, error: null, lookupNowISO: resolveLookupNowISO(row._nowISO, row._startedAtMs, row._clockMs) };
   const mobileList = mobilePrep.devices;
   if (mobilePrep.error) lastErr = mobilePrep.error;
   if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
 
+  const lookupNowISO = mobilePrep.lookupNowISO || resolveLookupNowISO(row._nowISO, row._startedAtMs, row._clockMs);
+  const parsedNowMs = Date.parse(lookupNowISO);
+  const fcmNowMs = Number.isNaN(parsedNowMs) ? Date.now() : parsedNowMs;
+  const fcmTtlSeconds = row._enforceDaytimeCutoff
+    ? computeDaytimeFcmTtlSeconds(lookupNowISO, row._guardTz || row.timezone || 'UTC')
+    : MAX_FCM_TTL_SECONDS;
+  if (mobileList.length > 0 && fcmTtlSeconds <= 0) {
+    if (webAnySent) {
+      return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: webAnySent };
+    }
+    return {
+      status: 'deferred',
+      detail: 'night_cutoff',
+      until: nextInstantWhere(lookupNowISO, (iso) => withinUnscheduledDaytime(iso, row._guardTz || row.timezone || 'UTC')),
+      deactivate,
+      suspect,
+    };
+  }
+
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD, mobilePrep.accessToken);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD, mobilePrep.accessToken, {
+      ttlSeconds: fcmTtlSeconds,
+      nowMs: fcmNowMs,
+    });
     fcmResults.forEach((r, i) => {
       if (r.ok) fcmAnySent = true;
       else {
@@ -559,9 +600,9 @@ async function sendAll(env, subs, payload) {
 }
 
 /** sendFcmPush over `devices`, PUSH_CONCURRENCY at a time, results in input order. */
-async function sendAllFcm(env, devices, payload, accessToken) {
+async function sendAllFcm(env, devices, payload, accessToken, fcmOpts = {}) {
   const out = [];
-  const opts = { accessToken, onSubrequest: () => spendFetch(env, 1) };
+  const opts = { ...fcmOpts, accessToken, onSubrequest: () => spendFetch(env, 1) };
   for (let i = 0; i < devices.length; i += PUSH_CONCURRENCY) {
     out.push(...await Promise.all(devices.slice(i, i + PUSH_CONCURRENCY).map((d) => sendFcmPush(env, d, payload, opts))));
   }
@@ -821,15 +862,17 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // ring that wakes anyone. Read the SAME recipient clock the TCPA gate uses.
     // Checked AFTER the stale retire above, so a genuinely stale (>24h) night
     // check-in is parked no-shame, not deferred toward forever.
+    let checkinGuardTz = row.timezone || 'UTC';
+    let checkinEnforceDaytimeCutoff = false;
     if (!outcome && row.channel === 'text') {
-      const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
-      const schedHour = localHour(row.scheduled_for, guardTz);
-      const schedWasDaytime =
+      checkinGuardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
+      const schedHour = localHour(row.scheduled_for, checkinGuardTz);
+      checkinEnforceDaytimeCutoff =
         schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
-      if (schedWasDaytime && !withinUnscheduledDaytime(now, guardTz)) {
+      if (checkinEnforceDaytimeCutoff && !withinUnscheduledDaytime(now, checkinGuardTz)) {
         summary.deferred++;
         page.held++;
-        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
+        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, checkinGuardTz)));
         continue;
       }
     }
@@ -857,9 +900,29 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now, _startedAtMs: startedAtMs, _clockMs: clockMs });
+        outcome = await deliverCheckin(env, {
+          ...row,
+          _nowISO: now,
+          _startedAtMs: startedAtMs,
+          _clockMs: clockMs,
+          _guardTz: checkinGuardTz,
+          _enforceDaytimeCutoff: checkinEnforceDaytimeCutoff,
+        });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
+      }
+      if (outcome && outcome.status === 'deferred') {
+        try {
+          await env.DB.prepare(
+            `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = ?
+              WHERE id = ? AND status = 'sending'`
+          ).bind(outcome.until || null, row.checkin_id).run();
+        } catch (err) {
+          console.error('[checkins-cron] post-claim hold failed:', safeErrorCategory(err));
+        }
+        summary.deferred++;
+        page.held++;
+        continue;
       }
       // Name WHY a free person's text check-in could not be delivered as push.
       if (textNotPro && outcome.status === 'skipped') {
@@ -1455,7 +1518,7 @@ async function holdReturnNudge(env, userId, until) {
 }
 
 /** Deliver the return nudge over Web Push and/or generic privacy-safe FCM HTTP v1. */
-async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, clockMs) {
+async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, clockMs, guardTimezone = 'UTC') {
   const hasVapid = vapidConfigured(env);
   const hasFcm = fcmConfigured(env);
   if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
@@ -1498,16 +1561,32 @@ async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, cloc
 
   const mobilePrep = hasFcm
     ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO, startedAtMs, clockMs)
-    : { devices: [], accessToken: null, error: null };
+    : { devices: [], accessToken: null, error: null, lookupNowISO: resolveLookupNowISO(nowISO, startedAtMs, clockMs) };
   const mobileList = mobilePrep.devices;
   if (mobilePrep.error) lastErr = mobilePrep.error;
   if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
 
+  const lookupNowISO = mobilePrep.lookupNowISO || resolveLookupNowISO(nowISO, startedAtMs, clockMs);
+  const parsedNowMs = Date.parse(lookupNowISO);
+  const fcmNowMs = Number.isNaN(parsedNowMs) ? Date.now() : parsedNowMs;
+  const fcmTtlSeconds = computeDaytimeFcmTtlSeconds(lookupNowISO, guardTimezone);
+  if (mobileList.length > 0 && fcmTtlSeconds <= 0) {
+    if (webAnySent) return { status: 'sent', detail: 'push' };
+    return {
+      status: 'deferred',
+      detail: 'night_cutoff',
+      until: nextInstantWhere(lookupNowISO, (iso) => withinReturnDaytime(iso, guardTimezone)),
+    };
+  }
+
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD, mobilePrep.accessToken);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD, mobilePrep.accessToken, {
+      ttlSeconds: fcmTtlSeconds,
+      nowMs: fcmNowMs,
+    });
     for (let i = 0; i < fcmResults.length; i++) {
       const r = fcmResults[i];
       if (r.ok) fcmAnySent = true;
@@ -1663,9 +1742,14 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     }
     if (channel === 'push') {
       try {
-        outcome = await deliverReturnPush(env, userId, message, now, startedAtMs, clockMs);
+        outcome = await deliverReturnPush(env, userId, message, now, startedAtMs, clockMs, guardTimezone);
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
+      }
+      if (outcome && outcome.status === 'deferred') {
+        await holdReturnNudge(env, userId, outcome.until);
+        summary.deferred++;
+        continue;
       }
     } else {
       // Text passes the same TCPA gate as every text (consent + quiet hours). A

@@ -180,18 +180,7 @@ export function registerPushRoutes(router, ctx) {
            user_id    = excluded.user_id,
            platform   = excluded.platform,
            session_id = excluded.session_id,
-           updated_at = excluded.updated_at
-          WHERE EXISTS (
-            SELECT 1
-              FROM users u
-              INNER JOIN sessions s ON s.user_id = u.id
-             WHERE u.id = excluded.user_id
-               AND u.is_active = 1
-               AND s.id = excluded.session_id
-               AND s.is_active = 1
-               AND s.revoked_at IS NULL
-               AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(excluded.updated_at))
-          )`
+           updated_at = excluded.updated_at`
       ).bind(
         auth.userId,
         deviceToken,
