@@ -5740,5 +5740,245 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       await sendOtpSms({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '0' }, '+15557650777', 'FocusBro: Your code is 998877.', undefined, { scopeKey: 'u1', nowISO: DAYTIME }),
     ).toBe(false);
     expect(telnyxCalls(spyAfterDel)).toHaveLength(0);
+
+    // (c) Isolate OTP remaining-budget deadline expiry check (consent.js:605):
+    // POST /api/consent/phone/code commits its 'inflight_user' marker, then its D1 RPC response stalls +16s past marker expiry
+    // while POST /api/account/delete sees the expired marker and completes (200). When the stalled OTP D1 response finally
+    // returns changes:1 to sendSms, sendSms MUST abort on fetchTimeoutMs < SMS_MIN_FETCH_BUDGET_MS with ZERO Telnyx calls!
+    db.sqlite.exec(`INSERT INTO users (id, email, password_hash) VALUES ('u1', 'u1@example.com', 'h')`);
+    const cHandlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { cHandlers['GET ' + p] = h; }, post: (p, h) => { cHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    let simOtpClockMs = Date.parse(DAYTIME);
+    let notifyOtpExpiredLatchCommitted;
+    const otpExpiredLatchCommitted = new Promise((r) => { notifyOtpExpiredLatchCommitted = r; });
+    let releaseOtpExpiredLatch;
+    const otpExpiredLatchBarrier = new Promise((r) => { releaseOtpExpiredLatch = r; });
+
+    const stallOtpPastDeadlineDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/INSERT INTO sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  notifyOtpExpiredLatchCommitted();
+                  await otpExpiredLatchBarrier;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyExpiredOtp = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyExpiredOtp);
+    const kv = makeKV();
+
+    const otpCodeReqPromise = cHandlers['POST /api/consent/phone/code'](
+      new Request('https://focusbro.net/api/consent/phone/code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '+15557650778' }),
+      }),
+      {
+        DB: stallOtpPastDeadlineDb,
+        RATE_LIMIT: kv,
+        JWT_SECRET: secret,
+        ...TELNYX_BASE,
+        SMS_OUTBOUND_ENABLED: '0',
+        __smsClockMs: () => simOtpClockMs,
+      },
+    );
+
+    await otpExpiredLatchCommitted;
+
+    // Advance dispatch clock +16s past the 15s marker expiry -> concurrent deleteAccount drains immediately and deletes u1 (200)!
+    simOtpClockMs += 16_000;
+    const delDuringStalledOtp = await callDelete({
+      DB: db,
+      JWT_SECRET: secret,
+      __smsClockMs: () => simOtpClockMs,
+    });
+    expect(delDuringStalledOtp.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
+
+    // Resume stalled OTP D1 response -> ins.meta.changes === 1, so ONLY remaining-budget check stops Telnyx fetch!
+    releaseOtpExpiredLatch();
+    const expiredOtpRes = await otpCodeReqPromise;
+    expect(expiredOtpRes.status).toBe(503);
+    expect(telnyxCalls(spyExpiredOtp)).toHaveLength(0);
+  });
+
+  it('P1: Stage-3 DB.batch Statement #0 enforces SQLite execution-time clock non-expiry when D1 executes the batch after the deleting_user lock expires past Worker pre-batch check', async () => {
+    const secret = 's'.repeat(40);
+    const delHandlers = {};
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async (_tok, _sec, envArg) => {
+          const u = await envArg.DB.prepare(`SELECT id FROM users WHERE id = 'u1'`).first();
+          return u ? { sub: 'u1' } : null;
+        },
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res) => res,
+        expiredSessionCookie: () => '',
+        scriptResponse: () => new Response(''),
+      },
+    );
+
+    // Real wall-clock run (NO __smsClockMs override!):
+    // Worker passes its JS pre-batch check (stage3NowMs < lockUntilMs - 2000).
+    // Before D1 executes DB.batch, simulate a 61s transit stall where the deleting_user lock's updated_at
+    // is STILL > stage3NowISO (bound by Worker before transit), yet < SQLite's own strftime('%Y-%m-%dT%H:%M:%fZ', 'now') at execution time!
+    const delayedBatchExecDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /DELETE FROM users\b/i.test(String((st && st._sql) || '')))) {
+          // Set lock expiry to SQLite 'now' + 25ms (> Worker's bound stage3NowISO!), then wait 55ms so SQLite 'now' passes it!
+          db.sqlite
+            .prepare(
+              `UPDATE sms_send_counters
+                  SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+0.025 seconds')
+                WHERE scope = 'deleting_user' AND scope_key = 'u1'`
+            )
+            .run();
+          await new Promise((r) => setTimeout(r, 55));
+        }
+        return db.batch(stmts);
+      },
+    };
+
+    const res = await delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      { DB: delayedBatchExecDb, JWT_SECRET: secret },
+    );
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'opt_out_drain_unavailable' });
+    // Account was NOT deleted while lock was expired, and contact_consent was one-way revoked!
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(1);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+  });
+
+  it('P1: POST /api/consent enforces single-use assent_nonce so a duplicate in-flight fresh_assent request cannot restore consent after an intervening STOP (and deleteAccount cleans up assent_nonce rows)', async () => {
+    const secret = 's'.repeat(40);
+    const postInbound = makeInboundPoster();
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    // Start from opted-out state
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'user', revoked_at = datetime('now') WHERE user_id = 'u1' AND channel = 'text'`);
+
+    const sharedPayload = JSON.stringify({
+      channel: 'text',
+      agree: true,
+      consent_version: CONSENT_VERSION,
+      fresh_assent: true,
+      assent_nonce: 'asnt_click_once_999',
+      phone: '+15557650001',
+      timezone: 'UTC',
+    });
+
+    // 1) Request #1 with assent_nonce grants consent
+    const r1 = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: sharedPayload,
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(r1.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('granted');
+
+    // 2) Intervening inbound STOP revokes consent!
+    const spyStop = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStop);
+    const stopRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_between_dups', 'STOP', '+15557650001');
+    expect(stopRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // 3) Duplicate Request #2 carrying the SAME assent_nonce arrives afterwards -> rejected with 409, status stays 'revoked', 0 scheduled SMS!
+    const r2 = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: sharedPayload,
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(r2.status).toBe(409);
+    expect(await r2.json()).toMatchObject({ needs_fresh_assent: true });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_dup_nonce_blocked', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spyCron = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyCron);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyCron)).toHaveLength(0);
+
+    // 4) Malformed assent_nonce returns 400
+    const badNonceRes = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'bad nonce with spaces!',
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(badNonceRes.status).toBe(400);
+
+    // 5) deleteAccount wipes assent_nonce rows alongside all other user rows (0 cells carrying u1)
+    await deleteAccount({ DB: db, JWT_SECRET: secret }, 'u1');
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
   });
 });

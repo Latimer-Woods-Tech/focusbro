@@ -788,6 +788,15 @@ export function registerConsentRoutes(router, ctx) {
       if (body.fresh_assent !== undefined && typeof body.fresh_assent !== 'boolean') {
         return jsonResponse({ error: 'Tell me clearly whether you are turning text check-ins on.' }, 400);
       }
+      let assentNonce = null;
+      if (body.assent_nonce !== undefined && body.assent_nonce !== null) {
+        if (typeof body.assent_nonce !== 'string' || !/^[A-Za-z0-9_:-]{4,128}$/.test(body.assent_nonce)) {
+          return jsonResponse({ error: 'Invalid consent token — refresh the page and try again.' }, 400);
+        }
+        if (body.fresh_assent === true) {
+          assentNonce = body.assent_nonce;
+        }
+      }
       const isPrecheckedSettingsSave = body.fresh_assent === false;
       const consentClockMs = resolveSmsDispatchClock(env);
       const lockCheckISO = new Date(consentClockMs()).toISOString();
@@ -849,6 +858,10 @@ export function registerConsentRoutes(router, ctx) {
                   phone = ?1,
                   updated_at = datetime('now')
             WHERE id = ?2
+              AND (?6 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM sms_send_counters ank
+                 WHERE ank.scope = 'assent_nonce' AND ank.scope_key = users.id AND ank.bucket_date = ?6
+              ))
               AND (?3 = 1 OR NOT EXISTS (
                 SELECT 1 FROM contact_consent cc
                  WHERE cc.user_id = users.id AND cc.channel = ?4 AND cc.status != 'granted'
@@ -857,16 +870,20 @@ export function registerConsentRoutes(router, ctx) {
                 SELECT 1 FROM sms_send_counters dlk
                  WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = users.id AND dlk.updated_at > ?5
               )`,
-        ).bind(phone, auth.userId, freshFlag, channel, lockCheckISO);
+        ).bind(phone, auth.userId, freshFlag, channel, lockCheckISO, assentNonce);
         const upsertConsentStmt = env.DB.prepare(
           `INSERT INTO contact_consent
              (id, user_id, channel, status, consent_text, consent_version, phone,
               quiet_start, quiet_end, timezone, granted_at, revoked_at, revoke_source, updated_at)
            SELECT ?1, ?2, ?3, 'granted', ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, datetime('now')
-            WHERE NOT EXISTS (
-              SELECT 1 FROM sms_send_counters dlk
-               WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = ?2 AND dlk.updated_at > ?12
-            )
+            WHERE (?14 IS NULL OR NOT EXISTS (
+              SELECT 1 FROM sms_send_counters ank
+               WHERE ank.scope = 'assent_nonce' AND ank.scope_key = ?2 AND ank.bucket_date = ?14
+            ))
+              AND NOT EXISTS (
+                SELECT 1 FROM sms_send_counters dlk
+                 WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = ?2 AND dlk.updated_at > ?12
+              )
            ON CONFLICT(user_id, channel) DO UPDATE SET
              status = 'granted',
              consent_text = CASE
@@ -901,19 +918,38 @@ export function registerConsentRoutes(router, ctx) {
              revoked_at = NULL,
              revoke_source = NULL,
              updated_at = datetime('now')
-           WHERE (?13 = 1 OR contact_consent.status = 'granted')
+           WHERE (?14 IS NULL OR NOT EXISTS (
+             SELECT 1 FROM sms_send_counters ank
+              WHERE ank.scope = 'assent_nonce' AND ank.scope_key = contact_consent.user_id AND ank.bucket_date = ?14
+           ))
+             AND (?13 = 1 OR contact_consent.status = 'granted')
              AND NOT EXISTS (
                SELECT 1 FROM sms_send_counters dlk
                 WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = contact_consent.user_id AND dlk.updated_at > ?12
              )`
         ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
-               quietStart, quietEnd, timezone, now, explicitFlag, lockCheckISO, freshFlag);
+               quietStart, quietEnd, timezone, now, explicitFlag, lockCheckISO, freshFlag, assentNonce);
+        const batchStmts = [updateUserStmt, upsertConsentStmt];
+        if (assentNonce) {
+          batchStmts.push(
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+               SELECT 'assent_nonce', ?1, ?2, 1, ?3
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM sms_send_counters dlk
+                   WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = ?1 AND dlk.updated_at > ?3
+                )`
+            ).bind(auth.userId, assentNonce, lockCheckISO),
+          );
+        }
         let upsertRes;
         if (typeof env.DB.batch === 'function') {
-          [, upsertRes] = await env.DB.batch([updateUserStmt, upsertConsentStmt]);
+          [, upsertRes] = await env.DB.batch(batchStmts);
         } else {
-          await updateUserStmt.run();
-          upsertRes = await upsertConsentStmt.run();
+          for (let sIdx = 0; sIdx < batchStmts.length; sIdx++) {
+            const r = await batchStmts[sIdx].run();
+            if (sIdx === 1) upsertRes = r;
+          }
         }
         if (!(upsertRes && upsertRes.meta && upsertRes.meta.changes > 0)) {
           const lockedAfter = await env.DB.prepare(

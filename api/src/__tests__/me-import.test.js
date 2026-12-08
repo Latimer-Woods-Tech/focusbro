@@ -1273,5 +1273,83 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
         realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
       ).toBe('revoked');
     });
+
+    it('blocks rapid double-submit on #consentForm (_consentSaveInFlight + synchronous assent consumption) so a second submit before response 1 resolves cannot undo an intervening STOP', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'double-submit@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550009999', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      // Pause the 1st POST /api/consent AFTER D1 commits 'granted' (inside drainInFlightSmsDispatches)
+      let notifyFirstGrantCommitted;
+      const firstGrantCommitted = new Promise((r) => { notifyFirstGrantCommitted = r; });
+      let releaseFirstGrantDrain;
+      const firstGrantDrainBarrier = new Promise((r) => { releaseFirstGrantDrain = r; });
+
+      const realDb = env.DB;
+      let drainCalls = 0;
+      env.DB = {
+        prepare(sql) {
+          const stmt = realDb.prepare(sql);
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return {
+              bind(...args) {
+                const bound = stmt.bind(...args);
+                return {
+                  ...bound,
+                  async first() {
+                    drainCalls++;
+                    if (drainCalls === 1) {
+                      notifyFirstGrantCommitted();
+                      await firstGrantDrainBarrier;
+                    }
+                    return bound.first();
+                  },
+                };
+              },
+            };
+          }
+          return stmt;
+        },
+        batch: (stmts) => realDb.batch(stmts),
+      };
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      page.els.phone.value = '+15550009999';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+
+      // User double-clicks Save (two submit events before the 1st fetch resolves!)
+      page.els.consentForm.dispatch('submit');
+      page.els.consentForm.dispatch('submit');
+
+      await firstGrantCommitted;
+      // Only ONE POST /api/consent request was dispatched!
+      const inFlightPosts = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(inFlightPosts).toHaveLength(1);
+      expect(JSON.parse(inFlightPosts[0].body).fresh_assent).toBe(true);
+      expect(JSON.parse(inFlightPosts[0].body).assent_nonce).toMatch(/^asnt_/);
+
+      // Intervening STOP arrives while 1st response is still returning, then 1st response finishes
+      realDb.sqlite
+        .prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = datetime('now') WHERE user_id = ? AND channel = 'text'`)
+        .run(member.userId);
+      releaseFirstGrantDrain();
+      await flushAsync();
+
+      // Still only 1 POST /api/consent was sent, and D1 remains 'revoked'!
+      expect(page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent')).toHaveLength(1);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+    });
   });
 });

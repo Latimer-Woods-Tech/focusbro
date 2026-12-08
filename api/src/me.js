@@ -2010,6 +2010,11 @@ function buildMePageScript() {
   var _wasPrechecked = false;
   var _boundAgreePhoneNorm = null;
   var _freshUserAssent = false;
+  var _assentNonce = null;
+  var _consentSaveInFlight = false;
+  function mintAssentNonce() {
+    return 'asnt_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
   function normPhoneClient(raw) {
     if (typeof raw !== 'string') return '';
     var trimmed = raw.trim();
@@ -2039,6 +2044,7 @@ function buildMePageScript() {
           _precheckedPhoneNorm = canPrecheck ? serverNorm : null;
           _boundAgreePhoneNorm = canPrecheck ? serverNorm : null;
           _freshUserAssent = false;
+          _assentNonce = null;
           if (!data.phone_verified) show(el('verifyBox'));
         } else if (text.status === 'revoked') {
           msg.textContent = CONSENT_COPY.optedOut;
@@ -2047,6 +2053,7 @@ function buildMePageScript() {
           _precheckedPhoneNorm = null;
           _boundAgreePhoneNorm = null;
           _freshUserAssent = false;
+          _assentNonce = null;
           show(msg);
         }
       })
@@ -2077,6 +2084,7 @@ function buildMePageScript() {
         _wasPrechecked = false;
         _boundAgreePhoneNorm = null;
         _freshUserAssent = false;
+        _assentNonce = null;
       }
     };
     if (phoneInputEl) {
@@ -2089,10 +2097,19 @@ function buildMePageScript() {
       if (agreeInputEl.checked) {
         var curAtClick = normPhoneClient(phoneInputEl ? phoneInputEl.value : '');
         _boundAgreePhoneNorm = curAtClick;
-        _freshUserAssent = curAtClick.indexOf('+') === 0;
+        if (curAtClick.indexOf('+') === 0) {
+          if (!_freshUserAssent || !_assentNonce) {
+            _assentNonce = mintAssentNonce();
+          }
+          _freshUserAssent = true;
+        } else {
+          _freshUserAssent = false;
+          _assentNonce = null;
+        }
       } else {
         _boundAgreePhoneNorm = null;
         _freshUserAssent = false;
+        _assentNonce = null;
       }
     };
     if (agreeInputEl) {
@@ -2102,6 +2119,7 @@ function buildMePageScript() {
 
     consentForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
+      if (_consentSaveInFlight) return;
       hide(el('consentMsg')); hide(el('consentErr'));
       if (!el('agree').checked) { var e0 = el('consentErr'); e0.textContent = CONSENT_COPY.needAgree; show(e0); return; }
       var phone = el('phone').value.trim();
@@ -2119,21 +2137,29 @@ function buildMePageScript() {
         _wasPrechecked = false;
         _boundAgreePhoneNorm = null;
         _freshUserAssent = false;
+        _assentNonce = null;
         var e2 = el('consentErr'); e2.textContent = CONSENT_COPY.needAgree; show(e2); return;
       }
       var isFreshAssent = Boolean(!_wasPrechecked && _freshUserAssent && _boundAgreePhoneNorm === submitNorm);
+      var submitNonce = isFreshAssent ? (_assentNonce || mintAssentNonce()) : null;
+      _consentSaveInFlight = true;
+      _freshUserAssent = false;
+      _assentNonce = null;
       var qs = el('quietStart').value, qe = el('quietEnd').value;
+      var reqPayload = {
+        channel: 'text', agree: true, consent_version: CONSENT_VER, fresh_assent: isFreshAssent, phone: phone,
+        quiet_start: qs === '' ? null : Number(qs),
+        quiet_end: qe === '' ? null : Number(qe),
+        timezone: tzGuess()
+      };
+      if (submitNonce) reqPayload.assent_nonce = submitNonce;
       fetch('/api/consent', {
         method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({
-          channel: 'text', agree: true, consent_version: CONSENT_VER, fresh_assent: isFreshAssent, phone: phone,
-          quiet_start: qs === '' ? null : Number(qs),
-          quiet_end: qe === '' ? null : Number(qe),
-          timezone: tzGuess()
-        })
+        body: JSON.stringify(reqPayload)
       })
         .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b || {} }; }); })
         .then(function (res) {
+          _consentSaveInFlight = false;
           if (!res.ok) {
             if (res.b && res.b.needs_fresh_assent) {
               el('agree').checked = false;
@@ -2141,15 +2167,16 @@ function buildMePageScript() {
               _precheckedPhoneNorm = null;
               _boundAgreePhoneNorm = null;
               _freshUserAssent = false;
+              _assentNonce = null;
+            } else if (res.status === 400 && isFreshAssent && el('agree').checked && normPhoneClient(el('phone').value) === submitNorm) {
+              _freshUserAssent = true;
+              _assentNonce = submitNonce;
             } else if (res.status >= 500 || (res.b && res.b.committed === true)) {
-              // The server may have already committed the grant before a 503 drain
-              // timeout or 5xx failure. Consume _freshUserAssent so a retry without
-              // re-checking #agree sends fresh_assent: false (succeeding if still
-              // granted, and failing closed with 409 if an intervening STOP arrived).
               _wasPrechecked = true;
               _precheckedPhoneNorm = submitNorm;
               _boundAgreePhoneNorm = submitNorm;
               _freshUserAssent = false;
+              _assentNonce = null;
             }
             var e = el('consentErr'); e.textContent = (res.b && res.b.error) || 'Could not save that.'; show(e); return;
           }
@@ -2157,14 +2184,17 @@ function buildMePageScript() {
           _precheckedPhoneNorm = submitNorm;
           _boundAgreePhoneNorm = submitNorm;
           _freshUserAssent = false;
+          _assentNonce = null;
           var m = el('consentMsg'); m.textContent = res.b.message || CONSENT_COPY.savedOk; show(m);
           if (res.b.needs_verification) show(el('verifyBox')); else hide(el('verifyBox'));
         })
         .catch(function () {
+          _consentSaveInFlight = false;
           _wasPrechecked = true;
           _precheckedPhoneNorm = submitNorm;
           _boundAgreePhoneNorm = submitNorm;
           _freshUserAssent = false;
+          _assentNonce = null;
           var e = el('consentErr'); e.textContent = 'Could not save that just now — try again.'; show(e);
         });
     });
@@ -2203,6 +2233,7 @@ function buildMePageScript() {
               _precheckedPhoneNorm = null;
               _boundAgreePhoneNorm = null;
               _freshUserAssent = false;
+              _assentNonce = null;
             }
             var e = el('consentErr');
             e.textContent = (res.b && res.b.error) || 'Could not confirm opt-out just now — try again.';
@@ -2217,6 +2248,7 @@ function buildMePageScript() {
           _precheckedPhoneNorm = null;
           _boundAgreePhoneNorm = null;
           _freshUserAssent = false;
+          _assentNonce = null;
         })
         .catch(function () { var e = el('consentErr'); e.textContent = 'Could not update that just now — try again.'; show(e); });
     });

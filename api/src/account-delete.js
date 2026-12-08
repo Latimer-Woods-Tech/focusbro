@@ -151,8 +151,8 @@ export function buildDeletionStatements(env, userId, tables, phones = [], smsKey
       if (step.table === 'sms_send_counters') {
         const userIdx = smsKeys.scopeKeys.length + 1;
         const whereSql = smsKeys.scopeKeys.length
-          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user') AND scope_key = ?${userIdx})`
-          : `scope IN ('inflight_user', 'deleting_user') AND scope_key = ?1`;
+          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user', 'assent_nonce') AND scope_key = ?${userIdx})`
+          : `scope IN ('inflight_user', 'deleting_user', 'assent_nonce') AND scope_key = ?1`;
         statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE ${whereSql}`).bind(...smsKeys.scopeKeys, userId));
       } else {
         const conds = []; const args = [];
@@ -203,6 +203,8 @@ export async function deleteAccount(env, userId) {
   //   - contact_consent is never mutated/restored in a way that could overwrite STOP;
   //   - a failing concurrent deleteAccount invocation clears ONLY its own lock row,
   //     never stripping another active deleter's fence.
+  const hasCustomClock = Boolean(env && typeof env.__smsClockMs === 'function');
+  const useSqliteExecClock = hasCustomClock ? 0 : 1;
   const clockMs = resolveSmsDispatchClock(env);
   const deleteLockId = `lock:${randomToken()}`;
   const lockUntilMs = clockMs() + 60_000;
@@ -236,11 +238,17 @@ export async function deleteAccount(env, userId) {
   if (tables.has('sms_send_counters')) {
     await env.DB.prepare(
       `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-       VALUES ('deleting_user', ?, ?, 1, ?)
+       VALUES (
+         'deleting_user',
+         ?1,
+         ?2,
+         1,
+         CASE WHEN ?4 = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds') ELSE ?3 END
+       )
        ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
          segments = 1,
          updated_at = excluded.updated_at`
-    ).bind(userId, deleteLockId, lockUntilISO).run();
+    ).bind(userId, deleteLockId, lockUntilISO, useSqliteExecClock).run();
   }
 
   // Stage 2: Drain any already-authorized in-flight Telnyx dispatches. On
@@ -284,14 +292,18 @@ export async function deleteAccount(env, userId) {
                        AND scope_key = ?1
                        AND bucket_date = ?2
                        AND updated_at > ?3
+                       AND (?4 = 0 OR updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                   )
                OR EXISTS (
                     SELECT 1 FROM sms_send_counters
                      WHERE scope = 'inflight_user'
                        AND scope_key = ?1
-                       AND updated_at > ?3
+                       AND (
+                         updated_at > ?3
+                         OR (?4 = 1 AND updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                       )
                   )`
-        ).bind(userId, deleteLockId, stage3NowISO),
+        ).bind(userId, deleteLockId, stage3NowISO, useSqliteExecClock),
         ...statements,
       ]
     : statements;
