@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import worker from '../index.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
+import { consentLanguage } from '../consent.js';
 
 const suite = DatabaseSync ? describe : describe.skip;
 const ORIGIN = 'https://focusbro.net';
@@ -197,11 +198,12 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
     const first = proFeatureList()[0];
     expect(first.title).toBe('Check-ins by text');
     expect(first.desc).toBe(
-      'Your scheduled check-ins arrive by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.'
+      'Your scheduled check-ins arrive by text at the times you choose. If you don\u2019t reply to a push check-in, one follow-up text can follow. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.'
     );
     expect(proActiveCopy()).toBe(
-      'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (plus one follow-up if you don\u2019t reply to one) are ready whenever you verify your number and turn them on.'
+      'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (with one follow-up text if you don\u2019t reply to a push check-in) are ready whenever you verify your number and turn them on.'
     );
+    expect(consentLanguage('text')).toContain('follow-up text if a push check-in goes unanswered');
     expect(proCeilingNoteCopy()).toBe(
       'Text follow-ups are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'
     );

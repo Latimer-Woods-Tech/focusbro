@@ -803,7 +803,7 @@ async function deliverText(env, row, message, opts = {}) {
             AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
             AND u.phone_verified_at IS NOT NULL
             AND c.status = 'granted'
-            AND c.granted_at IS NOT NULL AND COALESCE(c.consent_version, '') <> '' AND COALESCE(c.consent_text, '') <> ''
+            AND c.granted_at IS NOT NULL AND TRIM(COALESCE(c.consent_version, '')) <> '' AND TRIM(COALESCE(c.consent_text, '')) <> ''
             AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
             AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?

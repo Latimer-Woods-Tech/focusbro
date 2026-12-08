@@ -6718,6 +6718,8 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       `consent_version = '', granted_at = '2026-07-01T00:00:00Z'`,
       `consent_version = '${CONSENT_VERSION}', granted_at = NULL`,
       `consent_text = '', consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_text = '   ', consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_version = '  ', granted_at = '2026-07-01T00:00:00Z'`,
     ];
     for (const setSql of variants) {
       db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;
@@ -6735,9 +6737,9 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     }
   });
 
-  for (const field of ['granted_at', 'consent_version', 'consent_text']) {
-    it(`P1: disclosure field ${field} blanked during metering is caught by the post-meter read, and blanked after the post-meter read is caught by the preLatch SQL (scheduled and escalation)`, async () => {
-      const blank = () => db.sqlite.exec(`UPDATE contact_consent SET ${field} = ${field === 'granted_at' ? 'NULL' : "''"} WHERE user_id = 'u1' AND channel = 'text'`);
+  for (const [field, blankKind] of [['granted_at', 'null'], ['consent_version', 'empty'], ['consent_text', 'empty'], ['consent_version', 'spaces'], ['consent_text', 'spaces']]) {
+    it(`P1: disclosure field ${field} blanked (${blankKind}) during metering is caught by the post-meter read, and blanked after the post-meter read is caught by the preLatch SQL (scheduled and escalation)`, async () => {
+      const blank = () => db.sqlite.exec(`UPDATE contact_consent SET ${field} = ${blankKind === 'null' ? 'NULL' : blankKind === 'spaces' ? "'   '" : "''"} WHERE user_id = 'u1' AND channel = 'text'`);
       const restore = () => db.sqlite.prepare(`UPDATE contact_consent SET granted_at = '2026-07-01T00:00:00Z', consent_version = ?, consent_text = ? WHERE user_id = 'u1' AND channel = 'text'`).run(CONSENT_VERSION, consentLanguage('text'));
       const reseedSched = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_due', ch: 'text' }); };
       const reseedEsc = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_esc', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' }); };
@@ -6862,5 +6864,114 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     await runEscalations(envOn, { now: '2026-07-06T18:00:00.000Z' });
     expect(telnyxCalls(spy)).toHaveLength(0);
     expect(segs()).toEqual(before);
+  });
+
+  describe('P1: inbound STOP replay is fail-closed and the confirmation is conditional on the row still being revoked', () => {
+    const STOP_EVT = 'evt_stop_failclosed';
+    const consentRow = () => db.sqlite.prepare(`SELECT status, revoked_at, revoke_source, granted_at, consent_version FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    const inbox = () => db.sqlite.prepare(`SELECT status, last_error FROM webhook_inbox WHERE event_id = ?`).get(STOP_EVT);
+    const reconsent = () => db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    // Initial STOP whose drain read fails (503): revoke committed, inbox row failed with the marker.
+    async function stopThatFailsDrain(postInbound) {
+      const simMs = Date.now();
+      db.sqlite.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) VALUES ('inflight_user', 'u1', 'inflight:fc', 1, ?)`).run(new Date(simMs + 10_000).toISOString());
+      const broken = { prepare(sql) { if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) return { bind() { return { async first() { throw new Error('d1_drain_down'); } }; } }; return db.prepare(sql); }, batch: (x) => db.batch(x) };
+      const r = await postInbound({ DB: broken, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => simMs }, STOP_EVT, 'STOP', '+15557650001');
+      expect(r.status).toBe(503);
+      expect(inbox().last_error).toContain('revoke_committed:');
+      db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    }
+    // Wrap `db` so a statement matching `re` throws (mode 'throw') or runs a hook after its first() (mode 'after').
+    const hookDb = (re, mode, fn) => ({
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (!re.test(sql)) return st;
+        return { bind(...a) { const b = st.bind(...a); return { ...b, async first() { if (mode === 'throw') throw new Error('d1_read_down'); const r = await b.first(); fn(); return r; }, async run() { return b.run(); } }; } };
+      },
+      batch: (x) => db.batch(x),
+    });
+
+    it('(a) an unreadable replay marker never re-revokes: 5xx, status stays granted, marker kept, later healthy replay is stop_superseded', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      await stopThatFailsDrain(postInbound);
+      reconsent();
+      const before = consentRow();
+      const r = await postInbound({ DB: hookDb(/SELECT last_error FROM webhook_inbox/i, 'throw'), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, STOP_EVT, 'STOP', '+15557650001');
+      expect(r.status).toBeGreaterThanOrEqual(500);
+      expect(consentRow()).toEqual(before);
+      expect(inbox()).toMatchObject({ status: 'failed' });
+      expect(inbox().last_error).toContain('revoke_committed:');
+      spy.mockClear();
+      const ok = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, STOP_EVT, 'STOP', '+15557650001');
+      expect(await ok.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+      expect(consentRow()).toEqual(before);
+      expect(telnyxCalls(spy)).toHaveLength(0);
+    });
+
+    it('(b) a failing confirmation-state read keeps the marker, and a later replay still does not revoke', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      await stopThatFailsDrain(postInbound);
+      reconsent();
+      const before = consentRow();
+      const r = await postInbound({ DB: hookDb(/SELECT status, revoked_at, phone FROM contact_consent/i, 'throw'), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, STOP_EVT, 'STOP', '+15557650001');
+      expect(r.status).toBeGreaterThanOrEqual(500);
+      expect(inbox().last_error).toContain('revoke_committed:');
+      expect(consentRow()).toEqual(before);
+      const r2 = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, STOP_EVT, 'STOP', '+15557650001');
+      expect(await r2.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+      expect(consentRow()).toEqual(before);
+      expect(telnyxCalls(spy)).toHaveLength(0);
+    });
+
+    it('an initial STOP whose user re-consents while the drain waits sends no false opt-out confirmation', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      const r = await postInbound({ DB: hookDb(/FROM sms_send_counters[\s\S]*'inflight_user'/i, 'after', reconsent), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_reconsent_drain', 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+      expect(telnyxCalls(spy)).toHaveLength(0);
+      expect(consentRow().status).toBe('granted');
+    });
+
+    it('a replay whose user re-consents between the state check and the send sends no confirmation', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      await stopThatFailsDrain(postInbound);
+      spy.mockClear();
+      const r = await postInbound({ DB: hookDb(/SELECT status, revoked_at, phone FROM contact_consent/i, 'after', reconsent), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, STOP_EVT, 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+      expect(telnyxCalls(spy)).toHaveLength(0);
+      expect(consentRow().status).toBe('granted');
+    });
+
+    it('a STOP for a never-consented verified number still gets its single confirmation', async () => {
+      db.sqlite.exec(`DELETE FROM contact_consent WHERE user_id = 'u1'`);
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_never_consented', 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, action: 'opted_out' });
+      expect(telnyxCalls(spy)).toHaveLength(1);
+    });
+  });
+
+  it('P1: START cannot restore a revoked row whose recorded disclosure is whitespace-only', async () => {
+    const postInbound = makeInboundPoster();
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+    for (const col of ['consent_text', 'consent_version']) {
+      db.sqlite.prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = '2026-01-01T00:00:00.000000000Z', granted_at = '2026-07-01T00:00:00Z', consent_text = ?, consent_version = ? WHERE user_id = 'u1' AND channel = 'text'`)
+        .run(col === 'consent_text' ? '   ' : consentLanguage('text'), col === 'consent_version' ? '  ' : CONSENT_VERSION);
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, `evt_ws_start_${col}`, 'START');
+      expect(await r.json(), col).toEqual({ ok: true, ignored: 'no_prior_consent' });
+      expect(telnyxCalls(spy), col).toHaveLength(0);
+      expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    }
   });
 });

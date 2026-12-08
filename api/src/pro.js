@@ -57,7 +57,7 @@ export function proFeatureList() {
   return [
     {
       title: 'Check-ins by text',
-      desc: 'Your scheduled check-ins arrive by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.',
+      desc: 'Your scheduled check-ins arrive by text at the times you choose. If you don\u2019t reply to a push check-in, one follow-up text can follow. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.',
     },
     { title: 'Your full weekly report', desc: 'The shape of your week, your rhythms and what\u2019s next, your own notes read back, and a copy you can share with a coach.' },
     { title: 'Saved mixes', desc: 'Name the soundscapes that work for you and bring them back in one tap.' },
@@ -66,7 +66,7 @@ export function proFeatureList() {
 export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it\u2019s yours to keep.`; }
 export function proFreeStaysCopy() { return 'Everything you use for free today stays free.'; }
 export function proUnavailableCopy() { return 'Pro is not available right now. Everything you already use keeps working — check back soon.'; }
-export function proActiveCopy() { return 'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (plus one follow-up if you don\u2019t reply to one) are ready whenever you verify your number and turn them on.'; }
+export function proActiveCopy() { return 'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (with one follow-up text if you don\u2019t reply to a push check-in) are ready whenever you verify your number and turn them on.'; }
 export function proActiveNativeCopy() { return 'Pro is active on this account.'; }
 export function proInactiveNativeCopy() { return 'Pro isn\u2019t active on this account.'; }
 export function proSignedOutCopy() { return 'Pro lives on your account, so it follows you to every device. Start one in a second — no email needed.'; }
