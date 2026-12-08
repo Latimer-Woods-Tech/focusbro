@@ -1,0 +1,390 @@
+import { describe, it, expect } from 'vitest';
+import {
+  getCorsHeaders,
+  corsHeaders,
+  handleCORS,
+  jsonResponse,
+  errorResponse,
+  successResponse,
+  withCorsHeaders,
+} from '../middleware.js';
+import { pageShellStyle } from '../page-shell.js';
+import { SHELL_CSS, guides, renderGuidePage, renderGuidesIndex } from '../guides/index.js';
+import { renderFollowThroughPage, SAMPLE_FIGURES } from '../guides/follow-through.js';
+import { renderReportPage } from '../report.js';
+import { renderCoachPage } from '../coach.js';
+
+function relativeLuminance(hex) {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3
+    ? clean.split('').map((c) => c + c).join('')
+    : clean;
+  const channels = [0, 2, 4]
+    .map((i) => parseInt(full.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(hexA, hexB) {
+  const [hi, lo] = [relativeLuminance(hexA), relativeLuminance(hexB)].sort((a, b) => b - a);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function extractInlineScript(html) {
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  if (!match) throw new Error('No inline <script> found in page HTML');
+  return match[1];
+}
+
+function makeMiniDom(ids) {
+  const elements = new Map();
+  const makeEl = (id = '') => {
+    const classes = new Set(
+      ['signin', 'report', 'app', 'pro-preview', 'err', 'signinErr', 'inviteMsg', 's-run-wrap', 'kept-note', 'milestone'].includes(id)
+        ? ['hidden']
+        : []
+    );
+    const listeners = {};
+    const children = [];
+    const node = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      style: {},
+      title: '',
+      className: '',
+      parentNode: { classList: { add() {}, remove() {} } },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+      },
+      addEventListener: (evt, fn) => {
+        listeners[evt] = listeners[evt] || [];
+        listeners[evt].push(fn);
+      },
+      appendChild: (child) => { children.push(child); return child; },
+      querySelector: () => null,
+      setAttribute() {},
+      getAttribute: () => null,
+    };
+    return node;
+  };
+
+  for (const id of ids) elements.set(id, makeEl(id));
+
+  const document = {
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (txt) => ({ textContent: txt }),
+  };
+  return { document, elements };
+}
+
+describe('#471(b) — per-request dynamic CORS without Access-Control-Allow-Origin: null', () => {
+  it('echoes allowed production origins with Vary: Origin', () => {
+    for (const origin of ['https://focusbro.net', 'https://www.focusbro.net']) {
+      const req = new Request('https://focusbro.net/api/commitments', {
+        headers: { Origin: origin },
+      });
+      const headers = getCorsHeaders(req, { ENV: 'production' });
+      expect(headers['Access-Control-Allow-Origin']).toBe(origin);
+      expect(headers.Vary).toBe('Origin');
+
+      const res = jsonResponse({ ok: true }, 200, req, { ENV: 'production' });
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
+      expect(res.headers.get('Vary')).toContain('Origin');
+      expect(res.headers.get('Cache-Control')).toContain('no-store');
+    }
+  });
+
+  it('never allows unowned focusbro.app / www.focusbro.app or hostile origins and never emits literal "null"', () => {
+    for (const badOrigin of [
+      'https://focusbro.app',
+      'https://www.focusbro.app',
+      'https://evil.example',
+      'null',
+    ]) {
+      const req = new Request('https://focusbro.net/api/commitments', {
+        headers: { Origin: badOrigin },
+      });
+      const headers = corsHeaders(req, { ENV: 'development' });
+      expect(headers['Access-Control-Allow-Origin']).toBeUndefined();
+
+      const res = jsonResponse({ ok: true }, 200, req, { ENV: 'development' });
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
+      expect(res.headers.get('Access-Control-Allow-Origin')).not.toBe('null');
+    }
+  });
+
+  it('omits Access-Control-Allow-Origin cleanly when Origin is absent and preserves 0-arg/1-arg callers', () => {
+    expect(corsHeaders()['Access-Control-Allow-Origin']).toBeUndefined();
+
+    const noOriginReq = new Request('https://focusbro.net/health');
+    expect(getCorsHeaders(noOriginReq)['Access-Control-Allow-Origin']).toBeUndefined();
+
+    for (const res of [
+      jsonResponse({ ok: true }),
+      jsonResponse({ error: 'Unauthorized' }, 401),
+      errorResponse('Bad input', 400),
+      successResponse({ saved: true }, 200),
+    ]) {
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    }
+  });
+
+  it('allows localhost:8787 and 127.0.0.1:8787 only when env.ENV === "development"', () => {
+    for (const devOrigin of ['http://localhost:8787', 'http://127.0.0.1:8787']) {
+      const req = new Request('http://localhost:8787/api/commitments', {
+        headers: { Origin: devOrigin },
+      });
+      expect(getCorsHeaders(req, { ENV: 'production' })['Access-Control-Allow-Origin']).toBeUndefined();
+      expect(getCorsHeaders(req)['Access-Control-Allow-Origin']).toBeUndefined();
+
+      const devHeaders = getCorsHeaders(req, { ENV: 'development' });
+      expect(devHeaders['Access-Control-Allow-Origin']).toBe(devOrigin);
+      expect(devHeaders.Vary).toBe('Origin');
+    }
+
+    const wrongPort = new Request('http://localhost:8787/api/commitments', {
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    expect(getCorsHeaders(wrongPort, { ENV: 'development' })['Access-Control-Allow-Origin']).toBeUndefined();
+  });
+
+  it('computes OPTIONS preflight and withCorsHeaders per request without emitting "null" or "*"', () => {
+    const allowedPreflight = handleCORS(
+      new Request('https://focusbro.net/api/commitments', {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://www.focusbro.net' },
+      })
+    );
+    expect(allowedPreflight.status).toBe(204);
+    expect(allowedPreflight.headers.get('Access-Control-Allow-Origin')).toBe('https://www.focusbro.net');
+    expect(allowedPreflight.headers.get('Vary')).toContain('Origin');
+
+    const deniedPreflight = handleCORS(
+      new Request('https://focusbro.net/api/commitments', {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://focusbro.app' },
+      })
+    );
+    expect(deniedPreflight.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    const wrapped = withCorsHeaders(
+      new Response('{}', { headers: { 'Access-Control-Allow-Origin': 'null', Vary: 'Accept-Encoding' } }),
+      new Request('https://focusbro.net/api/x', { headers: { Origin: 'https://focusbro.net' } })
+    );
+    expect(wrapped.headers.get('Access-Control-Allow-Origin')).toBe('https://focusbro.net');
+    expect(wrapped.headers.get('Vary')).toContain('Accept-Encoding');
+    expect(wrapped.headers.get('Vary')).toContain('Origin');
+  });
+});
+
+describe('#472(b) & #472(c) — link underlines and >=24px WCAG 2.5.8 target sizes', () => {
+  it('underlines inline prose and .lede links on /guides/ while keeping card and CTA links un-underlined', () => {
+    expect(SHELL_CSS).toMatch(/\.lede a[^{]*\{[^}]*text-decoration:\s*underline/);
+    expect(SHELL_CSS).toMatch(/p a[^{]*\{[^}]*text-decoration:\s*underline/);
+    expect(SHELL_CSS).toMatch(/text-underline-offset:\s*[2-4]px/);
+    expect(SHELL_CSS).toMatch(/a\.card[^{]*\{[^}]*text-decoration:\s*none/);
+    expect(SHELL_CSS).toMatch(/a\.app-cta[^{]*\{[^}]*text-decoration:\s*none/);
+
+    const indexHtml = renderGuidesIndex(guides);
+    const articleHtml = renderGuidePage(guides[0]);
+    const indexMethodologyHtml = renderFollowThroughPage(SAMPLE_FIGURES);
+    for (const html of [indexHtml, articleHtml, indexMethodologyHtml]) {
+      expect(html).toContain('text-underline-offset:');
+    }
+  });
+
+  it('enforces >= 28x28px (>= 24x24px WCAG 2.5.8) tap targets on page-shell and /guides/ nav/footer/action links', () => {
+    const shell = pageShellStyle();
+    expect(shell).toMatch(/\.pagenav a\s*\{[^}]*display:\s*inline-flex/);
+    expect(shell).toMatch(/\.pagenav a\s*\{[^}]*align-items:\s*center/);
+    const navMinW = Number((shell.match(/\.pagenav a\s*\{[^}]*min-width:\s*(\d+)px/) || [])[1] || 0);
+    const navMinH = Number((shell.match(/\.pagenav a\s*\{[^}]*min-height:\s*(\d+)px/) || [])[1] || 0);
+    expect(navMinW).toBeGreaterThanOrEqual(28);
+    expect(navMinH).toBeGreaterThanOrEqual(28);
+
+    expect(shell).toMatch(/\.footnote a[^{]*\{[^}]*min-height:\s*(2[4-9]|[3-9]\d)px/);
+    expect(shell).toMatch(/\.footnote a[^{]*\{[^}]*min-width:\s*(2[4-9]|[3-9]\d)px/);
+    expect(shell).toMatch(/\.actions a[^{]*\{[^}]*min-height:\s*(2[4-9]|[3-9]\d)px/);
+
+    expect(SHELL_CSS).toMatch(/header\.site a,\s*footer\.site a[^{]*\{[^}]*display:\s*inline-flex/);
+    expect(SHELL_CSS).toMatch(/header\.site a,\s*footer\.site a[^{]*\{[^}]*align-items:\s*center/);
+    const guideMinW = Number((SHELL_CSS.match(/header\.site a,\s*footer\.site a[^{]*\{[^}]*min-width:\s*(\d+)px/) || [])[1] || 0);
+    const guideMinH = Number((SHELL_CSS.match(/header\.site a,\s*footer\.site a[^{]*\{[^}]*min-height:\s*(\d+)px/) || [])[1] || 0);
+    expect(guideMinW).toBeGreaterThanOrEqual(28);
+    expect(guideMinH).toBeGreaterThanOrEqual(28);
+  });
+});
+
+describe('#474 — /guides/ prefers-color-scheme: dark tokens (WCAG AA >= 4.5:1) and @media print', () => {
+  it('defines light and prefers-color-scheme: dark tokens on /guides/ with >= 4.5:1 AA contrast', () => {
+    expect(SHELL_CSS).toContain('@media (prefers-color-scheme: dark)');
+
+    const lightBlock = (SHELL_CSS.match(/:root\s*\{([^}]+)\}/) || [])[1] || '';
+    const darkMedia = (SHELL_CSS.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]+)\}/) || [])[1] || '';
+    expect(lightBlock).toBeTruthy();
+    expect(darkMedia).toBeTruthy();
+
+    const readVar = (css, name) => {
+      const m = css.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{3,6})`));
+      if (!m) throw new Error(`Missing --${name} in CSS block`);
+      return m[1];
+    };
+
+    for (const [label, block] of [['light', lightBlock], ['dark', darkMedia]]) {
+      const bg = readVar(block, 'guide-bg');
+      const surface = readVar(block, 'guide-surface');
+      const text = readVar(block, 'guide-text');
+      const muted = readVar(block, 'guide-text-muted');
+      const link = readVar(block, 'guide-link');
+      const ctaBg = readVar(block, 'guide-cta-bg');
+      const ctaFg = readVar(block, 'guide-cta-fg');
+
+      expect(contrastRatio(text, bg), `${label} text on bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(text, surface), `${label} text on surface`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(muted, bg), `${label} muted on bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(muted, surface), `${label} muted on surface`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(link, bg), `${label} link on bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(link, surface), `${label} link on surface`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(ctaFg, ctaBg), `${label} cta fg on cta bg`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('includes @media print rules hiding nav and interactive CTA chrome in both page-shell and /guides/', () => {
+    const shell = pageShellStyle();
+    expect(shell).toContain('@media print');
+    const shellPrint = shell.slice(shell.indexOf('@media print'));
+    expect(shellPrint).toMatch(/\.pagenav[^{]*\{[^}]*display:\s*none/);
+    expect(shellPrint).toMatch(/\.actions[^{]*\{[^}]*display:\s*none/);
+    expect(shellPrint).toContain('#fff');
+    expect(shellPrint).toContain('#000');
+
+    expect(SHELL_CSS).toContain('@media print');
+    const guidePrint = SHELL_CSS.slice(SHELL_CSS.indexOf('@media print'));
+    expect(guidePrint).toMatch(/header\.site[^{]*\{[^}]*display:\s*none/);
+    expect(guidePrint).toMatch(/nav[^{]*\{[^}]*display:\s*none/);
+    expect(guidePrint).toMatch(/\.app-cta[^{]*\{[^}]*display:\s*none/);
+    expect(guidePrint).toContain('#fff');
+    expect(guidePrint).toContain('#000');
+  });
+});
+
+describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene', () => {
+  it('/me/report renders calm signed-out state without firing a 401 /api/me/report request', async () => {
+    const html = renderReportPage();
+    const script = extractInlineScript(html);
+    const { document, elements } = makeMiniDom([
+      'intro', 'signin', 'report', 'headline', 's-week', 's-run-wrap', 's-run', 's-total',
+      'spark', 'momentum-summary', 'kept-note', 'showed-up', 'milestone', 'rhythms-intro',
+      'rhythms', 'next-step', 'report-actions', 'action-note', 'pro-preview', 'pro-preview-copy',
+      'err', 'copy', 'share', 'download',
+    ]);
+
+    const calls = [];
+    const fakeFetch = async (url) => {
+      calls.push(url);
+      if (url === '/auth/session?probe=1') {
+        return new Response(JSON.stringify({ authenticated: false }), { status: 200 });
+      }
+      if (url === '/api/me/report') {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const storage = { getItem: () => null, removeItem() {} };
+    const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
+    run(document, { location: { href: '' } }, storage, {}, fakeFetch);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).not.toContain('/api/me/report');
+    expect(elements.get('signin').classList.contains('hidden')).toBe(false);
+    expect(elements.get('report').classList.contains('hidden')).toBe(true);
+  });
+
+  it('/me/report still loads /api/me/report when authenticated', async () => {
+    const html = renderReportPage();
+    const script = extractInlineScript(html);
+    const { document, elements } = makeMiniDom([
+      'intro', 'signin', 'report', 'headline', 's-week', 's-run-wrap', 's-run', 's-total',
+      'spark', 'momentum-summary', 'kept-note', 'showed-up', 'milestone', 'rhythms-intro',
+      'rhythms', 'next-step', 'report-actions', 'action-note', 'pro-preview', 'pro-preview-copy',
+      'err', 'copy', 'share', 'download',
+    ]);
+
+    const calls = [];
+    const fakeFetch = async (url) => {
+      calls.push(url);
+      if (url === '/auth/session?probe=1') {
+        return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+      }
+      if (url === '/api/me/report') {
+        return new Response(JSON.stringify({
+          preview: true,
+          report: { intro: 'Your week', headline: 'You kept 3 words.', kept_this_week: 3, pro_preview: 'Full in Pro' },
+          text: '',
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const storage = { getItem: () => null, removeItem() {} };
+    const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
+    run(document, { location: { href: '' } }, storage, {}, fakeFetch);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toContain('/api/me/report');
+    expect(elements.get('report').classList.contains('hidden')).toBe(false);
+    expect(elements.get('signin').classList.contains('hidden')).toBe(true);
+  });
+
+  it('/coach/ (renderCoachPage) renders calm signed-out state with zero 401 requests when signed out', async () => {
+    const html = renderCoachPage();
+    const script = extractInlineScript(html);
+    const { document, elements } = makeMiniDom([
+      'intro', 'signin', 'signinForm', 'email', 'password', 'signinErr',
+      'app', 'inviteForm', 'inviteEmail', 'inviteLabel', 'inviteMsg',
+      'digest', 'roster', 'signout',
+    ]);
+
+    const calls = [];
+    const statuses = [];
+    const fakeFetch = async (url) => {
+      calls.push(url);
+      if (url === '/auth/session?probe=1') {
+        statuses.push(200);
+        return new Response(JSON.stringify({ authenticated: false }), { status: 200 });
+      }
+      statuses.push(401);
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+    };
+
+    const storage = { getItem: () => null, removeItem() {} };
+    const run = new Function('document', 'window', 'localStorage', 'navigator', 'fetch', script);
+    run(document, { location: { href: '' } }, storage, {}, fakeFetch);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(statuses).not.toContain(401);
+    expect(calls).not.toContain('/api/coach/clients');
+    expect(calls).not.toContain('/auth/session');
+    expect(elements.get('signin').classList.contains('hidden')).toBe(false);
+    expect(elements.get('app').classList.contains('hidden')).toBe(true);
+  });
+});
