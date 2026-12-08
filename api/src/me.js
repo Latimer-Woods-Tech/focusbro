@@ -2011,6 +2011,7 @@ function buildMePageScript() {
   var _boundAgreePhoneNorm = null;
   var _freshUserAssent = false;
   var _assentNonce = null;
+  var _observedRevokedAt = null;
   var _consentSaveInFlight = false;
   function mintAssentNonce() {
     return 'asnt_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
@@ -2029,8 +2030,9 @@ function buildMePageScript() {
     fetch('/api/consent', { headers: authHeaders(), cache: 'no-store' })
       .then(function (r) { if (!r.ok) throw new Error('http_' + r.status); return r.json(); })
       .then(function (data) {
+        if (_consentSaveInFlight) return;
         var text = (data && data.channels && data.channels.text) || null;
-        if (!text) return;
+        if (!text) { _observedRevokedAt = null; return; }
         if (text.quiet_start != null) el('quietStart').value = String(text.quiet_start);
         if (text.quiet_end != null) el('quietEnd').value = String(text.quiet_end);
         var msg = el('consentMsg');
@@ -2045,6 +2047,7 @@ function buildMePageScript() {
           _boundAgreePhoneNorm = canPrecheck ? serverNorm : null;
           _freshUserAssent = false;
           _assentNonce = null;
+          _observedRevokedAt = null;
           if (!data.phone_verified) show(el('verifyBox'));
         } else if (text.status === 'revoked') {
           msg.textContent = CONSENT_COPY.optedOut;
@@ -2054,6 +2057,7 @@ function buildMePageScript() {
           _boundAgreePhoneNorm = null;
           _freshUserAssent = false;
           _assentNonce = null;
+          _observedRevokedAt = (typeof text.revoked_at === 'string' && text.revoked_at) ? text.revoked_at : null;
           show(msg);
         }
       })
@@ -2152,7 +2156,10 @@ function buildMePageScript() {
         quiet_end: qe === '' ? null : Number(qe),
         timezone: tzGuess()
       };
-      if (submitNonce) reqPayload.assent_nonce = submitNonce;
+      if (isFreshAssent) {
+        reqPayload.assent_nonce = submitNonce;
+        reqPayload.expected_revoked_at = _observedRevokedAt;
+      }
       fetch('/api/consent', {
         method: 'POST', headers: authHeaders(),
         body: JSON.stringify(reqPayload)
@@ -2168,10 +2175,12 @@ function buildMePageScript() {
               _boundAgreePhoneNorm = null;
               _freshUserAssent = false;
               _assentNonce = null;
+              _observedRevokedAt = (typeof res.b.revoked_at === 'string' && res.b.revoked_at) ? res.b.revoked_at : null;
             } else if (res.status === 400 && isFreshAssent && el('agree').checked && normPhoneClient(el('phone').value) === submitNorm) {
               _freshUserAssent = true;
               _assentNonce = submitNonce;
             } else if (res.status >= 500 || (res.b && res.b.committed === true)) {
+              if (res.b && res.b.committed === true) _observedRevokedAt = null;
               _wasPrechecked = true;
               _precheckedPhoneNorm = submitNorm;
               _boundAgreePhoneNorm = submitNorm;
@@ -2185,6 +2194,7 @@ function buildMePageScript() {
           _boundAgreePhoneNorm = submitNorm;
           _freshUserAssent = false;
           _assentNonce = null;
+          _observedRevokedAt = null;
           var m = el('consentMsg'); m.textContent = res.b.message || CONSENT_COPY.savedOk; show(m);
           if (res.b.needs_verification) show(el('verifyBox')); else hide(el('verifyBox'));
         })
@@ -2206,7 +2216,18 @@ function buildMePageScript() {
         .then(function (res) {
           var t = res.ok ? el('consentMsg') : el('consentErr');
           t.textContent = (res.ok ? res.b.message : res.b.error) || res.b.error || res.b.message || VERIFY_COPY.sendFailed; show(t);
-          if (res.ok && res.b.phone_verified) hide(el('verifyBox'));
+          if (res.ok && res.b.phone_verified) {
+            hide(el('verifyBox'));
+            if (res.b.consent_status === 'revoked') {
+              if (el('agree')) el('agree').checked = false;
+              _wasPrechecked = false;
+              _precheckedPhoneNorm = null;
+              _boundAgreePhoneNorm = null;
+              _freshUserAssent = false;
+              _assentNonce = null;
+              _observedRevokedAt = (typeof res.b.consent_revoked_at === 'string' && res.b.consent_revoked_at) ? res.b.consent_revoked_at : null;
+            }
+          }
         })
         .catch(function () { var e = el('consentErr'); e.textContent = VERIFY_COPY.sendFailed; show(e); });
     }
@@ -2234,6 +2255,9 @@ function buildMePageScript() {
               _boundAgreePhoneNorm = null;
               _freshUserAssent = false;
               _assentNonce = null;
+              if (typeof res.b.revoked_at === 'string' && res.b.revoked_at) {
+                _observedRevokedAt = res.b.revoked_at;
+              }
             }
             var e = el('consentErr');
             e.textContent = (res.b && res.b.error) || 'Could not confirm opt-out just now — try again.';
@@ -2249,6 +2273,7 @@ function buildMePageScript() {
           _boundAgreePhoneNorm = null;
           _freshUserAssent = false;
           _assentNonce = null;
+          _observedRevokedAt = (res.b && typeof res.b.revoked_at === 'string' && res.b.revoked_at) ? res.b.revoked_at : null;
         })
         .catch(function () { var e = el('consentErr'); e.textContent = 'Could not update that just now — try again.'; show(e); });
     });

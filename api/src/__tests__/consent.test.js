@@ -120,9 +120,12 @@ describe('one-word keywords (CTIA)', () => {
     expect(isHelpKeyword('INFO')).toBe(true);
     expect(isHelpKeyword('helpme')).toBe(false);
   });
-  it('honors START / HELP wrapped in punctuation too', () => {
-    for (const w of ['START!', 'yes.', 'UNSTOP.', 'opt-in!']) {
+  it('honors START / HELP wrapped in punctuation too (never bare conversational YES)', () => {
+    for (const w of ['START!', 'OPTIN', 'UNSTOP.', 'opt-in!']) {
       expect(isStartKeyword(w), w).toBe(true);
+    }
+    for (const w of ['yes', 'YES', 'yes.', 'YES!']) {
+      expect(isStartKeyword(w), `conversational ${w} must never trigger opt-in`).toBe(false);
     }
     for (const w of ['HELP!', 'info.', 'help?']) {
       expect(isHelpKeyword(w), w).toBe(true);

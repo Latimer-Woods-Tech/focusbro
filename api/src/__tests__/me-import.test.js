@@ -1351,5 +1351,87 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
         realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
       ).toBe('revoked');
     });
+
+    it('binds /me/ fresh Save to observed revoked_at so a delayed first Save paused before D1 batch returns 409 on intervening opt-out until #agree is re-checked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'delayed-first-save@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550006666', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      let notifyBatchPaused;
+      const batchPaused = new Promise((r) => { notifyBatchPaused = r; });
+      let releaseBatch;
+      const batchBarrier = new Promise((r) => { releaseBatch = r; });
+      let pauseOnce = true;
+      const realDb = env.DB;
+      env.DB = {
+        prepare: (sql) => realDb.prepare(sql),
+        async batch(stmts) {
+          if (pauseOnce) {
+            pauseOnce = false;
+            notifyBatchPaused();
+            await batchBarrier;
+          }
+          return realDb.batch(stmts);
+        },
+      };
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      page.els.phone.value = '+15550006666';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+
+      await batchPaused;
+
+      // Intervening STOP commits a revoked contact_consent row before the delayed Save's D1 batch runs!
+      const stopRevAt = '2026-12-08T19:10:00.123456789Z';
+      realDb.sqlite
+        .prepare(
+          `INSERT INTO contact_consent (id, user_id, channel, status, consent_text, consent_version, phone, revoked_at, revoke_source)
+           VALUES ('cc_stop_during_save', ?, 'text', 'revoked', '', '', '+15550006666', ?, 'sms')`,
+        )
+        .run(member.userId, stopRevAt);
+
+      releaseBatch();
+      await flushAsync();
+
+      // Delayed Save failed with 409, unchecked #agree, showed #consentErr, and kept D1 'revoked'
+      const postsAfter409 = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postsAfter409).toHaveLength(1);
+      expect(JSON.parse(postsAfter409[0].body)).toMatchObject({
+        fresh_assent: true,
+        expected_revoked_at: null,
+      });
+      expect(page.els.agree.checked).toBe(false);
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+
+      // User consciously re-checks #agree after seeing the opt-out notice and clicks Save -> carries expected_revoked_at: stopRevAt and succeeds!
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const allPosts = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(allPosts).toHaveLength(2);
+      expect(JSON.parse(allPosts[1].body)).toMatchObject({
+        fresh_assent: true,
+        expected_revoked_at: stopRevAt,
+      });
+      expect(
+        realDb.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
+      ).toEqual({ status: 'granted', revoked_at: null });
+    });
   });
 });

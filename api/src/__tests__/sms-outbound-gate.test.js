@@ -644,9 +644,18 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spy)).toHaveLength(0);
 
     // Once user explicitly submits SMS opt-in for +15557650002, SMS check-ins go to +15557650002.
+    const revAfterPhoneChange = db.sqlite.prepare(`SELECT revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().revoked_at;
     const rOptIn = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: 'text', phone: '+15557650002', agree: true, fresh_assent: true, timezone: 'UTC' }),
+      body: JSON.stringify({
+        channel: 'text',
+        phone: '+15557650002',
+        agree: true,
+        fresh_assent: true,
+        assent_nonce: 'asnt_phone_change_regrant_1',
+        expected_revoked_at: revAfterPhoneChange,
+        timezone: 'UTC',
+      }),
     }), envOn);
     expect(rOptIn.status).toBe(200);
     expect(await rOptIn.json()).toMatchObject({ ok: true, phone_verified: true, status: 'granted' });
@@ -5198,7 +5207,8 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
     expect(telnyxCalls(spy0)).toHaveLength(0);
 
-    // Explicit fresh_assent: true re-enables SMS cleanly
+    // Explicit fresh_assent: true with assent_nonce + observed revoked_at re-enables SMS cleanly
+    const observedRevAt = db.sqlite.prepare(`SELECT revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().revoked_at;
     const freshRegrantRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5207,6 +5217,8 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
         agree: true,
         consent_version: CONSENT_VERSION,
         fresh_assent: true,
+        assent_nonce: 'asnt_predeploy_regrant_1',
+        expected_revoked_at: observedRevAt,
         phone: '+15557650001',
         timezone: 'UTC',
       }),
@@ -5907,7 +5919,8 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     );
 
     // Start from opted-out state
-    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'user', revoked_at = datetime('now') WHERE user_id = 'u1' AND channel = 'text'`);
+    const initialRevAt = '2026-07-06T15:00:00.000111222Z';
+    db.sqlite.prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'user', revoked_at = ? WHERE user_id = 'u1' AND channel = 'text'`).run(initialRevAt);
 
     const sharedPayload = JSON.stringify({
       channel: 'text',
@@ -5915,6 +5928,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       consent_version: CONSENT_VERSION,
       fresh_assent: true,
       assent_nonce: 'asnt_click_once_999',
+      expected_revoked_at: initialRevAt,
       phone: '+15557650001',
       timezone: 'UTC',
     });
@@ -5980,5 +5994,245 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     // 5) deleteAccount wipes assent_nonce rows alongside all other user rows (0 cells carrying u1)
     await deleteAccount({ DB: db, JWT_SECRET: secret }, 'u1');
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
+  });
+
+  it('P1: delayed first fresh Save before D1 batch cannot undo an intervening STOP (0-row, granted, or revoked start), and nonce-less fresh_assent cannot re-grant a revoked row', async () => {
+    const secret = 's'.repeat(40);
+    const postInbound = makeInboundPoster();
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    // Sub-case A: Brand-new verified user with ZERO contact_consent rows yet!
+    db.sqlite.exec(`DELETE FROM contact_consent WHERE user_id = 'u1'`);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM contact_consent WHERE user_id = 'u1'`).get().n).toBe(0);
+
+    let notifySavePausedBeforeBatch;
+    const savePausedBeforeBatch = new Promise((r) => { notifySavePausedBeforeBatch = r; });
+    let resumeSaveBatch;
+    const saveBatchBarrier = new Promise((r) => { resumeSaveBatch = r; });
+    let pauseNextBatch = true;
+    const wrappedDb = {
+      prepare: (sql) => db.prepare(sql),
+      async batch(stmts) {
+        if (pauseNextBatch) {
+          pauseNextBatch = false;
+          notifySavePausedBeforeBatch();
+          await saveBatchBarrier;
+        }
+        return db.batch(stmts);
+      },
+    };
+
+    // 1) User's VERY FIRST fresh Save (unused assent_nonce, expected_revoked_at: null) pauses right before D1 batch
+    const delayedFirstSavePromise = handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_first_save_before_stop_1',
+          expected_revoked_at: null,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: wrappedDb, JWT_SECRET: secret },
+    );
+    await savePausedBeforeBatch;
+
+    // 2) Inbound STOP arrives while first Save is paused before D1 batch!
+    const spyStop1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStop1);
+    const stopRes1 = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_vs_first_save_1', 'STOP', '+15557650001');
+    expect(stopRes1.status).toBe(200);
+    const afterStop1 = db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(afterStop1).toMatchObject({ status: 'revoked' });
+    expect(afterStop1.revoked_at).toBeTruthy();
+
+    // 3) Resume delayed first Save -> MUST reject with 409 needs_fresh_assent, keep status = 'revoked', and make 0 check-ins eligible!
+    resumeSaveBatch();
+    const delayedFirstSaveRes = await delayedFirstSavePromise;
+    expect(delayedFirstSaveRes.status).toBe(409);
+    const delayedFirstSaveBody = await delayedFirstSaveRes.json();
+    expect(delayedFirstSaveBody).toMatchObject({
+      needs_fresh_assent: true,
+      revoked_at: afterStop1.revoked_at,
+    });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_delayed_first_save_blocked', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spyCron1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyCron1);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyCron1)).toHaveLength(0);
+
+    // Sub-case B: Delayed re-grant Save observing prior revoked_at T1 cannot overwrite a newer STOP T2!
+    let notifyRegrantPaused;
+    const regrantPaused = new Promise((r) => { notifyRegrantPaused = r; });
+    let resumeRegrantBatch;
+    const regrantBarrier = new Promise((r) => { resumeRegrantBatch = r; });
+    let pauseRegrant = true;
+    const wrappedDb2 = {
+      prepare: (sql) => db.prepare(sql),
+      async batch(stmts) {
+        if (pauseRegrant) {
+          pauseRegrant = false;
+          notifyRegrantPaused();
+          await regrantBarrier;
+        }
+        return db.batch(stmts);
+      },
+    };
+    const delayedRegrantPromise = handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_regrant_before_second_stop_2',
+          expected_revoked_at: afterStop1.revoked_at,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: wrappedDb2, JWT_SECRET: secret },
+    );
+    await regrantPaused;
+
+    // Intervening STOP #2 stamps a strictly distinct revoked_at T2 !== T1
+    const stopRes2 = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_vs_regrant_2', 'STOP', '+15557650001');
+    expect(stopRes2.status).toBe(200);
+    const afterStop2 = db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    expect(afterStop2.revoked_at).not.toBe(afterStop1.revoked_at);
+
+    resumeRegrantBatch();
+    const delayedRegrantRes = await delayedRegrantPromise;
+    expect(delayedRegrantRes.status).toBe(409);
+    expect(await delayedRegrantRes.json()).toMatchObject({
+      needs_fresh_assent: true,
+      revoked_at: afterStop2.revoked_at,
+    });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Sub-case C: Nonce-less fresh_assent: true request (even with matching expected_revoked_at!) is rejected with 409!
+    const noncelessRes = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          expected_revoked_at: afterStop2.revoked_at,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(noncelessRes.status).toBe(409);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Malformed expected_revoked_at returns 400
+    const badExpectedRes = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_valid_nonce_bad_rev_3',
+          expected_revoked_at: 12345,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(badExpectedRes.status).toBe(400);
+
+    // Fresh post-STOP#2 assent with unused assent_nonce + matching afterStop2.revoked_at succeeds cleanly!
+    const validPostStopRes = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_fresh_post_stop2_4',
+          expected_revoked_at: afterStop2.revoked_at,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(validPostStopRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'granted',
+      revoked_at: null,
+    });
+  });
+
+  it('P1: conversational YES reply after STOP never re-grants consent or triggers opt-in SMS, whereas START explicitly opts back in', async () => {
+    const postInbound = makeInboundPoster();
+    const keys = await realPushKeys();
+    seedCm(db, { id: 'ci_yes_after_stop_1', ch: 'text', start: '2026-07-06T15:50:00.000Z', sched: '2026-07-06T15:50:00.000Z' });
+    db.sqlite.exec(`UPDATE commitment_checkins SET status = 'sent', delivered_at = '2026-07-06T15:50:00.000Z' WHERE id = 'ci_yes_after_stop_1'`);
+
+    // 1) User texts STOP -> opted out + 1 opt-out confirmation SMS
+    const spyStop = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStop);
+    const stopRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_yes_stop_1', 'STOP', '+15557650001');
+    expect(stopRes.status).toBe(200);
+    expect(await stopRes.json()).toMatchObject({ ok: true, action: 'opted_out' });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // 2) User replies "YES" (and "yes.") to the earlier check-in -> MUST NOT re-grant consent, MUST send 0 SMS, and next check-in sends 0 SMS!
+    const spyYes = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyYes);
+    const yesRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_yes_after_stop_2', 'YES', '+15557650001');
+    expect(yesRes.status).toBe(200);
+    expect(await yesRes.json()).toEqual({ ok: true, ignored: 'no_active_consent' });
+    const yesDotRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_yes_dot_after_stop_3', 'yes.', '+15557650001');
+    expect(await yesDotRes.json()).toEqual({ ok: true, ignored: 'no_active_consent' });
+    expect(telnyxCalls(spyYes)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_yes_after_stop_1'`).get().status).toBe('sent');
+
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ci_yes_after_stop_due', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending')`);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyYes)).toHaveLength(0);
+
+    // 3) Explicit START re-grants consent, and subsequent conversational YES resolves the open check-in as kept!
+    const spyStart = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStart);
+    const startRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_explicit_start_4', 'START', '+15557650001');
+    expect(await startRes.json()).toMatchObject({ ok: true, action: 'opted_in' });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('granted');
+
+    const keptRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_yes_when_granted_5', 'YES', '+15557650001');
+    expect(await keptRes.json()).toMatchObject({ ok: true, action: 'checkin_kept' });
+    expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_yes_after_stop_1'`).get().status).toBe('kept');
   });
 });

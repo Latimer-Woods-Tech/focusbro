@@ -29,7 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
-import { hashSmsScopeKey, drainInFlightSmsDispatches, OptOutDrainUnavailableError, isOptOutDrainUnavailableError, resolveSmsDispatchClock } from './sms-gate.js';
+import { hashSmsScopeKey, drainInFlightSmsDispatches, OptOutDrainUnavailableError, isOptOutDrainUnavailableError, resolveSmsDispatchClock, nextRevokedAtISO } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -151,8 +151,8 @@ export function buildDeletionStatements(env, userId, tables, phones = [], smsKey
       if (step.table === 'sms_send_counters') {
         const userIdx = smsKeys.scopeKeys.length + 1;
         const whereSql = smsKeys.scopeKeys.length
-          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user', 'assent_nonce') AND scope_key = ?${userIdx})`
-          : `scope IN ('inflight_user', 'deleting_user', 'assent_nonce') AND scope_key = ?1`;
+          ? `(scope = 'user' AND scope_key IN (${smsKeys.scopeKeys.map((_, i) => `?${i + 1}`).join(', ')})) OR (scope IN ('inflight_user', 'deleting_user', 'assent_nonce', 'opt_out_fence') AND scope_key = ?${userIdx})`
+          : `scope IN ('inflight_user', 'deleting_user', 'assent_nonce', 'opt_out_fence') AND scope_key = ?1`;
         statements.push(env.DB.prepare(`DELETE FROM sms_send_counters WHERE ${whereSql}`).bind(...smsKeys.scopeKeys, userId));
       } else {
         const conds = []; const args = [];
@@ -212,18 +212,19 @@ export async function deleteAccount(env, userId) {
   const oneWayRevokeConsent = async () => {
     if (!tables.has('contact_consent')) return;
     try {
+      const revokedAt = nextRevokedAtISO(env);
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = COALESCE(revoked_at, datetime('now')),
+                revoked_at = ?1,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'
                   ELSE 'account_delete'
                 END,
                 updated_at = datetime('now')
-          WHERE user_id = ? AND status = 'granted'`
-      ).bind(userId).run();
+          WHERE user_id = ?2 AND status = 'granted'`
+      ).bind(revokedAt, userId).run();
     } catch { /* best-effort one-way stop */ }
   };
   const clearOwnDeleteLock = async () => {

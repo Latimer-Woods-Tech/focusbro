@@ -48,6 +48,7 @@ import {
   OptOutDrainUnavailableError,
   isOptOutDrainUnavailableError,
   drainInFlightSmsDispatches,
+  nextRevokedAtISO,
 } from './sms-gate.js';
 export {
   SMS_DISPATCH_WINDOW_MS,
@@ -58,6 +59,7 @@ export {
   OptOutDrainUnavailableError,
   isOptOutDrainUnavailableError,
   drainInFlightSmsDispatches,
+  nextRevokedAtISO,
 };
 
 /** How long after the escalation SMS went out a reply still answers its push check-in (FBQ-11c). */
@@ -289,9 +291,9 @@ export function keywordToken(t) {
 export function isStopKeyword(t) {
   return /^(stop|stopall|unsubscribe|cancel|end|quit|optout|opt-out)$/i.test(keywordToken(t));
 }
-/** Standard opt-in / resume keywords. */
+/** Standard opt-in / resume keywords (unambiguous compliance tokens only — never conversational 'yes'). */
 export function isStartKeyword(t) {
-  return /^(start|unstop|yes|optin|opt-in)$/i.test(keywordToken(t));
+  return /^(start|unstop|optin|opt-in)$/i.test(keywordToken(t));
 }
 /** Standard help keyword. */
 export function isHelpKeyword(t) {
@@ -499,11 +501,19 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
   const trimmedTo = typeof to === 'string' ? to.trim() : '';
   if (!env || !env.DB || !trimmedTo) return;
   try {
+    let prevRevokedAt = null;
+    if (userId) {
+      const existing = await env.DB.prepare(
+        `SELECT revoked_at FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
+      ).bind(userId).first();
+      prevRevokedAt = existing && existing.revoked_at ? existing.revoked_at : null;
+    }
+    const revokedAt = nextRevokedAtISO(env, prevRevokedAt);
     if (userId) {
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = datetime('now'),
+                revoked_at = ?3,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'
@@ -512,12 +522,12 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
                 updated_at = datetime('now')
           WHERE user_id = ?1 AND channel = 'text' AND status = 'granted'
             AND phone IS NOT NULL AND TRIM(phone) = ?2`
-      ).bind(userId, trimmedTo).run();
+      ).bind(userId, trimmedTo, revokedAt).run();
     } else {
       await env.DB.prepare(
         `UPDATE contact_consent
             SET status = 'revoked',
-                revoked_at = datetime('now'),
+                revoked_at = ?2,
                 revoke_source = CASE
                   WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
                   THEN 'phone_changed'
@@ -526,7 +536,7 @@ export async function revokeCarrierOptOutConsent(env, { to, userId = null } = {}
                 updated_at = datetime('now')
           WHERE channel = 'text' AND status = 'granted'
             AND phone IS NOT NULL AND TRIM(phone) = ?1`
-      ).bind(trimmedTo).run();
+      ).bind(trimmedTo, revokedAt).run();
     }
   } catch { /* best-effort D1 convergence */ }
 }
@@ -797,15 +807,42 @@ export function registerConsentRoutes(router, ctx) {
           assentNonce = body.assent_nonce;
         }
       }
+      let hasExpectedRevokedAt = 0;
+      let expectedRevokedAtStr = '';
+      if (body.expected_revoked_at !== undefined) {
+        if (
+          body.expected_revoked_at !== null
+          && (typeof body.expected_revoked_at !== 'string' || body.expected_revoked_at.length > 64)
+        ) {
+          return jsonResponse({ error: 'Invalid consent state token — refresh the page and try again.' }, 400);
+        }
+        hasExpectedRevokedAt = 1;
+        expectedRevokedAtStr = body.expected_revoked_at === null ? '' : body.expected_revoked_at.trim();
+      }
       const isPrecheckedSettingsSave = body.fresh_assent === false;
       const consentClockMs = resolveSmsDispatchClock(env);
       const lockCheckISO = new Date(consentClockMs()).toISOString();
-      const deletingLock = await env.DB.prepare(
-        `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
-      ).bind(auth.userId, lockCheckISO).first();
-      if (deletingLock && deletingLock.locked) {
+      const entryGuard = await env.DB.prepare(
+        `SELECT
+           EXISTS (
+             SELECT 1 FROM sms_send_counters
+              WHERE scope = 'deleting_user' AND scope_key = ?1 AND updated_at > ?2
+           ) AS locked,
+           COALESCE((
+             SELECT segments FROM sms_send_counters
+              WHERE scope = 'opt_out_fence' AND scope_key = ?1 AND bucket_date = ?3
+           ), 0) AS opt_out_seq`
+      ).bind(auth.userId, lockCheckISO, channel).first();
+      if (entryGuard && entryGuard.locked) {
         return jsonResponse({ error: 'Account deletion is in progress.' }, 409);
       }
+      const entryOptOutSeq = Number((entryGuard && entryGuard.opt_out_seq) || 0);
+      const readCurrentRevokedAt = async () => {
+        const cur = await env.DB.prepare(
+          `SELECT status, revoked_at FROM contact_consent WHERE user_id = ? AND channel = ?`
+        ).bind(auth.userId, channel).first();
+        return (cur && cur.status === 'revoked' && cur.revoked_at) ? cur.revoked_at : null;
+      };
       const now = new Date().toISOString();
 
       if (isPrecheckedSettingsSave) {
@@ -838,6 +875,7 @@ export function registerConsentRoutes(router, ctx) {
           return jsonResponse({
             error: 'Text check-ins were turned off — check the box to turn them back on.',
             needs_fresh_assent: true,
+            revoked_at: await readCurrentRevokedAt(),
           }, 409);
         }
       } else {
@@ -846,9 +884,11 @@ export function registerConsentRoutes(router, ctx) {
         // When body.consent_version is omitted (e.g. a pre-deploy tab showing the old
         // scheduled-only wording), never silently upgrade to follow-up consent; preserve
         // existing follow-up consent only when already granted on this exact phone.
-        // Transitioning an existing 'revoked' row back to 'granted' requires explicit
-        // body.fresh_assent === true so a pre-deploy tab omitting fresh_assent can never
-        // silently undo an opt-out committed in another tab or over SMS STOP.
+        // Transitioning an existing 'revoked' row back to 'granted' requires ALL THREE:
+        //   1. explicit body.fresh_assent === true,
+        //   2. a non-empty single-use body.assent_nonce, AND
+        //   3. body.expected_revoked_at matching the current contact_consent.revoked_at
+        //      (plus no intervening opt_out_fence increment since the request entered).
         const id = generateUUID();
         const explicitFlag = explicitVersionProvided ? 1 : 0;
         const freshFlag = body.fresh_assent === true ? 1 : 0;
@@ -862,15 +902,35 @@ export function registerConsentRoutes(router, ctx) {
                 SELECT 1 FROM sms_send_counters ank
                  WHERE ank.scope = 'assent_nonce' AND ank.scope_key = users.id AND ank.bucket_date = ?6
               ))
-              AND (?3 = 1 OR NOT EXISTS (
+              AND COALESCE((
+                SELECT oof.segments FROM sms_send_counters oof
+                 WHERE oof.scope = 'opt_out_fence' AND oof.scope_key = users.id AND oof.bucket_date = ?4
+              ), 0) = ?9
+              AND NOT EXISTS (
                 SELECT 1 FROM contact_consent cc
                  WHERE cc.user_id = users.id AND cc.channel = ?4 AND cc.status != 'granted'
-              ))
+                   AND NOT (
+                     ?3 = 1
+                     AND ?6 IS NOT NULL
+                     AND ?7 = 1
+                     AND COALESCE(cc.revoked_at, '') = ?8
+                   )
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM sms_send_counters dlk
                  WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = users.id AND dlk.updated_at > ?5
               )`,
-        ).bind(phone, auth.userId, freshFlag, channel, lockCheckISO, assentNonce);
+        ).bind(
+          phone,
+          auth.userId,
+          freshFlag,
+          channel,
+          lockCheckISO,
+          assentNonce,
+          hasExpectedRevokedAt,
+          expectedRevokedAtStr,
+          entryOptOutSeq,
+        );
         const upsertConsentStmt = env.DB.prepare(
           `INSERT INTO contact_consent
              (id, user_id, channel, status, consent_text, consent_version, phone,
@@ -880,6 +940,10 @@ export function registerConsentRoutes(router, ctx) {
               SELECT 1 FROM sms_send_counters ank
                WHERE ank.scope = 'assent_nonce' AND ank.scope_key = ?2 AND ank.bucket_date = ?14
             ))
+              AND COALESCE((
+                SELECT oof.segments FROM sms_send_counters oof
+                 WHERE oof.scope = 'opt_out_fence' AND oof.scope_key = ?2 AND oof.bucket_date = ?3
+              ), 0) = ?17
               AND NOT EXISTS (
                 SELECT 1 FROM sms_send_counters dlk
                  WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = ?2 AND dlk.updated_at > ?12
@@ -922,13 +986,44 @@ export function registerConsentRoutes(router, ctx) {
              SELECT 1 FROM sms_send_counters ank
               WHERE ank.scope = 'assent_nonce' AND ank.scope_key = contact_consent.user_id AND ank.bucket_date = ?14
            ))
-             AND (?13 = 1 OR contact_consent.status = 'granted')
+             AND COALESCE((
+               SELECT oof.segments FROM sms_send_counters oof
+                WHERE oof.scope = 'opt_out_fence'
+                  AND oof.scope_key = contact_consent.user_id
+                  AND oof.bucket_date = contact_consent.channel
+             ), 0) = ?17
+             AND (
+               contact_consent.status = 'granted'
+               OR (
+                 ?13 = 1
+                 AND ?14 IS NOT NULL
+                 AND ?15 = 1
+                 AND COALESCE(contact_consent.revoked_at, '') = ?16
+               )
+             )
              AND NOT EXISTS (
                SELECT 1 FROM sms_send_counters dlk
                 WHERE dlk.scope = 'deleting_user' AND dlk.scope_key = contact_consent.user_id AND dlk.updated_at > ?12
              )`
-        ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
-               quietStart, quietEnd, timezone, now, explicitFlag, lockCheckISO, freshFlag, assentNonce);
+        ).bind(
+          id,
+          auth.userId,
+          channel,
+          targetConsentText,
+          targetVersion,
+          phone,
+          quietStart,
+          quietEnd,
+          timezone,
+          now,
+          explicitFlag,
+          lockCheckISO,
+          freshFlag,
+          assentNonce,
+          hasExpectedRevokedAt,
+          expectedRevokedAtStr,
+          entryOptOutSeq,
+        );
         const batchStmts = [updateUserStmt, upsertConsentStmt];
         if (assentNonce) {
           batchStmts.push(
@@ -961,6 +1056,7 @@ export function registerConsentRoutes(router, ctx) {
           return jsonResponse({
             error: 'Text check-ins were turned off — check the box to turn them back on.',
             needs_fresh_assent: true,
+            revoked_at: await readCurrentRevokedAt(),
           }, 409);
         }
       }
@@ -982,6 +1078,7 @@ export function registerConsentRoutes(router, ctx) {
         ok: true,
         channel,
         status: 'granted',
+        revoked_at: null,
         consent_version: effectiveVersion,
         followup_consent_granted: followupGranted,
         quiet_hours: (quietStart !== null && quietEnd !== null && quietStart !== quietEnd)
@@ -1010,6 +1107,7 @@ export function registerConsentRoutes(router, ctx) {
 
   // ── OPT OUT (durable revoke) from the app ──
   router.post('/api/consent/opt-out', async (request, env) => {
+    let optOutRevokedAt = null;
     try {
       const auth = await requireUser(request, env);
       if (auth.error) return auth.error;
@@ -1021,12 +1119,12 @@ export function registerConsentRoutes(router, ctx) {
         return jsonResponse({ error: `Channel must be one of: ${CONSENT_CHANNELS.join(', ')}.` }, 400);
       }
 
-      await revokeConsent(env, { userId: auth.userId, channel, source: 'user' });
+      optOutRevokedAt = await revokeConsent(env, { userId: auth.userId, channel, source: 'user' });
       await drainInFlightSmsDispatches(env, auth.userId);
-      return jsonResponse({ ok: true, channel, status: 'revoked', message: optOutConfirmCopy() }, 200);
+      return jsonResponse({ ok: true, channel, status: 'revoked', revoked_at: optOutRevokedAt, message: optOutConfirmCopy() }, 200);
     } catch (err) {
       if (isOptOutDrainUnavailableError(err)) {
-        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', revoked: true }, 503);
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', revoked: true, revoked_at: optOutRevokedAt }, 503);
       }
       console.error('[consent] opt-out error:', err && err.message);
       return jsonResponse({ error: 'Could not update that just now — try again in a moment.' }, 500);
@@ -1584,30 +1682,80 @@ export function registerConsentRoutes(router, ctx) {
     }
   });
 
-  /** Durably revoke a channel's consent. Only ever writes an existing row's status. */
+  /** Durably revoke a channel's consent with a unique `revoked_at` state token. */
   async function revokeConsent(env, { userId, channel, source, inboundPhone = null }) {
     const trimmedInbound = inboundPhone && typeof inboundPhone === 'string' ? inboundPhone.trim() : null;
-    if (source === 'sms' && trimmedInbound) {
-      await env.DB.prepare(
-        `UPDATE contact_consent
-            SET status = 'revoked',
-                revoked_at = datetime('now'),
-                revoke_source = CASE
-                  WHEN revoke_source = 'phone_changed'
-                    OR phone IS NULL OR TRIM(phone) = ''
-                  THEN 'phone_changed'
-                  ELSE ?1
-                END,
-                updated_at = datetime('now')
-          WHERE user_id = ?2 AND channel = ?3
-            AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) = ?4)`
-      ).bind(source || 'sms', userId, channel, trimmedInbound).run();
-      return;
+    let existing = null;
+    try {
+      existing = await env.DB.prepare(
+        `SELECT id, phone, revoked_at FROM contact_consent WHERE user_id = ? AND channel = ?`,
+      ).bind(userId, channel).first();
+    } catch {
+      existing = null;
     }
-    await env.DB.prepare(
+    const revokedAt = nextRevokedAtISO(env, existing && existing.revoked_at);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+         VALUES ('opt_out_fence', ?1, ?2, 1, ?3)
+         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
+           SET segments = sms_send_counters.segments + 1,
+               updated_at = excluded.updated_at`,
+      ).bind(userId, channel, revokedAt).run();
+    } catch { /* minimal mock DBs without sms_send_counters */ }
+
+    if (source === 'sms' && trimmedInbound) {
+      const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
+      await env.DB.prepare(
+        `INSERT INTO contact_consent
+           (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
+         VALUES (?1, ?2, ?3, 'revoked', '', '', ?4, NULL, ?5, ?6, datetime('now'))
+         ON CONFLICT(user_id, channel) DO UPDATE SET
+           status = 'revoked',
+           revoked_at = ?5,
+           revoke_source = CASE
+             WHEN contact_consent.revoke_source = 'phone_changed'
+               OR contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = ''
+             THEN 'phone_changed'
+             ELSE ?6
+           END,
+           updated_at = datetime('now')
+         WHERE (contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = '' OR TRIM(contact_consent.phone) = ?4)`
+      ).bind(rowId, userId, channel, trimmedInbound, revokedAt, source || 'sms').run();
+      return revokedAt;
+    }
+    if (!existing) {
+      let userPhone = null;
+      try {
+        const uRow = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(userId).first();
+        userPhone = (uRow && typeof uRow.phone === 'string' && uRow.phone.trim()) ? uRow.phone.trim() : null;
+      } catch {
+        userPhone = null;
+      }
+      if (userPhone) {
+        const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
+        await env.DB.prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
+           VALUES (?1, ?2, ?3, 'revoked', '', '', ?4, NULL, ?5, ?6, datetime('now'))
+           ON CONFLICT(user_id, channel) DO UPDATE SET
+             status = 'revoked',
+             revoked_at = ?5,
+             revoke_source = CASE
+               WHEN contact_consent.revoke_source = 'phone_changed'
+                 OR contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = ''
+               THEN 'phone_changed'
+               ELSE ?6
+             END,
+             updated_at = datetime('now')`
+        ).bind(rowId, userId, channel, userPhone, revokedAt, source || 'user').run();
+        return revokedAt;
+      }
+    }
+    const upd = await env.DB.prepare(
       `UPDATE contact_consent
           SET status = 'revoked',
-              revoked_at = datetime('now'),
+              revoked_at = ?4,
               revoke_source = CASE
                 WHEN revoke_source = 'phone_changed'
                   OR phone IS NULL OR TRIM(phone) = ''
@@ -1616,6 +1764,7 @@ export function registerConsentRoutes(router, ctx) {
               END,
               updated_at = datetime('now')
         WHERE user_id = ?2 AND channel = ?3`
-    ).bind(source || 'user', userId, channel).run();
+    ).bind(source || 'user', userId, channel, revokedAt).run();
+    return (upd && upd.meta && upd.meta.changes > 0) ? revokedAt : null;
   }
 }

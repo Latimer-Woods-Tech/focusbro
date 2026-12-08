@@ -9,6 +9,7 @@
 // wrong guesses are capped per code and per user, requests per user and per
 // number, via the atomic D1 limiter (rate-limit.js). Schema: migration 0015.
 import { spendLimits, retryAfterSeconds } from './rate-limit.js';
+import { nextRevokedAtISO } from './sms-gate.js';
 
 export const CODE_TTL_SECONDS = 600;
 export const MAX_CODE_GUESSES = 5;
@@ -148,13 +149,14 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       const used = await env.DB.prepare(`DELETE FROM phone_verifications WHERE user_id = ? AND code_hash = ?`)
         .bind(auth.userId, row.code_hash).run();
       if (!(used && used.meta && used.meta.changes)) return jsonResponse({ error: copy.expired, code: 'expired' }, 400);
+      const phoneChangeRevokedAt = nextRevokedAtISO(env);
       const revokeMismatchedConsentStmt = env.DB.prepare(
         `UPDATE contact_consent
-            SET status = 'revoked', phone = NULL, revoked_at = datetime('now'),
+            SET status = 'revoked', phone = NULL, revoked_at = ?3,
                 revoke_source = 'phone_changed', updated_at = datetime('now')
           WHERE user_id = ?2 AND channel IN ('text', 'voice')
             AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) != ?1)`,
-      ).bind(row.phone, auth.userId);
+      ).bind(row.phone, auth.userId, phoneChangeRevokedAt);
       const updateUserStmt = env.DB.prepare(
         `UPDATE users SET phone = ?1, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2`,
       ).bind(row.phone, auth.userId);
@@ -172,7 +174,13 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       if (typeof drainInFlightSmsDispatches === 'function') {
         await drainInFlightSmsDispatches(env, auth.userId);
       }
-      return jsonResponse({ ok: true, phone_verified: true, message: copy.verified }, 200);
+      const consentAfter = await env.DB.prepare(
+        `SELECT status, revoked_at FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
+      ).bind(auth.userId).first();
+      const extraConsentState = (consentAfter && consentAfter.status === 'revoked')
+        ? { consent_status: 'revoked', consent_revoked_at: consentAfter.revoked_at || phoneChangeRevokedAt }
+        : {};
+      return jsonResponse({ ok: true, phone_verified: true, message: copy.verified, ...extraConsentState }, 200);
     } catch (err) {
       if (err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError')) {
         return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);

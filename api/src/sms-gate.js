@@ -251,6 +251,43 @@ export function isOptOutDrainUnavailableError(err) {
   return Boolean(err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError'));
 }
 
+let _lastRevokeClockSampleMs = 0;
+let _sameTickRevokeSeq = 0;
+
+/**
+ * Mint a strictly unique RFC 3339 / ISO-8601 UTC revocation timestamp token
+ * (nanosecond-precision `YYYY-MM-DDTHH:MM:SS.fffffffffZ`, <= 30 chars) so every
+ * revocation transition produces a distinct non-empty `revoked_at` value even
+ * when multiple revocations occur within the same millisecond or under frozen
+ * test clocks across separate isolates.
+ */
+export function nextRevokedAtISO(env = null, prevRevokedAt = null) {
+  const clockFn = resolveSmsDispatchClock(env);
+  const nowMs = clockFn();
+  if (nowMs === _lastRevokeClockSampleMs) {
+    _sameTickRevokeSeq += 1;
+  } else {
+    _lastRevokeClockSampleMs = nowMs;
+    _sameTickRevokeSeq = 0;
+  }
+  let baseMs = nowMs;
+  if (typeof prevRevokedAt === 'string' && prevRevokedAt.trim()) {
+    const trimmedPrev = prevRevokedAt.trim();
+    const normalizedPrev = trimmedPrev.includes('T')
+      ? trimmedPrev
+      : `${trimmedPrev.replace(' ', 'T')}Z`;
+    const parsedPrev = Date.parse(normalizedPrev);
+    if (Number.isFinite(parsedPrev) && parsedPrev >= baseMs) {
+      baseMs = parsedPrev + 1;
+    }
+  }
+  const randArr = new Uint32Array(1);
+  crypto.getRandomValues(randArr);
+  const seqDigits = String((_sameTickRevokeSeq % 900) + 100);
+  const randDigits = String((randArr[0] % 999) + 1).padStart(3, '0');
+  return new Date(baseMs).toISOString().replace(/Z$/, `${seqDigits}${randDigits}Z`);
+}
+
 /**
  * Wait for any already-linearized in-flight Telnyx HTTP dispatch for `userId`
  * (`sms_send_counters.scope = 'inflight_user'`, written atomically by scheduled
