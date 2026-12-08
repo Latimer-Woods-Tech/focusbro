@@ -6,49 +6,71 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "theme_color": "#6366f1",
-  "background_color": "#ffffff",
+  "background_color": "#0d0f12",
+  "theme_color": "#0d0f12",
+  "categories": [
+    "productivity",
+    "health",
+    "wellness"
+  ],
   "icons": [
     {
-      "src": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTkyIiBoZWlnaHQ9IjE5MiIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8cmVjdCB3aWR0aD0iMTkyIiBoZWlnaHQ9IjE5MiIgZmlsbD0iIzYzNjZmMSIgcng9IjI0Ii8+CiAgPHRleHQgeD0iOTYiIHk9IjExMCIgZm9udC1mYW1pbHk9IkFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjcyIiBmb250LXdlaWdodD0iYm9sZCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgZmlsbD0id2hpdGUiPkZCCjwvdGV4dD4KPC9zdmc+",
+      "src": "/mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/icon-192.png",
       "sizes": "192x192",
-      "type": "image/svg+xml",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any maskable"
-
     }
   ],
-  "categories": ["productivity", "health"],
   "shortcuts": [
     {
-      "name": "Start Pomodoro",
+      "name": "Pomodoro Timer",
       "short_name": "Pomodoro",
-      "description": "Quick access to focus timer",
-      "url": "/?shortcut=pomodoro",
-      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+      "description": "Start a focused work session",
+      "url": "/?tool=pomodoro",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     },
     {
       "name": "Breathing Exercise",
       "short_name": "Breathing",
-      "description": "Quick breathing exercise",
-      "url": "/?shortcut=breathing",
-      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+      "description": "Guided breathing exercises",
+      "url": "/?tool=breathing",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     },
     {
-      "name": "Analytics Dashboard",
-      "short_name": "Analytics",
-      "description": "View your focus stats",
-      "url": "/?shortcut=analytics",
-      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+      "name": "Your words",
+      "short_name": "Your words",
+      "description": "Open your words and check-ins",
+      "url": "/me/",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
-  ],
-  "share_target": {
-    "action": "/share",
-    "method": "POST",
-    "enctype": "application/x-www-form-urlencoded",
-    "params": {
-      "title": "title",
-      "text": "text",
-      "url": "url"
-    }
-  }
+  ]
 }

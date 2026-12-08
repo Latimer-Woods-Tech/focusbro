@@ -9,8 +9,11 @@
 <title>FocusBro — The ADHD Check-In That Follows Up</title>
 <meta name="description" content="Give your word and FocusBro shows up when it is time to start. Warm accountability, one task at a time—never shame.">
 <meta name="keywords" content="ADHD tools, focus timer, pomodoro, breathing exercises, grounding technique, binaural beats, productivity, mindfulness, energy tracker">
+<link rel="canonical" href="https://focusbro.net/">
 <meta property="og:title" content="FocusBro — The Check-In That Follows Up">
 <meta property="og:description" content="What are you avoiding? Give your word and your bro will check in when it is time to start.">
+<meta property="og:url" content="https://focusbro.net/">
+<meta property="og:site_name" content="FocusBro">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://focusbro.net/og.png">
 <meta property="og:image:width" content="1200">
@@ -2560,7 +2563,7 @@ function fbSyncThemeIcon() {
 <nav class="app-nav" role="navigation" aria-label="Main navigation">
   <div class="logo-icon"><svg class="fb-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent-fill)"/><path d="M25 16.5A9 9 0 1 1 19.8 7.8" fill="none" stroke="var(--on-accent)" stroke-width="2.6" stroke-linecap="round"/><path d="M11.4 15.6l3.9 3.9 8.6-9.3" fill="none" stroke="var(--on-accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <div class="nav-divider"></div>
-  <button class="nav-item active" id="navHome" data-view="home" onclick="setView('home')" aria-label="Dashboard">
+  <button class="nav-item active" id="navHome" data-view="home" onclick="setView('home')">
     <svg class="ic" aria-hidden="true"><use href="#i-house"/></svg><span class="nav-label"><span class="nav-label-desktop">Dashboard</span><span class="nav-label-mobile">Home</span></span>
   </button>
   <button class="nav-item" id="navFocus" data-view="focus" onclick="setView('focus')" aria-label="Focus mode">
@@ -2572,14 +2575,14 @@ function fbSyncThemeIcon() {
   <button class="nav-item" id="navStats" data-view="stats" onclick="setView('stats')" aria-label="Stats & insights">
     <svg class="ic" aria-hidden="true"><use href="#i-chart-column"/></svg><span class="nav-label">Stats</span>
   </button>
-  <a class="nav-item" href="/me/" id="navWord" style="text-decoration:none;" aria-label="Your word — accountability check-ins">
+  <a class="nav-item" href="/me/" id="navWord" style="text-decoration:none;" aria-label="Your word / My word — accountability check-ins">
     <svg class="ic" aria-hidden="true"><use href="#i-handshake"/></svg><span class="nav-label"><span class="nav-label-desktop">Your word</span><span class="nav-label-mobile">My word</span></span>
   </a>
   <div class="nav-divider"></div>
   <button class="nav-item" id="themeToggle" onclick="toggleTheme()" aria-label="Toggle dark/light theme">
     <svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg><span class="nav-label">Theme</span>
   </button>
-  <button class="nav-item" onclick="openCmdPalette()" aria-label="Command palette (Ctrl+K)">
+  <button class="nav-item" onclick="openCmdPalette()" aria-label="Search ⌃K / More — Command palette (Ctrl+K)">
     <svg class="ic" aria-hidden="true"><use href="#i-command"/></svg><span class="nav-label"><span class="nav-label-desktop">Search  ⌃K</span><span class="nav-label-mobile">More</span></span>
   </button>
 </nav>

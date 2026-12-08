@@ -24,12 +24,17 @@ describe('manifest shortcuts', () => {
     expect(handled.has('breathing')).toBe(true); // the extraction itself works
     for (const s of manifest.shortcuts) {
       const u = new URL(s.url, 'https://focusbro.net');
-      expect(u.pathname, s.url).toBe('/');
       expect(u.searchParams.has('view'), `${s.url} uses ?view=, which nothing reads`).toBe(false);
-      const id = u.searchParams.get('tool');
-      expect(id, `${s.url} must carry ?tool=`).toBeTruthy();
-      expect(handled.has(id), `${id} has no handler in the shell`).toBe(true);
-      expect(TOOL_DEEPLINK_IDS.includes(id), `${id} is not in TOOL_DEEPLINK_IDS`).toBe(true);
+      expect(u.searchParams.has('shortcut'), `${s.url} uses ?shortcut=, which nothing reads`).toBe(false);
+      if (u.pathname === '/') {
+        const id = u.searchParams.get('tool');
+        expect(id, `${s.url} must carry ?tool=`).toBeTruthy();
+        expect(handled.has(id), `${id} has no handler in the shell`).toBe(true);
+        expect(TOOL_DEEPLINK_IDS.includes(id), `${id} is not in TOOL_DEEPLINK_IDS`).toBe(true);
+      } else {
+        const routeRes = await get(u.pathname + u.search);
+        expect(routeRes.status, `${s.url} must resolve 200`).toBe(200);
+      }
     }
   });
 });
