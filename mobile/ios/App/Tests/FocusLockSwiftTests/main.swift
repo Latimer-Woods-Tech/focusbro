@@ -179,6 +179,9 @@ final class FakeNotificationCenterClient: RoutineNotificationCenterClient {
     var authStatus: RoutineNotificationAuthStatus = .authorized
     var deferFetchPending: Bool = false
     var queuedFetchCallbacks: [([String]) -> Void] = []
+    var deferAddPlanned: Bool = false
+    var queuedAddCompletions: [() -> Void] = []
+    var addCallCount: Int = 0
     var nextAddError: String? = nil
 
     func removePending(identifiers: [String]) {
@@ -216,6 +219,18 @@ final class FakeNotificationCenterClient: RoutineNotificationCenterClient {
     }
 
     func addPlanned(_ item: PlannedRoutineNotification, useTimeSensitive: Bool, completion: @escaping (String?) -> Void) {
+        addCallCount += 1
+        if deferAddPlanned {
+            queuedAddCompletions.append { [weak self] in
+                if let err = self?.nextAddError {
+                    completion(err)
+                    return
+                }
+                self?.pending[item.identifier] = item
+                completion(nil)
+            }
+            return
+        }
         if let err = nextAddError {
             completion(err)
             return
@@ -348,17 +363,50 @@ runSuite("Pre-wake completion, post-wake .daily restoration, and Law 1 delayed-c
         "at 08:30 after 07:00 wake time, 1-slot infinite .daily trigger is restored"
     )
 
-    // Law 1 P1 race proof: delayed fetchPendingIdentifiers callback in flight across turnRoutineOff() MUST NOT rearm notifications
+    // Law 1 generation-fence proof #1 (STORE REMAINS ENABLED!):
+    // Removing `generation == opGen` MUST fail this test even though `store.load() != nil` remains true throughout.
+    let baselineAdds = fakeCenter.addCallCount
     fakeCenter.deferFetchPending = true
-    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar)
-    check(fakeCenter.queuedFetchCallbacks.count == 1, "sync pending lookup is held in flight")
-    viewModel.turnRoutineOff()
-    // Drain both the stale sync lookup and cancel's sweep lookup
-    let callbacks = fakeCenter.queuedFetchCallbacks
-    fakeCenter.queuedFetchCallbacks.removeAll()
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar) // opGen A (paused)
+    check(fakeCenter.queuedFetchCallbacks.count == 1, "opGen A pending lookup held in flight while store is enabled")
+    let staleOpACallback = fakeCenter.queuedFetchCallbacks.removeFirst()
     fakeCenter.deferFetchPending = false
-    for cb in callbacks { cb([]) }
-    check(store.load() == nil && fakeCenter.pending.isEmpty, "stale async sync callback never rearms notifications after turnRoutineOff()")
+    let updatedRoutine = try Routine.of(hour: 8, minute: 15, rawSteps: [("today-list", "")])
+    store.save(updatedRoutine)
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar) // opGen B completes (1 add)
+    check(fakeCenter.addCallCount == baselineAdds + 1, "opGen B performed exactly 1 addPlanned")
+    staleOpACallback([]) // Resume stale opGen A while store.load() != nil!
+    check(
+        fakeCenter.addCallCount == baselineAdds + 1
+            && fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.hour == 8,
+        "stale opGen A is rejected by generation fence even with enabled store (0 extra addPlanned calls)"
+    )
+
+    // Law 1 P1 pre-insertion / XPC-in-flight race proof #2:
+    // Sync passes generation check and submits addPlanned, pausing IMMEDIATELY before insertion (`deferAddPlanned = true`);
+    // user then taps turnRoutineOff() (clearing store + running cancel sweep); finally the in-flight XPC insertion lands ->
+    // coordinator's post-insertion completion fence MUST immediately remove the obsolete insertion!
+    fakeCenter.deferAddPlanned = true
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar)
+    check(fakeCenter.queuedAddCompletions.count == 1, "addPlanned paused mid-flight after passing pre-add check")
+    viewModel.turnRoutineOff()
+    check(store.load() == nil && fakeCenter.pending.isEmpty, "turnRoutineOff cleared store and ran cancel before XPC add landed")
+    let inFlightAdds = fakeCenter.queuedAddCompletions
+    fakeCenter.queuedAddCompletions.removeAll()
+    fakeCenter.deferAddPlanned = false
+    for finishAdd in inFlightAdds { finishAdd() }
+    check(fakeCenter.pending.isEmpty, "post-insertion generation fence immediately removes obsolete XPC add after opt-out")
+
+    // Law 1 cancel-sweep generation proof #3: a delayed cancel sweep MUST NOT delete notifications added by a newer sync
+    fakeCenter.deferFetchPending = true
+    coordinator.cancel(client: fakeCenter, now: sameDay0830, calendar: utcCalendar)
+    let delayedCancelSweep = fakeCenter.queuedFetchCallbacks.removeFirst()
+    fakeCenter.deferFetchPending = false
+    store.save(routine)
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar)
+    check(fakeCenter.pending.count == 1, "newer sync re-enabled .daily reminder")
+    delayedCancelSweep(["net.focusbro.app.focuslock.morning.daily"])
+    check(fakeCenter.pending.count == 1, "stale cancel sweep does not delete reminder from newer sync generation")
 
     // Law 1 64-notification budget & error flag proof: 62 existing check-ins leave only 2 slots for a 4-slot pre-wake skip
     store.save(routine)

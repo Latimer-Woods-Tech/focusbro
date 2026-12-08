@@ -660,22 +660,15 @@ public protocol RoutineNotificationCenterClient: AnyObject {
 }
 
 /// Generation-serialized notification scheduler engine.
-/// Every `sync` or `cancel` advances `generation` synchronously so an in-flight async settings/pending callback
-/// from an earlier `sync` can never re-add notifications after `turnRoutineOff()`, `skipThisMorning()`, or sign-out.
+/// Holds `NSRecursiveLock` across generation checks and notification submission/removal AND scrubs any post-insertion
+/// XPC completion whose generation was superseded, eliminating TOCTOU races between background callbacks and opt-out.
 public final class RoutineNotificationCoordinator {
 
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var generation: UInt64 = 0
     public private(set) var lastSchedulingFailed: Bool = false
 
     public init() {}
-
-    private func advanceGeneration() -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        generation &+= 1
-        return generation
-    }
 
     public func currentGeneration() -> UInt64 {
         lock.lock()
@@ -694,15 +687,25 @@ public final class RoutineNotificationCoordinator {
         now: Date = Date(),
         calendar: Calendar = .current
     ) {
-        _ = advanceGeneration()
-        setLastFailed(false)
+        let cancelGen: UInt64
+        lock.lock()
+        generation &+= 1
+        cancelGen = generation
+        lastSchedulingFailed = false
         let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
         client.removePending(identifiers: windowIds)
         client.removeDelivered(identifiers: windowIds)
-        client.fetchPendingIdentifiers { pendingIds in
+        lock.unlock()
+
+        client.fetchPendingIdentifiers { [weak self] pendingIds in
+            guard let self = self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.generation == cancelGen else { return }
             let stale = pendingIds.filter { RoutineNotificationPlan.isRoutineIdentifier($0) }
             if !stale.isEmpty {
                 client.removePending(identifiers: stale)
+                client.removeDelivered(identifiers: stale)
             }
         }
     }
@@ -715,14 +718,22 @@ public final class RoutineNotificationCoordinator {
         hasTimeSensitiveEntitlement: Bool = true,
         onCompletion: ((Bool) -> Void)? = nil
     ) {
-        let opGen = advanceGeneration()
+        let opGen: UInt64
+        let hasRoutine: Bool
+        lock.lock()
+        generation &+= 1
+        opGen = generation
         let snapshotNow = now()
         let windowIds = RoutineNotificationPlan.windowIdentifiers(now: snapshotNow, calendar: calendar)
         client.removePending(identifiers: windowIds)
         client.removeDelivered(identifiers: windowIds)
+        hasRoutine = store.load() != nil
+        if !hasRoutine {
+            lastSchedulingFailed = false
+        }
+        lock.unlock()
 
-        guard store.load() != nil else {
-            setLastFailed(false)
+        guard hasRoutine else {
             onCompletion?(true)
             return
         }
@@ -781,10 +792,18 @@ public final class RoutineNotificationCoordinator {
         onCompletion: ((Bool) -> Void)?
     ) {
         client.fetchPendingIdentifiers { [weak self] pendingIds in
-            guard let self = self, self.currentGeneration() == opGen, store.load() != nil else {
+            guard let self = self else {
                 onCompletion?(true)
                 return
             }
+
+            self.lock.lock()
+            guard self.generation == opGen, store.load() != nil else {
+                self.lock.unlock()
+                onCompletion?(true)
+                return
+            }
+
             let freshNow = now()
             let freshWindowIds = RoutineNotificationPlan.windowIdentifiers(now: freshNow, calendar: calendar)
             let staleRoutine = pendingIds.filter { RoutineNotificationPlan.isRoutineIdentifier($0) }
@@ -796,7 +815,8 @@ public final class RoutineNotificationCoordinator {
                 calendar: calendar
             )
             guard !freshPlan.isEmpty else {
-                self.setLastFailed(false)
+                self.lastSchedulingFailed = false
+                self.lock.unlock()
                 onCompletion?(true)
                 return
             }
@@ -805,21 +825,33 @@ public final class RoutineNotificationCoordinator {
             let availableSlots = max(0, RoutineNotificationPlan.iosPendingLimit - nonRoutineCount)
             let budgetedPlan = Array(freshPlan.prefix(availableSlots))
 
-            let stateLock = NSLock()
             var anyFailed = budgetedPlan.count < freshPlan.count
             var remaining = budgetedPlan.count
             if remaining == 0 {
-                self.setLastFailed(anyFailed)
+                self.lastSchedulingFailed = anyFailed
+                self.lock.unlock()
                 onCompletion?(!anyFailed)
                 return
             }
 
+            let stateLock = NSLock()
             for item in budgetedPlan {
-                guard self.currentGeneration() == opGen, store.load() != nil else {
+                guard self.generation == opGen, store.load() != nil else {
+                    self.lock.unlock()
                     onCompletion?(true)
                     return
                 }
                 client.addPlanned(item, useTimeSensitive: useTimeSensitive) { [weak self] errMsg in
+                    if let self = self {
+                        self.lock.lock()
+                        if self.generation != opGen || store.load() == nil {
+                            // Superseded while XPC add was in flight: scrub the inserted notification immediately.
+                            client.removePending(identifiers: [item.identifier])
+                            client.removeDelivered(identifiers: [item.identifier])
+                        }
+                        self.lock.unlock()
+                    }
+
                     stateLock.lock()
                     if errMsg != nil {
                         anyFailed = true
@@ -830,13 +862,18 @@ public final class RoutineNotificationCoordinator {
                     stateLock.unlock()
 
                     if done {
-                        if let self = self, self.currentGeneration() == opGen {
-                            self.setLastFailed(failed)
+                        if let self = self {
+                            self.lock.lock()
+                            if self.generation == opGen {
+                                self.lastSchedulingFailed = failed
+                            }
+                            self.lock.unlock()
                         }
                         onCompletion?(!failed)
                     }
                 }
             }
+            self.lock.unlock()
         }
     }
 }
