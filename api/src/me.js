@@ -2132,7 +2132,7 @@ function buildMePageScript() {
           timezone: tzGuess()
         })
       })
-        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b || {} }; }); })
         .then(function (res) {
           if (!res.ok) {
             if (res.b && res.b.needs_fresh_assent) {
@@ -2140,6 +2140,15 @@ function buildMePageScript() {
               _wasPrechecked = false;
               _precheckedPhoneNorm = null;
               _boundAgreePhoneNorm = null;
+              _freshUserAssent = false;
+            } else if (res.status >= 500 || (res.b && res.b.committed === true)) {
+              // The server may have already committed the grant before a 503 drain
+              // timeout or 5xx failure. Consume _freshUserAssent so a retry without
+              // re-checking #agree sends fresh_assent: false (succeeding if still
+              // granted, and failing closed with 409 if an intervening STOP arrived).
+              _wasPrechecked = true;
+              _precheckedPhoneNorm = submitNorm;
+              _boundAgreePhoneNorm = submitNorm;
               _freshUserAssent = false;
             }
             var e = el('consentErr'); e.textContent = (res.b && res.b.error) || 'Could not save that.'; show(e); return;
@@ -2151,7 +2160,13 @@ function buildMePageScript() {
           var m = el('consentMsg'); m.textContent = res.b.message || CONSENT_COPY.savedOk; show(m);
           if (res.b.needs_verification) show(el('verifyBox')); else hide(el('verifyBox'));
         })
-        .catch(function () { var e = el('consentErr'); e.textContent = 'Could not save that just now — try again.'; show(e); });
+        .catch(function () {
+          _wasPrechecked = true;
+          _precheckedPhoneNorm = submitNorm;
+          _boundAgreePhoneNorm = submitNorm;
+          _freshUserAssent = false;
+          var e = el('consentErr'); e.textContent = 'Could not save that just now — try again.'; show(e);
+        });
     });
 
     function verifyCall(path, payload) {

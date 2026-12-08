@@ -341,6 +341,7 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
     const db = makeMigratedD1();
+    db.sqlite.exec(`INSERT INTO users (id, email, password_hash) VALUES ('u-otp', 'otp@example.com', 'h'), ('g999', 'g999@example.com', 'h'), ('g998', 'g998@example.com', 'h')`);
     const env = { ...TELNYX_BASE, DB: db, SMS_OUTBOUND_ENABLED: '0' };
     expect(await sendOtpSms(env, '+15557650001', 'FocusBro: Your code is 123456.', undefined, { scopeKey: 'u-otp', nowISO: DAYTIME })).toBe(true);
     expect(telnyxCalls(spy)).toHaveLength(1);
@@ -5441,5 +5442,303 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     );
     expect(delRes.status).toBe(200);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
+  });
+
+  it('P1: per-invocation deleteLockId isolates concurrent deleteAccount calls when one fails Stage 3, and Stage 3 refuses (503) if stalled past its 60s lock expiry or if an inflight_user row appears', async () => {
+    const secret = 's'.repeat(40);
+    const cHandlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { cHandlers['GET ' + p] = h; }, post: (p, h) => { cHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+    const delHandlers = {};
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async (_tok, _sec, envArg) => {
+          const u = await envArg.DB.prepare(`SELECT id FROM users WHERE id = 'u1'`).first();
+          return u ? { sub: 'u1' } : null;
+        },
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res) => res,
+        expiredSessionCookie: () => '',
+        scriptResponse: () => new Response(''),
+      },
+    );
+    const callDelete = (envArg) => delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      envArg,
+    );
+
+    // (a) Concurrent Deleter A and Deleter B:
+    // B finishes Stage 2 drain and pauses right before Stage 3 DB.batch;
+    // A enters Stage 3 DB.batch, hits a transient batch error, and cleans up A's lock row in catch!
+    // B's distinct deleteLockId MUST remain active so cron & grant stay blocked while B is paused, and B's Stage 3 succeeds cleanly!
+    seedCm(db, { id: 'ci_conc_del_ab', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyBPaused;
+    const bPaused = new Promise((r) => { notifyBPaused = r; });
+    let releaseB;
+    const bBarrier = new Promise((r) => { releaseB = r; });
+
+    const makeDelDb = (mode) => ({
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const isStage3 = stmts.some((st) => /DELETE FROM users\b/i.test(String((st && st._sql) || '')));
+        if (isStage3 && mode === 'B') {
+          notifyBPaused();
+          await bBarrier;
+        }
+        if (isStage3 && mode === 'A') {
+          throw new Error('deleter_a_transient_batch_fail');
+        }
+        return db.batch(stmts);
+      },
+    });
+
+    const delBPromise = callDelete({ DB: makeDelDb('B'), JWT_SECRET: secret });
+    await bPaused;
+
+    const delARes = await callDelete({ DB: makeDelDb('A'), JWT_SECRET: secret });
+    expect(delARes.status).toBe(500);
+
+    // B's lock MUST still be present in sms_send_counters!
+    expect(
+      db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = 'u1'`).get().n,
+    ).toBe(1);
+
+    // Concurrent cron tick & fresh grant while B is still paused before Stage 3 MUST be blocked (0 Telnyx calls, 409 on grant)!
+    const spyWhileBPaused = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyWhileBPaused);
+    const sCronDuringB = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sCronDuringB.sent).toBe(0);
+    expect(telnyxCalls(spyWhileBPaused)).toHaveLength(0);
+
+    const grantDuringB = await cHandlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        fresh_assent: true,
+        phone: '+15557650001',
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: secret });
+    expect(grantDuringB.status).toBe(409);
+
+    releaseB();
+    const delBRes = await delBPromise;
+    expect(delBRes.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'u1'`).get().n).toBe(0);
+
+    // (b) Single deleteAccount stalled past 60s lock expiry after Stage 2 drain refuses Stage 3 with 503 and one-way revokes contact_consent!
+    db.sqlite.exec(`
+      INSERT INTO users (id, email, password_hash, phone, phone_verified_at)
+        VALUES ('u1', 'u1@example.com', 'h', '+15557650001', '2026-07-06 00:00:00');
+      INSERT INTO contact_consent (id, user_id, channel, status, consent_text, consent_version, phone, timezone, granted_at)
+        VALUES ('cc_stall_60s', 'u1', 'text', 'granted', 'ok', '2026-12-08.1', '+15557650001', 'UTC', '2026-07-06T00:00:00.000Z');
+    `);
+    let simClockMs = Date.parse(DAYTIME);
+    const stallPastLockDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  // Simulate a 61-second Worker stall after drain returns and before Stage 3 executes!
+                  simClockMs += 61_000;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const stalledRes = await callDelete({ DB: stallPastLockDb, JWT_SECRET: secret, __smsClockMs: () => simClockMs });
+    expect(stalledRes.status).toBe(503);
+    expect(await stalledRes.json()).toMatchObject({ code: 'opt_out_drain_unavailable' });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(1);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = 'u1'`).get().n).toBe(0);
+
+    // (c) Direct isolation of Stage-3 SQLite atomic batch fence: even when Worker clock check passes (< 58s),
+    // if an active inflight_user marker exists when DB.batch executes in SQLite, the batch aborts with 503 and rolls back users deletion!
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    const fenceClockMs = Date.parse(DAYTIME);
+    const injectInflightAtBatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /DELETE FROM users\b/i.test(String((st && st._sql) || '')))) {
+          db.sqlite
+            .prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) VALUES ('inflight_user', 'u1', 'inflight:race-at-batch', 1, ?)`)
+            .run(new Date(fenceClockMs + 10_000).toISOString());
+        }
+        return db.batch(stmts);
+      },
+    };
+    const fenceAbortRes = await callDelete({ DB: injectInflightAtBatchDb, JWT_SECRET: secret, __smsClockMs: () => fenceClockMs });
+    expect(fenceAbortRes.status).toBe(503);
+    expect(await fenceAbortRes.json()).toMatchObject({ code: 'opt_out_drain_unavailable' });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM users WHERE id = 'u1'`).get().n).toBe(1);
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+  });
+
+  it('P1: sendOtpSms registers an atomic inflight_user marker guarded against deleting_user + users existence so deleteAccount drains in-flight OTPs and blocks new/post-delete OTP dispatches', async () => {
+    const secret = 's'.repeat(40);
+    const delHandlers = {};
+    registerAccountDeleteRoutes(
+      { get: (p, h) => { delHandlers['GET ' + p] = h; }, post: (p, h) => { delHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async (_tok, _sec, envArg) => {
+          const u = await envArg.DB.prepare(`SELECT id FROM users WHERE id = 'u1'`).first();
+          return u ? { sub: 'u1' } : null;
+        },
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        responseWithCookie: (res) => res,
+        expiredSessionCookie: () => '',
+        scriptResponse: () => new Response(''),
+      },
+    );
+    const callDelete = (envArg) => delHandlers['POST /api/account/delete'](
+      new Request('https://focusbro.net/api/account/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://focusbro.net' },
+        body: JSON.stringify({ confirm: 'DELETE' }),
+      }),
+      envArg,
+    );
+
+    // (a) OTP sendOtpSms commits 'inflight_user' and stalls before fetch -> concurrent POST /api/account/delete blocks until OTP fetch settles!
+    let notifyOtpLatched;
+    const otpLatched = new Promise((r) => { notifyOtpLatched = r; });
+    let releaseOtpLatch;
+    const otpLatchBarrier = new Promise((r) => { releaseOtpLatch = r; });
+
+    let notifyOtpFetchStarted;
+    const otpFetchStarted = new Promise((r) => { notifyOtpFetchStarted = r; });
+    let releaseOtpFetch;
+    const otpFetchBarrier = new Promise((r) => { releaseOtpFetch = r; });
+
+    const suspendOtpDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/INSERT INTO sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  notifyOtpLatched();
+                  await otpLatchBarrier;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const events = [];
+    const spyOtp = vi.fn(async (url) => {
+      if (String(url).includes('telnyx.com')) {
+        events.push('otp_fetch_started');
+        notifyOtpFetchStarted();
+        await otpFetchBarrier;
+        events.push('otp_fetch_finished');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyOtp);
+
+    const otpPromise = sendOtpSms(
+      { DB: suspendOtpDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '0' },
+      '+15557650777',
+      'FocusBro: Your code is 445566.',
+      undefined,
+      { scopeKey: 'u1', nowISO: DAYTIME },
+    );
+
+    await Promise.race([
+      otpLatched,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('sendOtpSms bypassed inflight_user latch')), 400)),
+    ]);
+
+    let delDone = false;
+    const delPromise = callDelete({ DB: db, JWT_SECRET: secret }).then((res) => {
+      delDone = true;
+      events.push('delete_returned');
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 45));
+    expect(delDone).toBe(false);
+
+    releaseOtpLatch();
+    await otpFetchStarted;
+    await new Promise((r) => setTimeout(r, 35));
+    expect(delDone).toBe(false);
+
+    releaseOtpFetch();
+    const [otpOk, delRes] = await Promise.all([otpPromise, delPromise]);
+    expect(otpOk).toBe(true);
+    expect(delRes.status).toBe(200);
+    expect(events).toEqual(['otp_fetch_started', 'otp_fetch_finished', 'delete_returned']);
+
+    // (b) After u1 is deleted (0 rows in users & 0 deleting_user rows), a late/stalled sendOtpSms for scopeKey='u1' makes ZERO Telnyx calls!
+    const spyAfterDel = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyAfterDel);
+    expect(
+      await sendOtpSms({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '0' }, '+15557650777', 'FocusBro: Your code is 998877.', undefined, { scopeKey: 'u1', nowISO: DAYTIME }),
+    ).toBe(false);
+    expect(telnyxCalls(spyAfterDel)).toHaveLength(0);
   });
 });

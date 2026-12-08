@@ -1202,5 +1202,76 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
         env.DB.sqlite.prepare(`SELECT status, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId),
       ).toEqual({ status: 'granted', quiet_start: 23 });
     });
+
+    it('consumes _freshUserAssent when POST /api/consent commits and returns 503 so an intervening STOP cannot be undone by retrying Save without re-checking #agree', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'grant-503-stop@example.invalid');
+      env.DB.sqlite
+        .prepare(`UPDATE users SET phone = '+15550008888', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`)
+        .run(member.userId);
+
+      const page = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+
+      // 1) User enters phone, checks #agree affirmatively, and clicks Save while D1 drain marker read is down -> grant commits in D1, response is 503!
+      const simMs = Date.now();
+      env.__smsClockMs = () => simMs;
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           VALUES ('inflight_user', ?, 'inflight:grant-503', 1, ?)`,
+        )
+        .run(member.userId, new Date(simMs + 10_000).toISOString());
+
+      const realDb = env.DB;
+      env.DB = {
+        prepare(sql) {
+          if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+            return { bind() { return { async first() { throw new Error('d1_grant_drain_down'); } }; } };
+          }
+          return realDb.prepare(sql);
+        },
+        batch: (stmts) => realDb.batch(stmts),
+      };
+
+      page.els.phone.value = '+15550008888';
+      page.els.phone.dispatch('input');
+      page.els.agree.checked = true;
+      page.els.agree.dispatch('change');
+      page.els.consentForm.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 380));
+      await flushAsync();
+
+      // Grant committed in D1, while UI showed 503 error
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('granted');
+      expect(page.els.consentErr.classList.contains('hidden')).toBe(false);
+
+      // 2) Restore healthy D1, clear inflight marker, and simulate user texting STOP (revoking consent in D1)!
+      env.DB = realDb;
+      realDb.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+      realDb.sqlite
+        .prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = datetime('now') WHERE user_id = ? AND channel = 'text'`)
+        .run(member.userId);
+
+      // 3) User retries clicking Save in the SAME tab WITHOUT touching #agree:
+      // MUST send fresh_assent: false -> server returns 409 needs_fresh_assent -> #agree unchecks and D1 stays 'revoked'!
+      page.els.consentForm.dispatch('submit');
+      await flushAsync();
+
+      const postCalls = page.fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/consent');
+      expect(postCalls).toHaveLength(2);
+      expect(JSON.parse(postCalls[0].body).fresh_assent).toBe(true);
+      expect(JSON.parse(postCalls[1].body).fresh_assent).toBe(false);
+      expect(page.els.agree.checked).toBe(false);
+      expect(
+        realDb.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(member.userId).status,
+      ).toBe('revoked');
+    });
   });
 });

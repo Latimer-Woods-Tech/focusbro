@@ -29,7 +29,7 @@
 
 import { pageShellStyle, pageNav } from './page-shell.js';
 import { returnNudgeKey } from './checkins-cron.js';
-import { hashSmsScopeKey, drainInFlightSmsDispatches, isOptOutDrainUnavailableError, resolveSmsDispatchClock } from './sms-gate.js';
+import { hashSmsScopeKey, drainInFlightSmsDispatches, OptOutDrainUnavailableError, isOptOutDrainUnavailableError, resolveSmsDispatchClock } from './sms-gate.js';
 
 export const ACCOUNT_DELETE_CONFIRM_WORD = 'DELETE';
 export const ACCOUNT_DELETE_SUPPORT_EMAIL = 'support@focusbro.net';
@@ -195,21 +195,52 @@ export async function deleteAccount(env, userId) {
     unclearKeys: checkinIds,
   };
 
-  // Stage 1: Acquire an atomic 'deleting_user' lock in sms_send_counters before
-  // draining so zero concurrent consent grants (POST /api/consent or START) and
-  // zero new cron/reply SMS preLatches can succeed while in-flight sends settle
-  // or between Stage 2 finishing and Stage 3's deletion batch executing — without
-  // mutating contact_consent in a way that could ever overwrite a concurrent STOP.
+  // Stage 1: Acquire an invocation-scoped 'deleting_user' lock (unique bucket_date
+  // per deleteAccount call) in sms_send_counters before draining so:
+  //   - zero concurrent consent grants (POST /api/consent or START) and zero new
+  //     cron/reply/OTP SMS latches can succeed while in-flight sends settle or
+  //     between Stage 2 finishing and Stage 3's deletion batch executing;
+  //   - contact_consent is never mutated/restored in a way that could overwrite STOP;
+  //   - a failing concurrent deleteAccount invocation clears ONLY its own lock row,
+  //     never stripping another active deleter's fence.
   const clockMs = resolveSmsDispatchClock(env);
-  const lockUntilISO = new Date(clockMs() + 60_000).toISOString();
+  const deleteLockId = `lock:${randomToken()}`;
+  const lockUntilMs = clockMs() + 60_000;
+  const lockUntilISO = new Date(lockUntilMs).toISOString();
+  const oneWayRevokeConsent = async () => {
+    if (!tables.has('contact_consent')) return;
+    try {
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = COALESCE(revoked_at, datetime('now')),
+                revoke_source = CASE
+                  WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
+                  THEN 'phone_changed'
+                  ELSE 'account_delete'
+                END,
+                updated_at = datetime('now')
+          WHERE user_id = ? AND status = 'granted'`
+      ).bind(userId).run();
+    } catch { /* best-effort one-way stop */ }
+  };
+  const clearOwnDeleteLock = async () => {
+    if (!tables.has('sms_send_counters')) return;
+    try {
+      await env.DB.prepare(
+        `DELETE FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND bucket_date = ?`
+      ).bind(userId, deleteLockId).run();
+    } catch { /* best-effort lock cleanup */ }
+  };
+
   if (tables.has('sms_send_counters')) {
     await env.DB.prepare(
       `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-       VALUES ('deleting_user', ?, 'lock', 1, ?)
+       VALUES ('deleting_user', ?, ?, 1, ?)
        ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE SET
          segments = 1,
          updated_at = excluded.updated_at`
-    ).bind(userId, lockUntilISO).run();
+    ).bind(userId, deleteLockId, lockUntilISO).run();
   }
 
   // Stage 2: Drain any already-authorized in-flight Telnyx dispatches. On
@@ -220,39 +251,58 @@ export async function deleteAccount(env, userId) {
     try {
       await drainInFlightSmsDispatches(env, userId);
     } catch (drainErr) {
-      if (isOptOutDrainUnavailableError(drainErr) && tables.has('contact_consent')) {
-        try {
-          await env.DB.prepare(
-            `UPDATE contact_consent
-                SET status = 'revoked',
-                    revoked_at = COALESCE(revoked_at, datetime('now')),
-                    revoke_source = CASE
-                      WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = ''
-                      THEN 'phone_changed'
-                      ELSE 'account_delete'
-                    END,
-                    updated_at = datetime('now')
-              WHERE user_id = ? AND status = 'granted'`
-          ).bind(userId).run();
-        } catch { /* best-effort one-way stop */ }
+      if (isOptOutDrainUnavailableError(drainErr)) {
+        await oneWayRevokeConsent();
+      } else {
+        await clearOwnDeleteLock();
       }
       throw drainErr;
     }
   }
 
-  // Stage 3: Execute the full all-or-nothing account deletion batch (removing
-  // 'user', 'inflight_user', and 'deleting_user' rows in sms_send_counters in the
-  // exact same transaction that deletes users and contact_consent).
+  // Stage 3: Verify our invocation's lock has remaining budget and atomically
+  // assert inside the Stage 3 D1 batch transaction itself (via NOT NULL constraint
+  // on sms_send_counters.scope) that our own deleting_user lock is still unexpired
+  // and zero active inflight_user markers exist at execution time, before deleting
+  // 'user', 'inflight_user', and 'deleting_user' rows alongside users & consent.
+  const stage3NowMs = clockMs();
+  if (tables.has('sms_send_counters') && stage3NowMs >= lockUntilMs - 2_000) {
+    await oneWayRevokeConsent();
+    await clearOwnDeleteLock();
+    throw new OptOutDrainUnavailableError('Account deletion lock expired before final batch');
+  }
   const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
+  const stage3NowISO = new Date(stage3NowMs).toISOString();
+  const batchStatements = tables.has('sms_send_counters')
+    ? [
+        env.DB.prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           SELECT NULL, ?1, ?2, 1, ?3
+            WHERE NOT EXISTS (
+                    SELECT 1 FROM sms_send_counters
+                     WHERE scope = 'deleting_user'
+                       AND scope_key = ?1
+                       AND bucket_date = ?2
+                       AND updated_at > ?3
+                  )
+               OR EXISTS (
+                    SELECT 1 FROM sms_send_counters
+                     WHERE scope = 'inflight_user'
+                       AND scope_key = ?1
+                       AND updated_at > ?3
+                  )`
+        ).bind(userId, deleteLockId, stage3NowISO),
+        ...statements,
+      ]
+    : statements;
   try {
-    await env.DB.batch(statements);
+    await env.DB.batch(batchStatements);
   } catch (batchErr) {
-    if (tables.has('sms_send_counters')) {
-      try {
-        await env.DB.prepare(
-          `DELETE FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ?`
-        ).bind(userId).run();
-      } catch { /* best-effort lock cleanup */ }
+    const errMsg = String((batchErr && batchErr.message) || '');
+    await clearOwnDeleteLock();
+    if (/sms_send_counters\.scope/i.test(errMsg)) {
+      await oneWayRevokeConsent();
+      throw new OptOutDrainUnavailableError('Account deletion fence lost before final batch');
     }
     throw batchErr;
   }

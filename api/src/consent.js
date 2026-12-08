@@ -556,13 +556,24 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       || (opts && opts.scopeKey && String(opts.scopeKey).trim() !== trimmedTo ? String(opts.scopeKey).trim() : null);
 
     if (isOtp && consentUserId) {
-      const delLock = await env.DB.prepare(
-        `SELECT 1 AS locked FROM sms_send_counters WHERE scope = 'deleting_user' AND scope_key = ? AND updated_at > ? LIMIT 1`
-      ).bind(consentUserId, dispatchNowISO).first().catch(() => null);
-      if (delLock && delLock.locked) return false;
-    }
-
-    if (!isOtp && !(opts && opts.allowWhenOutboundOff === true)) {
+      dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
+      const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
+      dispatchNonce = `inflight:${crypto.randomUUID()}`;
+      const ins = await env.DB.prepare(
+        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+         SELECT 'inflight_user', u.id, ?, 1, ?
+           FROM users u
+          WHERE u.id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM sms_send_counters dlk
+               WHERE dlk.scope = 'deleting_user'
+                 AND dlk.scope_key = u.id
+                 AND dlk.updated_at > ?
+            )
+          LIMIT 1`
+      ).bind(dispatchNonce, dispatchUntilISO, consentUserId, dispatchNowISO).run();
+      if (!(ins && ins.meta && ins.meta.changes > 0)) return false;
+    } else if (!isOtp && !(opts && opts.allowWhenOutboundOff === true)) {
       dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
       const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
       dispatchNonce = `inflight:${crypto.randomUUID()}`;
@@ -946,7 +957,7 @@ export function registerConsentRoutes(router, ctx) {
       }, 200);
     } catch (err) {
       if (isOptOutDrainUnavailableError(err)) {
-        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', committed: true }, 503);
       }
       console.error('[consent] grant error:', err && err.message);
       return jsonResponse({ error: 'Could not save that just now — try again in a moment.' }, 500);
@@ -1530,7 +1541,7 @@ export function registerConsentRoutes(router, ctx) {
       return jsonResponse({ ok: true, ceiling, ...proCeilingView(ceiling, pro) }, 200);
     } catch (err) {
       if (isOptOutDrainUnavailableError(err)) {
-        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', committed: true }, 503);
       }
       console.error('[escalation] set error:', err && err.message);
       return jsonResponse({ error: 'Could not save that just now — try again.' }, 500);
