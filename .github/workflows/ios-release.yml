@@ -101,6 +101,16 @@ jobs:
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build | tail -40
 
+      - name: Executable Swift unit tests (RoutineStore, RoutineNotificationPlan, RoutineViewModel, FocusLockBridge, Info.plist)
+        working-directory: mobile/ios/App
+        run: |
+          xcrun swiftc \
+            App/RoutineStore.swift \
+            App/FocusLockBridge.swift \
+            Tests/FocusLockSwiftTests/main.swift \
+            -o "$RUNNER_TEMP/FocusLockSwiftTests"
+          "$RUNNER_TEMP/FocusLockSwiftTests"
+
   signed:
     name: Archive (automatic signing) and optional TestFlight upload
     needs: unsigned
@@ -112,6 +122,7 @@ jobs:
       id-token: write   # WIF → GCP Secret Manager
     env:
       ASC_SECRET_VERSION: '1'   # the plan's isolated v1; never latest
+      APPLE_TEAM_ID: '22W56AM87W'   # the Apple Developer team identifier (public, not a secret); archive and export need it, automatic signing has no project team
     defaults:
       run:
         shell: bash -euo pipefail {0}
@@ -206,12 +217,13 @@ jobs:
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" \
             -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             MARKETING_VERSION="$MARKETING_VERSION_VALUE" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER_VALUE" \
             archive | tail -30
           if [ "$UPLOAD" = "true" ]; then
             /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" \
-              -c "Add :destination string upload" -c "Add :signingStyle string automatic" \
+              -c "Add :destination string upload" -c "Add :signingStyle string automatic" -c "Add :teamID string $APPLE_TEAM_ID" \
               "$RUNNER_TEMP/ExportOptions.plist"
             xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/FocusBro.xcarchive" \
               -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
