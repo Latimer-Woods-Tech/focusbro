@@ -68,13 +68,15 @@ describe('iOS APP-LOCK1 Mechanism A — entitlements, privacy manifest, and Info
 });
 
 describe('iOS APP-LOCK1 Mechanism A — RoutineStore.swift bounds & device-only storage', () => {
-  it('enforces Android Routine.java bounds, dedicated suite UserDefaults, backup exclusion, YYYY-MM-DD rollover, and full wipe on disable', () => {
+  it('enforces Android Routine.java bounds, synchronous file-backed backup exclusion (no async UserDefaults race), YYYY-MM-DD rollover, and full wipe on disable', () => {
     const src = readIosFile('RoutineStore.swift');
-    // Dedicated suite isolated from standard UserDefaults and never synced to iCloud
+    // Dedicated file-backed store in Application Support with fail-closed synchronous backup exclusion (no UserDefaults plist race, no iCloud KVS)
     expect(src).toContain('net.focusbro.app.focuslock');
-    expect(src).toContain('UserDefaults(suiteName:');
+    expect(src).toContain('class FileBackedRoutineKv');
+    expect(src).not.toContain('UserDefaults(suiteName:');
     expect(src).not.toContain('NSUbiquitousKeyValueStore');
     expect(src).toContain('isExcludedFromBackup = true');
+    expect(src).toContain('verified.isExcludedFromBackup == true');
 
     // Exact bounds parity with Android Routine.java
     expect(src).toMatch(/maxSteps\s*=\s*3/);

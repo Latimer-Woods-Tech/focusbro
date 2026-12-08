@@ -102,71 +102,116 @@ public protocol RoutineKeyValueStore: AnyObject {
     func clear()
 }
 
-/// Device-only `UserDefaults` backing store isolated in dedicated suite `"net.focusbro.app.focuslock"`.
-/// Never uses iCloud KVS, and marks the backing preferences plist excluded from iCloud/iTunes backups.
-public final class UserDefaultsRoutineKv: RoutineKeyValueStore {
+/// Device-only file-backed store isolated in `Application Support/net.focusbro.app.focuslock/routine.plist`.
+///
+/// Avoids `UserDefaults` (`cfprefsd` writes asynchronously and enters iCloud/iTunes backups by default).
+/// Creates its dedicated `0700` directory synchronously, marks and verifies `isExcludedFromBackup = true`
+/// on the directory BEFORE writing any bytes, writes `routine.plist` atomically (`0600`), marks and verifies
+/// `isExcludedFromBackup = true` on the file, and fails closed (deleting file + directory) if exclusion fails.
+public final class FileBackedRoutineKv: RoutineKeyValueStore {
 
     public static let suiteName = "net.focusbro.app.focuslock"
+    public static let fileName = "routine.plist"
 
-    private static let knownKeys = [
-        "v", "hh", "mm", "n",
-        "k0", "l0", "k1", "l1", "k2", "l2",
-        "d0", "d1", "d2",
-        "day", "skip"
-    ]
+    public let directoryURL: URL
+    public let fileURL: URL
+    private let lock = NSLock()
 
-    private let defaults: UserDefaults
-
-    public init(suiteName: String = UserDefaultsRoutineKv.suiteName) {
-        self.defaults = UserDefaults(suiteName: suiteName) ?? .standard
-        Self.excludeSuitePlistFromBackup(suiteName: suiteName)
+    public init(baseDirectory: URL? = nil, purgeLegacyUserDefaultsSuite: Bool = true) {
+        let root: URL
+        if let baseDirectory = baseDirectory {
+            root = baseDirectory
+        } else if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            root = appSupport
+        } else {
+            root = FileManager.default.temporaryDirectory
+        }
+        self.directoryURL = root.appendingPathComponent(Self.suiteName, isDirectory: true)
+        self.fileURL = self.directoryURL.appendingPathComponent(Self.fileName, isDirectory: false)
+        if purgeLegacyUserDefaultsSuite {
+            UserDefaults.standard.removePersistentDomain(forName: Self.suiteName)
+        }
     }
 
     public func get(_ key: String) -> String? {
-        return defaults.string(forKey: key)
+        lock.lock()
+        defer { lock.unlock() }
+        return readDictionaryLocked()[key]
     }
 
     public func putAll(_ values: [String: String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        var current = readDictionaryLocked()
         for (key, value) in values {
-            defaults.set(value, forKey: key)
+            current[key] = value
         }
-        Self.excludeSuitePlistFromBackup(suiteName: Self.suiteName)
+        writeDictionaryFailClosedLocked(current)
     }
 
     public func clear() {
-        for key in Self.knownKeys {
-            defaults.removeObject(forKey: key)
-        }
-        defaults.removePersistentDomain(forName: Self.suiteName)
-        Self.excludeSuitePlistFromBackup(suiteName: Self.suiteName)
+        lock.lock()
+        defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: fileURL)
+        try? FileManager.default.removeItem(at: directoryURL)
     }
 
-    private static func excludeSuitePlistFromBackup(suiteName: String) {
-        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
-            return
+    private func readDictionaryLocked() -> [String: String] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = raw as? [String: String] else {
+            return [:]
         }
-        let preferencesDir = libraryURL.appendingPathComponent("Preferences", isDirectory: true)
-        var plistURL = preferencesDir.appendingPathComponent("\(suiteName).plist", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: plistURL.path) else {
-            return
+        return dict
+    }
+
+    private func writeDictionaryFailClosedLocked(_ dict: [String: String]) {
+        do {
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try Self.enforceExcludedFromBackup(at: directoryURL)
+
+            let encoded = try PropertyListSerialization.data(
+                fromPropertyList: dict,
+                format: .binary,
+                options: 0
+            )
+            try encoded.write(to: fileURL, options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            try Self.enforceExcludedFromBackup(at: fileURL)
+        } catch {
+            // Fail closed: never leave un-excluded routine data on disk if backup exclusion or write fails.
+            try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.removeItem(at: directoryURL)
         }
-        var resourceValues = URLResourceValues()
-        resourceValues.isExcludedFromBackup = true
-        try? plistURL.setResourceValues(resourceValues)
+    }
+
+    private static func enforceExcludedFromBackup(at url: URL) throws {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutableURL.setResourceValues(values)
+        let verified = try mutableURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        guard verified.isExcludedFromBackup == true else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 }
 
 /// Single device-only copy of the routine and today's completion (iOS parity with Android `RoutineStore.java`).
 /// Completion is retained for TODAY ONLY (`yyyy-MM-dd`); any earlier or later stored date is dropped on read/write.
-/// `"Turn routine off"` (`disable()`) wipes every stored key.
+/// `"Turn routine off"` (`disable()`) wipes every stored key and deletes the backing file.
 public final class RoutineStore {
 
-    public static let suiteName = UserDefaultsRoutineKv.suiteName
+    public static let suiteName = FileBackedRoutineKv.suiteName
     static let version = "1"
 
     private let kv: RoutineKeyValueStore
 
-    public init(kv: RoutineKeyValueStore = UserDefaultsRoutineKv()) {
+    public init(kv: RoutineKeyValueStore = FileBackedRoutineKv()) {
         self.kv = kv
     }
 

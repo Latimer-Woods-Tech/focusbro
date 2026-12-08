@@ -135,6 +135,42 @@ runSuite("RoutineStore today-only rollover and full wipe on disable") {
     check(kv.map.isEmpty, "backing kv map is completely empty after disable")
 }
 
+// 2b. Real on-disk FileBackedRoutineKv synchronous write + backup-exclusion read-back + wipe on disable
+runSuite("FileBackedRoutineKv enforces synchronous isExcludedFromBackup=true on first save and deletes file on disable") {
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("focuslock-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+
+    let fileKv = FileBackedRoutineKv(baseDirectory: tempBase, purgeLegacyUserDefaultsSuite: false)
+    let store = RoutineStore(kv: fileKv)
+    let routine = try Routine.of(
+        hour: 6,
+        minute: 45,
+        rawSteps: [("today-list", ""), ("manual", "Drink water")]
+    )
+
+    // First save on a brand-new directory must synchronously create and exclude BOTH directory and file from backups
+    store.save(routine)
+    check(FileManager.default.fileExists(atPath: fileKv.directoryURL.path), "backing directory exists on first save")
+    check(FileManager.default.fileExists(atPath: fileKv.fileURL.path), "backing plist file exists synchronously on first save")
+
+    let dirValues = try fileKv.directoryURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    let fileValues = try fileKv.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    check(dirValues.isExcludedFromBackup == true, "directory isExcludedFromBackup verified true on first save")
+    check(fileValues.isExcludedFromBackup == true, "routine.plist isExcludedFromBackup verified true on first save")
+
+    // Re-opening from disk reads back the exact routine and completion state
+    store.ticked(today: "2026-12-08")
+    let reopened = RoutineStore(kv: FileBackedRoutineKv(baseDirectory: tempBase, purgeLegacyUserDefaultsSuite: false))
+    check(reopened.load() == routine, "reopened store loads saved routine from disk")
+    check(reopened.doneToday(today: "2026-12-08") == [true, false], "reopened store preserves today's tick")
+
+    // disable() deletes the backing file and directory completely from disk
+    reopened.disable()
+    check(!FileManager.default.fileExists(atPath: fileKv.fileURL.path), "routine.plist deleted from disk on disable")
+    check(!FileManager.default.fileExists(atPath: fileKv.directoryURL.path), "backing directory deleted from disk on disable")
+}
+
 // 3. Early skip before wake time cancels today's pending background notification while keeping tomorrow..N armed
 runSuite("Early skip at 06:00 cancels today's 07:00 pending background notification") {
     let kv = InMemoryKv()
