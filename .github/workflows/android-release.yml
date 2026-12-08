@@ -93,11 +93,11 @@ jobs:
         working-directory: mobile
         run: npx cap sync android
 
-      - name: Compile unsigned debug build
+      - name: Compile unsigned debug build and run JVM unit tests
         working-directory: mobile/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug testDebugUnitTest --no-daemon
 
   signed:
     # Release path only: workflow_dispatch on refs/heads/main (G1587). Never a tag push or pull_request.
