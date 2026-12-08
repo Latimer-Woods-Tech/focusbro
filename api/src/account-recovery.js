@@ -88,53 +88,26 @@ export async function createAuthActionToken(env, userId, purpose, ttlSeconds) {
   return token;
 }
 
-function sendGridPayload(from, to, subject, text) {
-  return {
-    personalizations: [{ to: [{ email: to }] }],
-    from: { email: from, name: 'FocusBro' },
-    subject,
-    content: [{ type: 'text/plain', value: text }],
-  };
-}
-
 async function sendTransactionalEmail(env, to, subject, text, fetchImpl) {
-  if (!env.AUTH_EMAIL_FROM) {
+  if (!env.AUTH_EMAIL_FROM || !env.RESEND_API_KEY) {
     return { delivered: false, reason: 'not_configured' };
   }
 
-  if (env.SENDGRID_API_KEY) {
-    const response = await fetchImpl('https://api.sendgrid.com/v3/mail/send', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.SENDGRID_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(sendGridPayload(env.AUTH_EMAIL_FROM, to, subject, text)),
-    });
-    return response.ok
-      ? { delivered: true, provider: 'sendgrid' }
-      : { delivered: false, reason: `sendgrid_${response.status}` };
-  }
-
-  if (env.RESEND_API_KEY) {
-    const from = env.AUTH_EMAIL_FROM.includes('<')
-      ? env.AUTH_EMAIL_FROM
-      : `FocusBro <${env.AUTH_EMAIL_FROM}>`;
-    const response = await fetchImpl('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-        'User-Agent': 'FocusBro-Worker/1.0',
-      },
-      body: JSON.stringify({ from, to: [to], subject, text }),
-    });
-    return response.ok
-      ? { delivered: true, provider: 'resend' }
-      : { delivered: false, reason: `resend_${response.status}` };
-  }
-
-  return { delivered: false, reason: 'not_configured' };
+  const from = env.AUTH_EMAIL_FROM.includes('<')
+    ? env.AUTH_EMAIL_FROM
+    : `FocusBro <${env.AUTH_EMAIL_FROM}>`;
+  const response = await fetchImpl('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'FocusBro-Worker/1.0',
+    },
+    body: JSON.stringify({ from, to: [to], subject, text }),
+  });
+  return response.ok
+    ? { delivered: true, provider: 'resend' }
+    : { delivered: false, reason: `resend_${response.status}` };
 }
 
 export async function sendPasswordResetEmail(env, email, token, fetchImpl = fetch) {

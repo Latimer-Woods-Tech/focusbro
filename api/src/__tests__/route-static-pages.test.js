@@ -49,9 +49,9 @@ suite('static pages and redirects', () => {
     expect(text).toContain('Sitemap: https://focusbro.net/sitemap');
   });
 
-  it('/api/gallery answers JSON, empty and honest when no images exist', async () => {
+  it('/api/gallery is retired (410 Gone) with zero third-party fan-out', async () => {
     const res = await get('/api/gallery');
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ success: true, data: { images: [] } });
+    expect(res.status).toBe(410);
+    expect(await res.json()).toEqual({ error: 'Gone' });
   });
 });
