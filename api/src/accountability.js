@@ -1326,6 +1326,55 @@ export function computeStreakAfter(prev, outcome, today) {
 // Every string below is an ally. Warm, gender-neutral, no shame, no "AI",
 // no clinical claim. Persona shifts the energy (calm vs. hype), never the care.
 
+const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
+  /\bcan'?t go on\b/,
+  /\bcannot go on\b/,
+  /\bwant to die\b/,
+  /\bwanna die\b/,
+  /\bdon'?t want to (?:live|be alive|be here)\b/,
+  /\bdo not want to (?:live|be alive|be here)\b/,
+  /\bend my life\b/,
+  /\bend it all\b/,
+  /\bkill myself\b/,
+  /\bhurt myself\b/,
+  /\bharm myself\b/,
+  /\bself\s?harm(?:ing)?\b/,
+  /\bsuicid(?:e|al)\b/,
+  /\bno reason to live\b/,
+  /\bbetter off dead\b/,
+  /\btake my own life\b/,
+]);
+
+const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
+
+/**
+ * High-precision, pure detector for commitment titles that signal acute
+ * hopelessness or self-harm (#461). Normalizes casing, curly/straight
+ * apostrophes, hyphens, and whitespace; never matches ordinary tasks or
+ * benign idioms ("call the dentist", "kill two birds", "dead tired", "deadline").
+ * @param {unknown} title
+ * @returns {boolean}
+ */
+export function isDistressSignalingWord(title) {
+  if (typeof title !== 'string') return false;
+  const norm = title
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u02bc`]/g, "'")
+    .replace(/[^a-z0-9']+/g, ' ')
+    .trim();
+  if (!norm) return false;
+  return DISTRESS_SIGNAL_PATTERNS.some((pat) => pat.test(norm));
+}
+
+/**
+ * Calm, non-clinical US crisis resource copy shown alongside a neutral save
+ * confirmation when a commitment word matches `isDistressSignalingWord` (#461).
+ * @returns {string}
+ */
+export function distressSupportCopy() {
+  return 'If things feel heavy right now, you are not alone. You can call or text 988 any time.';
+}
+
 /** The nudge sent at check-in time: "you said, I'm here, let's go." */
 /**
  * Pick a stable, non-negative index in [0, n) from an optional `seed`.
@@ -1369,6 +1418,7 @@ function seedIndex(seed, n) {
  * @returns {string}
  */
 export function checkinPromptCopy({ title, persona, seed } = {}) {
+  if (isDistressSignalingWord(title)) return NEUTRAL_CHECKIN_PROMPT;
   const what = (title || 'the thing').toString();
   const doWhat = `${startsWithVerbish(what) ? '' : 'do '}${what}`;
   if (pickPersona(persona) === 'hype') {
@@ -1426,6 +1476,7 @@ export function checkinReplyHint(persona) {
  * @returns {string}
  */
 export function escalationCopy({ title, persona, seed } = {}) {
+  if (isDistressSignalingWord(title)) return NEUTRAL_CHECKIN_PROMPT;
   const what = (title || 'the thing').toString();
   if (pickPersona(persona) === 'hype') {
     // Every hype variant carries a hype marker (🔥 / Yo) and offers both a tiny
@@ -3242,6 +3293,7 @@ export function accountabilityCopySurface() {
   for (const persona of personas) {
     // The outbound nudges + hints — what actually reaches the phone.
     add(checkinPromptCopy({ title, persona }));
+    add(checkinPromptCopy({ title: 'end it all', persona }));
     add(checkinReplyHint(persona));
     // Sweep EVERY escalation variant (8 seeds > 4 variants covers wraparound),
     // so a shame word edited into any rotated line fails the build, not just
@@ -3300,6 +3352,7 @@ export function accountabilityCopySurface() {
   add(personalBestCopy({ streak: { current_streak: 5, longest_streak: 5 } }));
   add(milestoneCopy({ streak: { current_streak: 7 } }));
   add(inAppWhenExamplesText());
+  add(distressSupportCopy());
   return out;
 }
 
@@ -3773,6 +3826,8 @@ export function registerAccountabilityRoutes(router, ctx) {
         },
       });
 
+      const distress = isDistressSignalingWord(v.title);
+      const supportNote = distress ? distressSupportCopy() : undefined;
       return jsonResponse({
         commitment: {
           id, title: v.title, details: v.details, start_at: v.startAt, checkin_at: v.checkinAt,
@@ -3780,7 +3835,8 @@ export function registerAccountabilityRoutes(router, ctx) {
           recurrence: v.recurrence, local_time: v.localTime || null, status: 'active',
         },
         checkin_id: checkinId,
-        message: checkinPromptCopy({ title: v.title, persona: v.persona }),
+        message: distress ? `Saved. ${supportNote}` : checkinPromptCopy({ title: v.title, persona: v.persona }),
+        ...(distress ? { support_note: supportNote, distress_support: true } : {}),
       }, 201);
     } catch (err) {
       console.error('[accountability] create error:', err && err.message);
@@ -4901,17 +4957,22 @@ export function registerAccountabilityRoutes(router, ctx) {
         }
       }
 
+      const distress = isDistressSignalingWord(v.title);
+      const supportNote = distress ? distressSupportCopy() : undefined;
       const response = {
         commitment: {
           id, title: v.title, details: v.details, start_at: v.startAt, checkin_at: v.checkinAt,
           channel: v.channel, persona: v.persona, timezone: v.timezone,
           recurrence: v.recurrence, local_time: v.localTime || null, status: commitment.status,
         },
-        message: editConfirmCopy({
-          persona,
-          scheduleChanged: built.scheduleChanged,
-          when: built.scheduleChanged && commitment.status === 'active' ? v.checkinAt : null,
-        }),
+        message: distress
+          ? `Saved. ${supportNote}`
+          : editConfirmCopy({
+              persona,
+              scheduleChanged: built.scheduleChanged,
+              when: built.scheduleChanged && commitment.status === 'active' ? v.checkinAt : null,
+            }),
+        ...(distress ? { support_note: supportNote, distress_support: true } : {}),
       };
       return jsonResponse(response, 200);
     } catch (err) {

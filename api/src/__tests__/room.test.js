@@ -21,11 +21,15 @@ const CLINICAL = [...TREATMENT_CLAIM_PATTERNS, ADHD_WORD];
 const AI = /\bAI\b/;
 
 describe('presence copy — the cold-start law (a quiet room is warmth, never "alone")', () => {
-  it('frames a solo/quiet room warmly for count 0 and 1', () => {
+  it('frames a solo/quiet room warmly for count 0 and 1 without claiming others are focusing', () => {
     for (const c of [0, 1]) {
       const s = presenceLine(c);
       expect(s.toLowerCase()).not.toContain('alone');
       expect(s).toMatch(/quiet room/);
+      expect(s).toMatch(/Start your timer whenever you\u2019re ready/);
+      expect(s.toLowerCase()).not.toContain('others focus here');
+      expect(s.toLowerCase()).not.toContain('with others');
+      expect(s.toLowerCase()).not.toContain('start together');
     }
   });
 
@@ -43,11 +47,25 @@ describe('presence copy — the cold-start law (a quiet room is warmth, never "a
   });
 });
 
-describe('nextSprintLine — convergence nudge from UTC minutes', () => {
-  it('reports minutes to the next top-of-hour', () => {
-    expect(nextSprintLine('2026-07-14T10:48:00.000Z')).toMatch(/about 12 minutes/);
-    expect(nextSprintLine('2026-07-14T10:59:00.000Z')).toMatch(/about a minute/);
-    expect(nextSprintLine('2026-07-14T10:00:00.000Z')).toMatch(/about 60 minutes/);
+describe('nextSprintLine — honest top-of-the-hour (:00) clock schedule copy (#463)', () => {
+  it('reports minutes to the next top-of-hour (:00) schedule honestly', () => {
+    expect(nextSprintLine('2026-07-14T10:48:00.000Z')).toMatch(/on the hour \(:00\).*about 12 minutes/);
+    expect(nextSprintLine('2026-07-14T10:59:00.000Z')).toMatch(/on the hour \(:00\).*about a minute/);
+    expect(nextSprintLine('2026-07-14T10:00:00.000Z')).toMatch(/on the hour \(:00\).*about 60 minutes/);
+  });
+
+  it('never implies live people are waiting ("group", "start together", "with others") from a clock calculation', () => {
+    for (const iso of [
+      '2026-07-14T10:48:00.000Z',
+      '2026-07-14T10:59:00.000Z',
+      '2026-07-14T10:00:00.000Z',
+    ]) {
+      const s = nextSprintLine(iso).toLowerCase();
+      expect(s).not.toContain('start together');
+      expect(s).not.toContain('with others');
+      expect(s).not.toContain('group focus');
+      expect(s).not.toContain('others focus');
+    }
   });
 });
 
@@ -96,10 +114,13 @@ describe('POST /api/room/heartbeat + GET /api/room/count', () => {
     expect((await routes(makeDB(0)).beat({ client_id: 'x'.repeat(65) })).status).toBe(400);
   });
 
-  it('GET count returns the count + the warm solo line when quiet', async () => {
+  it('GET count returns the count + the warm solo line + honest clock schedule when quiet', async () => {
     const res = await routes(makeDB(1)).count();
     expect(res.status).toBe(200);
     expect(res.body.focusing).toBe(1);
     expect(res.body.line).toMatch(/quiet room/);
+    expect(res.body.line.toLowerCase()).not.toContain('others focus here');
+    expect(res.body.next_sprint_line).toMatch(/on the hour \(:00\)/);
+    expect(res.body.next_sprint_line.toLowerCase()).not.toContain('start together');
   });
 });
