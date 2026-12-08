@@ -217,6 +217,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].body).not.toContain('123-4567');
     expect(payloads[0].body).not.toContain('1(555)987-6543');
     expect(payloads[0].body).not.toContain('987-6543');
+    expect(payloads[0].body).toContain('usHyphen [REDACTED_PHONE] usParen1 [REDACTED_PHONE] paren [REDACTED_PHONE]');
     expect(payloads[0].body).not.toContain('(415) 555-0100');
     expect(payloads[0].body).not.toContain('555-0100');
     expect(payloads[0].body).not.toContain('+44 20 7946 0958');
