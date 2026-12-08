@@ -2489,7 +2489,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     };
     return (ANONYMOUS ? startGuest() : Promise.resolve(null))
       .then(function () {
-        var saved = [], unsaved = [], lastBody = null, firstErr = null;
+        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false;
         var chain = Promise.resolve();
         for (var i = 0; i < entries.length; i++) {
           (function (entry) {
@@ -2511,6 +2511,10 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
                   if (stepRes.ok) {
                     saved.push(entry.title);
                     lastBody = stepRes.b;
+                    if (!tickedEmitted) {
+                      tickedEmitted = true;
+                      notifyMorningRoutineTicked(saved, true);
+                    }
                   } else {
                     unsaved.push(entry.title);
                     if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
@@ -2527,6 +2531,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           return {
             allOk: unsaved.length === 0 && saved.length === entries.length && !firstErr,
             anySaved: saved.length > 0,
+            tickedEmitted: tickedEmitted,
             saved: saved,
             unsaved: unsaved,
             b: lastBody || {},
@@ -2541,7 +2546,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
             var slotNode = el(slotIds[s]);
             if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';
           }
-          notifyMorningRoutineTicked(res.saved, true);
+          if (!res.tickedEmitted) notifyMorningRoutineTicked(res.saved, true);
           loadStreak(); loadList(); loadKept(); loadConsent();
           if (payload.channel === 'push') ensurePush();
         }

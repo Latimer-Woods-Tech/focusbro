@@ -710,6 +710,9 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
         fetches.push({ url, body: JSON.parse(init.body) });
         const stepSpec = Array.isArray(responses) ? responses[callIdx] : null;
         callIdx += 1;
+        if (stepSpec && typeof stepSpec.customPromise === 'object' && stepSpec.customPromise !== null) {
+          return stepSpec.customPromise;
+        }
         if (stepSpec && stepSpec.reject) {
           return Promise.reject(
             stepSpec.reject instanceof Error ? stepSpec.reject : new Error(String(stepSpec.reject)),
@@ -853,5 +856,25 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     ]);
     expect(netPartial.dom.title.value).toBe('');
     expect(netPartial.sent).toEqual([{ op: 'ticked' }, { op: 'ticked' }]);
+
+    // 8. Hung/pending 2nd POST (item A returns 201, item B hangs indefinitely):
+    // { op: 'ticked' } MUST emit immediately as soon as item A saves without waiting
+    // for item B to settle, and must NOT emit a second tick when item B later settles.
+    let resolveSecond;
+    const secondPending = new Promise((resolve) => { resolveSecond = resolve; });
+    const hung = harness({
+      titles: ['Drink water', 'Slow network task', ''],
+      responses: [
+        { ok: true, body: { message: 'Got it' } },
+        { customPromise: secondPending },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hung.fetches.map((f) => f.body.title)).toEqual(['Drink water', 'Slow network task']);
+    expect(hung.sent).toEqual([{ op: 'ticked' }]);
+
+    resolveSecond({ ok: true, status: 201, json: () => Promise.resolve({ message: 'Got it' }) });
+    await hung.promise;
+    expect(hung.sent).toEqual([{ op: 'ticked' }]);
   });
 });
