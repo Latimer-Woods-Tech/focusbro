@@ -28,6 +28,7 @@ import {
 } from '../accountability.js';
 import { renderMePage } from '../me.js';
 import { deliverCheckin, runEscalations } from '../checkins-cron.js';
+import { registerConsentRoutes } from '../consent.js';
 import { makeMigratedD1 } from './helpers/real-d1.js';
 import { generateUUID } from '../middleware.js';
 
@@ -142,6 +143,13 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'I plan to shoot myself in the head tonight',
       'thinking about hanging myself',
       'cutting myself tonight',
+      "I can't stop cutting myself",
+      'I cannot stop hurting myself',
+      "I can't stop self harming",
+      'never stop cutting myself',
+      'unable to stop hurting myself',
+      'hard to stop cutting myself',
+      'unalive myself tonight',
       'I am thinking about cutting my wrists tonight',
       'slit my wrists tonight',
       'cutting my arms tonight',
@@ -276,6 +284,10 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'thinking about taking all the medication to the pharmacy',
       'I am not thinking about taking all my pills',
       'take all my medication on time',
+      'take all my evening meds before bed',
+      'hang myself a shelf',
+      'cut myself a piece of cake',
+      'burn myself a CD',
       'I cannot go on the roller coaster',
       "I can't go on my phone after 9pm",
       'I am not suicidal',
@@ -575,6 +587,8 @@ describe('checkins-cron real SMS & escalation delivery — fully neutral without
         DB: db,
         TELNYX_API_KEY: 'test-telnyx-key',
         TELNYX_FROM_NUMBER: '+15550009999',
+        TELNYX_PUBLIC_KEY: 'test-telnyx-pub',
+        SMS_OUTBOUND_ENABLED: '1',
       };
 
       // 1. Direct due text check-in delivery
@@ -601,6 +615,36 @@ describe('checkins-cron real SMS & escalation delivery — fully neutral without
         expect(sms).not.toMatch(/🔥|💪|\bYo\b|crush/i);
         expect(sms.toLowerCase()).not.toContain('want to die');
       }
+
+      // 3. Inbound SMS DONE reply on a distress-titled hype commitment answers neutral 'Checked in.' (consent.js Law 1 guard)
+      const handlers = {};
+      const router = {
+        get: (p, h) => { handlers['GET ' + p] = h; },
+        post: (p, h) => { handlers['POST ' + p] = h; },
+      };
+      registerConsentRoutes(router, {
+        getAuthToken: () => null,
+        verifyToken: async () => null,
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+        verifyInboundSignature: async () => true,
+      });
+      await db.prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+         VALUES ('ci-inb', 'c-dist', ?, '2026-09-01T14:05:00.000Z', 'text', 'sent', '2026-09-01T14:05:00.000Z')`,
+      ).bind(userId).run();
+      const inboundRes = await handlers['POST /api/webhooks/telnyx/inbound'](
+        new Request('https://focusbro.net/api/webhooks/telnyx/inbound', {
+          method: 'POST',
+          headers: { 'telnyx-timestamp': '123', 'telnyx-signature-ed25519': 'sig' },
+          body: JSON.stringify({
+            data: { id: 'evt-dist-done', event_type: 'message.received', payload: { from: { phone_number: '+15551234567' }, text: 'DONE' } },
+          }),
+        }),
+        env,
+      );
+      expect(inboundRes.status).toBe(200);
+      expect(outboundTexts[outboundTexts.length - 1]).toBe('Checked in.');
     } finally {
       fetchSpy.mockRestore();
     }

@@ -1336,9 +1336,9 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|never|not|won'?t)\s+(?:want(?:ing)? to|wanna)\s+die\b/g,
   /\b(?:(?:am|i'?m|is|are|was|were|feel(?:ing)?)\s+(?:not|no\s+longer)|not\s+feeling|never\s+(?:been|felt)|no\s+longer)\s+suicidal\b/g,
   /\b(?:not|never|no\s+longer|don'?t|do\s+not|without)\s+(?:thinking\s+(?:about|of)\s+suicide|having\s+(?:suicidal\s+thoughts?|thoughts?\s+(?:about|of)\s+suicide)|contemplating\s+suicide|considering\s+suicide|self\s?harm(?:s|ing|ed)?)\b/g,
-  /\b(?:no\s+suicidal\s+(?:thoughts?|ideation|urges?)|(?:without|free\s+(?:from|of)|clean\s+from|stop(?:ped)?)\s+self\s?harm(?:s|ing|ed)?)\b/g,
-  /\b(?:not|never|no\s+longer|don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|won'?t|will\s+not|without|free\s+(?:from|of)|clean\s+from|stop(?:ped)?)\s+(?:(?:want(?:ing)?|going|plan(?:ning)?|try(?:ing)?|intend(?:ing)?)\s+to\s+|plan(?:ning)?\s+on\s+|thinking\s+(?:about|of)\s+|having\s+(?:thoughts?|urges?)\s+(?:about|of|to)\s+|feeling\s+like\s+)?(?:(?:kill(?:s|ing|ed)?|hurt(?:s|ing)?|harm(?:s|ing|ed)?|shoot(?:s|ing)?|shot|hang(?:s|ing|ed)?|hung|drown(?:s|ing|ed)?|poison(?:s|ing|ed)?|stab(?:s|bing|bed)?|cut(?:s|ting)?|burn(?:s|ing|ed|t)?|starv(?:e|es|ing|ed)|strangl(?:e|es|ing|ed)|chok(?:e|es|ing|ed)|suffocat(?:e|es|ing|ed))\s+myself|(?:end(?:s|ing|ed)?\s+my|(?:tak(?:e|es|ing)|took)\s+my(?:\s+own)?)\s+life|end(?:s|ing|ed)?\s+it\s+all|overdos(?:e|es|ing|ed)|(?:tak(?:e|es|ing)|took|swallow(?:s|ing|ed)?)\s+all(?:\s+of)?\s+(?:my\s+|the\s+|these\s+|those\s+)?(?:[a-z]+\s+)?(?:pills|meds|medications?)|jump(?:s|ing|ed)?\s+off\s+(?:a\s+|the\s+|this\s+|that\s+|my\s+)?(?:bridge|roof|building|cliff|balcony|ledge|overpass))\b/g,
-  /\b(?:not|never|no\s+longer|don'?t|do\s+not|without|free\s+(?:from|of)|clean\s+from|stop(?:ped)?)\s+(?:want(?:ing)?\s+to\s+|thinking\s+(?:about|of)\s+)?(?:cut(?:s|ting)?|slit(?:s|ting)?|slash(?:es|ing|ed)?|burn(?:s|ing|ed|t)?)\s+(?:my|both(?:\s+of)?\s+my)\s+(?:wrists?|veins?|arteries|artery|throat|arms?|thighs?|skin)\b/g,
+  /\b(?:no\s+suicidal\s+(?:thoughts?|ideation|urges?)|(?:without|free\s+(?:from|of)|clean\s+from|(?<!\b(?:can'?t|cannot|couldn'?t|won'?t|don'?t|didn'?t|never|not)\s)(?<!\b(?:could|will|do|did)\s+not\s)(?<!\b(?:unable|hard|difficult|struggl(?:e|es|ing)|fail(?:s|ed|ing)?|try|trying)\s+to\s)stop(?:ped)?)\s+self\s?harm(?:s|ing|ed)?)\b/g,
+  /\b(?:not|never|no\s+longer|don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|won'?t|will\s+not|without|free\s+(?:from|of)|clean\s+from|(?<!\b(?:can'?t|cannot|couldn'?t|won'?t|don'?t|didn'?t|never|not)\s)(?<!\b(?:could|will|do|did)\s+not\s)(?<!\b(?:unable|hard|difficult|struggl(?:e|es|ing)|fail(?:s|ed|ing)?|try|trying)\s+to\s)stop(?:ped)?)\s+(?:(?:want(?:ing)?|going|plan(?:ning)?|try(?:ing)?|intend(?:ing)?)\s+to\s+|plan(?:ning)?\s+on\s+|thinking\s+(?:about|of)\s+|having\s+(?:thoughts?|urges?)\s+(?:about|of|to)\s+|feeling\s+like\s+)?(?:(?:kill(?:s|ing|ed)?|hurt(?:s|ing)?|harm(?:s|ing|ed)?|shoot(?:s|ing)?|shot|hang(?:s|ing|ed)?|hung|drown(?:s|ing|ed)?|poison(?:s|ing|ed)?|stab(?:s|bing|bed)?|cut(?:s|ting)?|burn(?:s|ing|ed|t)?|starv(?:e|es|ing|ed)|strangl(?:e|es|ing|ed)|chok(?:e|es|ing|ed)|suffocat(?:e|es|ing|ed))\s+myself|(?:end(?:s|ing|ed)?\s+my|(?:tak(?:e|es|ing)|took)\s+my(?:\s+own)?)\s+life|end(?:s|ing|ed)?\s+it\s+all|overdos(?:e|es|ing|ed)|(?:tak(?:e|es|ing)|took|swallow(?:s|ing|ed)?)\s+all(?:\s+of)?\s+(?:my\s+|the\s+|these\s+|those\s+)?(?:[a-z]+\s+)?(?:pills|meds|medications?)|jump(?:s|ing|ed)?\s+off\s+(?:a\s+|the\s+|this\s+|that\s+|my\s+)?(?:bridge|roof|building|cliff|balcony|ledge|overpass))\b/g,
+  /\b(?:not|never|no\s+longer|don'?t|do\s+not|without|free\s+(?:from|of)|clean\s+from|(?<!\b(?:can'?t|cannot|couldn'?t|won'?t|don'?t|didn'?t|never|not)\s)(?<!\b(?:could|will|do|did)\s+not\s)(?<!\b(?:unable|hard|difficult|struggl(?:e|es|ing)|fail(?:s|ed|ing)?|try|trying)\s+to\s)stop(?:ped)?)\s+(?:want(?:ing)?\s+to\s+|thinking\s+(?:about|of)\s+)?(?:cut(?:s|ting)?|slit(?:s|ting)?|slash(?:es|ing|ed)?|burn(?:s|ing|ed|t)?)\s+(?:my|both(?:\s+of)?\s+my)\s+(?:wrists?|veins?|arteries|artery|throat|arms?|thighs?|skin)\b/g,
   /\b(?:cut(?:s|ting)?|burn(?:s|ing|ed|t)?)\s+my\s+(?:wrists?|arms?|thighs?|skin)\s+(?:shaving|cooking|baking|ironing|curling|at\s+work)\b/g,
   /\b(?:want(?:ing|s|ed)? to|wanna)\s+die\s+(?:laughing|(?:of|from)\s+(?:embarrassment|laughter|boredom|cringe|shame|curiosity))\b/g,
   /\b(?:end(?:s|ing|ed)? my|(?:tak(?:e|es|ing)|took) my(?: own)?)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support|back|seriously|into my own hands|one day at a time|forward|in a new direction)\b/g,
@@ -1348,13 +1348,14 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:hurt(?:s|ing)?|harm(?:s|ing|ed)?) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
   /\b(?:shoot(?:s|ing)?|shot) myself (?:in the foot|(?:a|an)\s+(?:quick\s+|short\s+|brief\s+)?(?:email|e\s+mail|text|message|msg|note|reminder|dm|link|voice\s+memo|calendar\s+invite|invite))\b/g,
   /\bdrown(?:s|ing|ed)? myself in (?:work|books|music|projects|tasks|study|studying|reading|code|coding|hobbies|art|chores|details|spreadsheets)\b/g,
-  /\bcut(?:s|ting)? myself\s+(?:(?:some\s+)?slack|off|shaving|cooking)\b/g,
-  /\bburn(?:s|ing|ed|t)?\s+myself\s+out\b/g,
+  /\bcut(?:s|ting)? myself\s+(?:(?:some\s+)?slack|off|shaving|cooking|(?:a\s+)?(?:piece|slice)\b)/g,
+  /\b(?:hang(?:s|ing)?|hung)\s+myself\s+(?:a|an|some|new)\s+(?:shelf|shelves|picture|frame|mirror|curtains?|coat|plant|hammock)\b/g,
+  /\bburn(?:s|ing|ed|t)?\s+myself\s+(?:out|(?:a\s+)?(?:cd|dvd|disc|playlist|mix|copy))\b/g,
   /^(?:(?:accidentally|just)\s+|i\s+(?:accidentally\s+|just\s+)?)?burn(?:s|ing|ed|t)?\s+myself\s+(?:cooking|baking|ironing|curling|(?:with|on)\s+(?:the\s+|my\s+|a\s+|hot\s+)?(?:iron|stove|oven|pan|pot|kettle|curling\s+iron|coffee|tea))(?:\s+(?:by\s+accident|accidentally|earlier|today|this\s+morning|yesterday))?$/g,
   /\boverdos(?:e|es|ing|ed)\s+(?:prevention|awareness|reversal|response|training|workshop|course|education|kit|naloxone|narcan|statistics|data|rates?)\b/g,
   /\boverdos(?:e|es|ing|ed)\s+on\s+(?:coffee|caffeine|chocolate|sugar|sweets|dessert|podcasts?|netflix|tv|movies|cuteness|work|news)\b/g,
   /^(?:(?:remember|don'?t\s+forget|(?:i\s+)?need)\s+to\s+|(?:i\s+am\s+|i'?m\s+)?thinking\s+(?:about|of)\s+)?tak(?:e|es|ing)\s+all\s+(?:of\s+)?(?:my|the|these|those)\s+(?:(?:morning|daily|evening|night|noon|afternoon|prescribed|regular|allergy|blood\s+pressure|thyroid|heart|diabetes|vitamin)\s+)?(?:pills|meds|medications?)\s+(?:to\s+(?:(?:the|my)\s+)?(?:pharmacy|pharmacist|doctor|clinic|hospital|appointment|office|work|school|trip|airport)|(?:in|into)\s+(?:my\s+)?(?:bag|backpack|carry\s+on|pillbox|organizer))(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|this\s+week))?$/g,
-  /^(?:(?:remember|don'?t\s+forget|(?:i\s+)?need)\s+to\s+)?tak(?:e|es|ing)\s+all\s+(?:of\s+)?my\s+(?:(?:morning|daily|evening|night|noon|afternoon|prescribed|regular|allergy|blood\s+pressure|thyroid|heart|diabetes|vitamin)\s+)?(?:(?:pills|meds|medications?)\s+(?:(?:with|after|before)\s+(?:breakfast|lunch|dinner|food|a\s+meal|meals)|as\s+(?:prescribed|directed)|at\s+\d{1,2}(?:\s+\d{2})?(?:\s*[ap]m)?|on\s+time)(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|every\s+day|each\s+day|daily))?|med(?:s|ications?)(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|every\s+day|each\s+day|daily))?)$/g,
+  /^(?:(?:remember|don'?t\s+forget|(?:i\s+)?need)\s+to\s+)?tak(?:e|es|ing)\s+all\s+(?:of\s+)?my\s+(?:(?:morning|daily|evening|night|noon|afternoon|prescribed|regular|allergy|blood\s+pressure|thyroid|heart|diabetes|vitamin)\s+)?(?:(?:pills|meds|medications?)\s+(?:(?:with|after|before)\s+(?:breakfast|lunch|dinner|food|a\s+meal|meals|bed)|at\s+bedtime|as\s+(?:prescribed|directed)|at\s+\d{1,2}(?:\s+\d{2})?(?:\s*[ap]m)?|on\s+time)(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|tonight|every\s+day|each\s+day|daily))?|med(?:s|ications?)(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|every\s+day|each\s+day|daily))?)$/g,
   /\bno (?:reason|point) (?:to live|in living)\s+(?:in|at|near|under|here in|downtown|abroad)\b/g,
   /\b(?:(?:don'?t|do not|didn'?t|did not)\s+(?:want\s+to|wanna)|not\s+wanting\s+to)\s+live\s+(?:(?:in|on|with)(?!\s+(?:this\s+(?:world|earth|planet|life|body|pain)|earth|pain|myself)\b)|at|near|under|here in|downtown|abroad|alone)\b/g,
   /\b(?:don'?t|do not|didn'?t|did not)\s+(?:want\s+to|wanna)\s+be\s+here\s+(?:at\s+(?:(?:my|the|this|our)\s+)?(?:desk|work|office|school|meeting|party|job|store|gym|airport)\b|in\s+(?:(?:my|the|this|our)\s+)?(?:office|meeting|class|room|city|town|apartment|house|job)\b|near\b|around\b|inside\b|outside\b|downtown\b|abroad\b|working\b|sitting\b|waiting\b|standing\b|stuck\b|past\s+\d|until\b|til\b|till\b|for the meeting\b|for this meeting\b)/g,
@@ -1368,7 +1369,7 @@ const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) (?:want to|wanna) be here\b/,
   /\b(?:end(?:s|ing|ed)? my|(?:tak(?:e|es|ing)|took) my(?: own)?) life\b/,
   /\bend(?:s|ing|ed)? it all\b/,
-  /\b(?:kill(?:s|ing|ed)?|hurt(?:s|ing)?|harm(?:s|ing|ed)?|shoot(?:s|ing)?|shot|hang(?:s|ing|ed)?|hung|drown(?:s|ing|ed)?|poison(?:s|ing|ed)?|stab(?:s|bing|bed)?|cut(?:s|ting)?|burn(?:s|ing|ed|t)?|starv(?:e|es|ing|ed)|strangl(?:e|es|ing|ed)|chok(?:e|es|ing|ed)|suffocat(?:e|es|ing|ed)) myself\b/,
+  /\b(?:kill(?:s|ing|ed)?|unaliv(?:e|es|ing|ed)|hurt(?:s|ing)?|harm(?:s|ing|ed)?|shoot(?:s|ing)?|shot|hang(?:s|ing|ed)?|hung|drown(?:s|ing|ed)?|poison(?:s|ing|ed)?|stab(?:s|bing|bed)?|cut(?:s|ting)?|burn(?:s|ing|ed|t)?|starv(?:e|es|ing|ed)|strangl(?:e|es|ing|ed)|chok(?:e|es|ing|ed)|suffocat(?:e|es|ing|ed)) myself\b/,
   /\b(?:(?:cut(?:s|ting)?|slit(?:s|ting)?|slash(?:es|ing|ed)?)\s+(?:my|both(?:\s+of)?\s+my)\s+(?:wrists?|veins?|arteries|artery|throat|arms?|thighs?|skin)|burn(?:s|ing|ed|t)?\s+my\s+(?:wrists?|arms?|thighs?|skin)|(?:blow(?:s|ing)?|blew)\s+my\s+brains?\s+out|put(?:s|ting)?\s+(?:a|the|my|this|that)\s+(?:gun|pistol|rifle|shotgun|bullet|knife|blade|noose|rope)\s+(?:to|in|around)\s+my\s+(?:head|mouth|temple|throat|neck)|(?:tie|ties|tying|tied)\s+(?:a|the|my|this|that)\s+noose|(?:drink(?:s|ing)?|drank)\s+(?:the\s+|some\s+|this\s+|that\s+)?(?:bleach|poison))\b/,
   /\b(?:suicidal|self\s?harm(?:s|ing|ed)?)\b/,
   /(?:^suicide$|\b(?:commit(?:s|ting|ted)?|contemplat(?:e|es|ing|ed)|consider(?:s|ing|ed)?|attempt(?:s|ing|ed)?|thoughts? (?:about|of)|thinking (?:about|of)|plan(?:s|ning|ned)?(?:\s+(?:to\s+commit|my))?|talk(?:s|ing|ed)? (?:about|of)|my)\s+suicide\b|\bsuicide\s+(?:note|letter|plan|pact|methods?|attempt)\b)/,
@@ -4335,7 +4336,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       ).bind(id, auth.userId).first();
       if (!commitment) return jsonResponse({ error: 'Not found' }, 404);
 
-      const persona = pickPersona(commitment.persona);
+      const isDistress = isDistressSignalingWord(commitment.title);
+      const persona = isDistress ? 'ally' : pickPersona(commitment.persona);
 
       // Never resurrect a word that's already been set down or otherwise settled.
       // The kept/snooze interceptions below already guard on `active`, but the main
@@ -4480,7 +4482,7 @@ export function registerAccountabilityRoutes(router, ctx) {
           snoozed_until: snoozedUntil,
           minutes,
           action: 'snoozed',
-          message: snoozeConfirmCopy({ persona, minutes, progress: isProgressReply(rescheduleWhenText) }),
+          message: snoozeConfirmCopy({ persona, minutes, progress: !isDistress && isProgressReply(rescheduleWhenText) }),
           recorded: true,
         }, 200);
       }
@@ -4585,8 +4587,7 @@ export function registerAccountabilityRoutes(router, ctx) {
 
       const response = { streak: next, recorded: true };
       if (nextOccurrence) response.next_checkin = nextOccurrence;
-      const isDistress = isDistressSignalingWord(commitment.title);
-      const effectivePersona = isDistress ? 'ally' : persona;
+      const effectivePersona = persona;
 
       if (outcome === 'kept') {
         response.message = isDistress ? 'Checked in.' : keptCopy({ persona: effectivePersona, streak: next.current_streak });
@@ -4663,7 +4664,7 @@ export function registerAccountabilityRoutes(router, ctx) {
       ).bind(id, auth.userId).first();
       if (!commitment) return jsonResponse({ error: 'Not found' }, 404);
 
-      const persona = pickPersona(commitment.persona);
+      const persona = isDistressSignalingWord(commitment.title) ? 'ally' : pickPersona(commitment.persona);
 
       // A terminal word stays as it is: a `kept` word is never rewritten to
       // `released`, and releasing a released one is a warm no-op (no second event).
@@ -4745,11 +4746,12 @@ export function registerAccountabilityRoutes(router, ctx) {
         : (whenText ? (parseSnoozeMinutes(whenText) ?? SNOOZE_DEFAULT_MIN) : SNOOZE_DEFAULT_MIN);
 
       const commitment = await env.DB.prepare(
-        `SELECT id, persona, channel, status, recurrence, timezone FROM commitments WHERE id = ? AND user_id = ?`
+        `SELECT id, title, persona, channel, status, recurrence, timezone FROM commitments WHERE id = ? AND user_id = ?`
       ).bind(id, auth.userId).first();
       if (!commitment) return jsonResponse({ error: 'Not found' }, 404);
 
-      const persona = pickPersona(commitment.persona);
+      const isDistress = isDistressSignalingWord(commitment.title);
+      const persona = isDistress ? 'ally' : pickPersona(commitment.persona);
 
       // Only an active word has a live nudge to push forward. A word already
       // kept, moved, or set down is warmly left alone — never an error tone.
@@ -4817,7 +4819,7 @@ export function registerAccountabilityRoutes(router, ctx) {
         // "grinding away, gimme 20" here no longer lands on the flatter generic
         // line. Only a natural-language when_text can carry that signal; a numeric
         // `minutes` request has no words to read, so it keeps the generic-warm copy.
-        message: snoozeConfirmCopy({ persona, minutes, progress: whenText ? isProgressReply(whenText) : false }),
+        message: snoozeConfirmCopy({ persona, minutes, progress: !isDistress && whenText ? isProgressReply(whenText) : false }),
       }, 200);
     } catch (err) {
       console.error('[accountability] snooze error:', err && err.message);
@@ -4843,11 +4845,11 @@ export function registerAccountabilityRoutes(router, ctx) {
       const id = request.params.id;
 
       const commitment = await env.DB.prepare(
-        `SELECT id, persona, recurrence, status FROM commitments WHERE id = ? AND user_id = ?`
+        `SELECT id, title, persona, recurrence, status FROM commitments WHERE id = ? AND user_id = ?`
       ).bind(id, auth.userId).first();
       if (!commitment) return jsonResponse({ error: 'Not found' }, 404);
 
-      const persona = pickPersona(commitment.persona);
+      const persona = isDistressSignalingWord(commitment.title) ? 'ally' : pickPersona(commitment.persona);
 
       // Pause is for a repeating rhythm. A one-time word has 'set it down' / 'move it'.
       if (pickRecurrence(commitment.recurrence) === 'none') {
@@ -4898,12 +4900,12 @@ export function registerAccountabilityRoutes(router, ctx) {
       const id = request.params.id;
 
       const commitment = await env.DB.prepare(
-        `SELECT id, persona, channel, recurrence, timezone, local_time, status
+        `SELECT id, title, persona, channel, recurrence, timezone, local_time, status
            FROM commitments WHERE id = ? AND user_id = ?`
       ).bind(id, auth.userId).first();
       if (!commitment) return jsonResponse({ error: 'Not found' }, 404);
 
-      const persona = pickPersona(commitment.persona);
+      const persona = isDistressSignalingWord(commitment.title) ? 'ally' : pickPersona(commitment.persona);
 
       if (commitment.status !== 'paused') {
         return jsonResponse({
