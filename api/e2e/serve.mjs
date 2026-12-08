@@ -183,6 +183,10 @@ http
     } else if (path === '/__smoke/deletes') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(receivedDeletes));
+    } else if (path === '/manifest.json') {
+      const manifestFile = pathMod.resolve(pathMod.dirname(fileURLToPath(import.meta.url)), '..', '..', 'public', 'manifest.json');
+      res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8' });
+      res.end(fs.readFileSync(manifestFile));
     } else if (path === '/__smoke/views') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(receivedViews));
