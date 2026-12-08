@@ -165,7 +165,7 @@ function makeZonedIntl(timezone) {
 }
 
 async function flushAsync() {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
@@ -1064,7 +1064,7 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
       const realDb500 = env500.DB;
       env500.DB = {
         prepare(sql) {
-          if (/UPDATE contact_consent[\s\S]*SET status = 'revoked'/i.test(sql) || /INSERT INTO escalation_prefs/i.test(sql)) {
+          if (/(?:UPDATE|INSERT INTO) contact_consent[\s\S]*'revoked'/i.test(sql) || /INSERT INTO escalation_prefs/i.test(sql)) {
             return { bind() { return { async run() { throw new Error('d1_write_down'); } }; } };
           }
           return realDb500.prepare(sql);

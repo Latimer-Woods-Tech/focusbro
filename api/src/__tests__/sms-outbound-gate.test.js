@@ -5952,7 +5952,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(stopRes.status).toBe(200);
     expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
 
-    // 3) Duplicate Request #2 carrying the SAME assent_nonce arrives afterwards -> rejected with 409, status stays 'revoked', 0 scheduled SMS!
+    // 3a) Duplicate Request #2 carrying the SAME assent_nonce AND original expected_revoked_at arrives afterwards -> 409!
     const r2 = await handlers['POST /api/consent'](
       new Request('https://focusbro.net/api/consent', {
         method: 'POST',
@@ -5963,6 +5963,32 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     );
     expect(r2.status).toBe(409);
     expect(await r2.json()).toMatchObject({ needs_fresh_assent: true });
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // 3b) Isolate the assent_nonce single-use rail: replay the ALREADY-CONSUMED assent_nonce while supplying
+    // the CURRENT post-STOP revoked_at as expected_revoked_at -> MUST STILL fail closed with 409 on nonce reuse alone!
+    const postStopRevAt = db.sqlite.prepare(`SELECT revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().revoked_at;
+    expect(postStopRevAt).toBeTruthy();
+    expect(postStopRevAt).not.toBe(initialRevAt);
+    const r2IsolatedNonce = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_click_once_999',
+          expected_revoked_at: postStopRevAt,
+          phone: '+15557650001',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(r2IsolatedNonce.status).toBe(409);
+    expect(await r2IsolatedNonce.json()).toMatchObject({ needs_fresh_assent: true, revoked_at: postStopRevAt });
     expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
 
     const keys = await realPushKeys();
@@ -6234,5 +6260,230 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const keptRes = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_yes_when_granted_5', 'YES', '+15557650001');
     expect(await keptRes.json()).toMatchObject({ ok: true, action: 'checkin_kept' });
     expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_yes_after_stop_1'`).get().status).toBe('kept');
+  });
+
+  it('P1: web opt-out on a brand-new account with neither a phone nor a consent row upserts a revoked row so a pre-opt-out first Save delayed before entry returns 409', async () => {
+    const secret = 's'.repeat(40);
+    db.sqlite.exec(`
+      INSERT INTO users (id, email, password_hash, phone, phone_verified_at)
+      VALUES ('u_brand_new', 'brand-new@example.com', 'x', NULL, NULL);
+      INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at)
+      VALUES ('pp_brand_new', 'u_brand_new', 'cs_bn', 'paid', '2026-07-01T00:00:00Z');
+    `);
+    expect(db.sqlite.prepare(`SELECT phone FROM users WHERE id = 'u_brand_new'`).get().phone).toBeNull();
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM contact_consent WHERE user_id = 'u_brand_new'`).get().n).toBe(0);
+
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u_brand_new' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+
+    // 1) User clicks their first Save in Tab 1 (expected_revoked_at: null, unused assent_nonce),
+    //    but the HTTP request is delayed in the network BEFORE even entering POST /api/consent!
+    const delayedPreOptOutReq = new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        fresh_assent: true,
+        assent_nonce: 'asnt_brand_new_pre_optout_1',
+        expected_revoked_at: null,
+        phone: '+15557650088',
+        timezone: 'UTC',
+      }),
+    });
+
+    // 2) Before delayedPreOptOutReq enters POST /api/consent, user opts out via POST /api/consent/opt-out!
+    const optOutRes = await handlers['POST /api/consent/opt-out'](
+      new Request('https://focusbro.net/api/consent/opt-out', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'text' }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(optOutRes.status).toBe(200);
+    const optOutBody = await optOutRes.json();
+    expect(optOutBody.revoked_at).toBeTruthy();
+
+    const tombstone = db.sqlite.prepare(`SELECT status, phone, revoked_at, revoke_source FROM contact_consent WHERE user_id = 'u_brand_new' AND channel = 'text'`).get();
+    expect(tombstone).toMatchObject({
+      status: 'revoked',
+      phone: null,
+      revoked_at: optOutBody.revoked_at,
+      revoke_source: 'user',
+    });
+
+    // 3) Now the delayed pre-opt-out first Save reaches POST /api/consent -> MUST reject with 409!
+    const saveRes = await handlers['POST /api/consent'](delayedPreOptOutReq, { DB: db, JWT_SECRET: secret });
+    expect(saveRes.status).toBe(409);
+    expect(await saveRes.json()).toMatchObject({
+      needs_fresh_assent: true,
+      revoked_at: optOutBody.revoked_at,
+    });
+    expect(db.sqlite.prepare(`SELECT phone FROM users WHERE id = 'u_brand_new'`).get().phone).toBeNull();
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u_brand_new' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // Even a pre-opt-out request omitting expected_revoked_at altogether is also rejected with 409
+    const omittedExpectedRes = await handlers['POST /api/consent'](
+      new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: CONSENT_VERSION,
+          fresh_assent: true,
+          assent_nonce: 'asnt_brand_new_pre_optout_2',
+          phone: '+15557650088',
+          timezone: 'UTC',
+        }),
+      }),
+      { DB: db, JWT_SECRET: secret },
+    );
+    expect(omittedExpectedRes.status).toBe(409);
+
+    // 4) Even if +15557650088 is later verified on u_brand_new without a fresh post-opt-out consent grant, 0 SMS are sent!
+    db.sqlite.exec(`
+      UPDATE users SET phone = '+15557650088', phone_verified_at = '2026-07-06T15:00:00.000Z' WHERE id = 'u_brand_new';
+      INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+      VALUES ('cm_bn', 'u_brand_new', 'write outline', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active');
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+      VALUES ('ci_bn', 'cm_bn', 'u_brand_new', '2026-07-06T15:59:00.000Z', 'text', 'pending');
+    `);
+    const keys = await realPushKeys();
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+  });
+
+  it('P1: HTTP 429 on retry after a timed-out accepted send preserves __sms_attempt__: across title edits so attempt 3 deduplicates (0 duplicate SMS) for both scheduled and escalation crons', async () => {
+    const keys = await realPushKeys();
+
+    // ── Part A: Scheduled runDueCheckins (Attempt 1 accepted+timeout -> Attempt 2 gateway 429 -> title edit -> Attempt 3 deduplicated 200) ──
+    seedCm(db, {
+      id: 'ci_429_preserve_sched',
+      title: 'open the tax folder',
+      ch: 'text',
+      start: '2026-07-06T15:59:00.000Z',
+      sched: '2026-07-06T15:59:00.000Z',
+    });
+
+    const schedAcceptedByKey = new Map();
+    let schedTransmitted = 0;
+    let schedCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (!String(url).includes('api.telnyx.com')) return { ok: true, status: 201 };
+      schedCalls++;
+      const idemKey = init.headers['Idempotency-Key'];
+      const payload = JSON.parse(init.body);
+      if (schedCalls === 1) {
+        // Provider accepts and transmits SMS #1, then HTTP response times out in transit
+        schedAcceptedByKey.set(idemKey, payload.text);
+        schedTransmitted++;
+        throw new Error('response_timeout_after_accept');
+      }
+      if (schedCalls === 2) {
+        // Gateway/edge rate-limits Attempt 2 with HTTP 429 before reaching idempotency backend
+        return { ok: false, status: 429, text: async () => '{"errors":[{"detail":"Too Many Requests"}]}' };
+      }
+      // Attempt 3: Telnyx deduplicates ONLY if Idempotency-Key matches Attempt 1!
+      if (!schedAcceptedByKey.has(idemKey)) {
+        schedAcceptedByKey.set(idemKey, payload.text);
+        schedTransmitted++;
+      }
+      return { ok: true, status: 200, text: async () => '{"data":{"id":"msg_sched_dedup"}}' };
+    }));
+
+    // Attempt 1: accepted + response timeout
+    const s1 = await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:00:00.000Z' });
+    expect(s1.retry).toBe(1);
+    expect(schedTransmitted).toBe(1);
+    const afterAttempt1 = db.sqlite.prepare(`SELECT status, last_error FROM commitment_checkins WHERE id = 'ci_429_preserve_sched'`).get();
+    expect(afterAttempt1.status).toBe('pending');
+    expect(afterAttempt1.last_error).toMatch(/^__sms_attempt__:/);
+
+    // Attempt 2: HTTP 429 -> MUST NOT clear Attempt 1's frozen __sms_attempt__:!
+    const s2 = await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:01:00.000Z' });
+    expect(s2.retry).toBe(1);
+    const afterAttempt2 = db.sqlite.prepare(`SELECT status, last_error FROM commitment_checkins WHERE id = 'ci_429_preserve_sched'`).get();
+    expect(afterAttempt2.status).toBe('pending');
+    expect(afterAttempt2.last_error).toMatch(/^__sms_attempt__:/);
+
+    // User edits commitment title between Attempt 2 and Attempt 3!
+    db.sqlite.exec(`UPDATE commitments SET title = 'file the quarterly return right now' WHERE id = 'cm1'`);
+
+    // Attempt 3: Reuses Attempt 1's preserved { key, text } -> Telnyx deduplicates (schedTransmitted stays 1!) and D1 converges to 'sent'!
+    const s3 = await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:02:00.000Z' });
+    expect(s3.sent).toBe(1);
+    expect(schedCalls).toBe(3);
+    expect(schedTransmitted).toBe(1);
+    expect(db.sqlite.prepare(`SELECT status, last_error FROM commitment_checkins WHERE id = 'ci_429_preserve_sched'`).get()).toEqual({
+      status: 'sent',
+      last_error: null,
+    });
+
+    // ── Part B: Escalation runEscalations (Attempt 1 accepted+timeout -> Attempt 2 gateway 429 -> title edit -> Attempt 3 deduplicated 200) ──
+    db.sqlite.exec(`
+      DELETE FROM sms_send_counters;
+      INSERT INTO escalation_prefs (user_id, ceiling) VALUES ('u1', 'text') ON CONFLICT(user_id) DO UPDATE SET ceiling = 'text';
+      INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+      VALUES ('cm_esc_429', 'u1', 'review the budget sheet', '2026-07-06T15:40:00.000Z', 'push', 'UTC', 'active');
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_esc_429', 'cm_esc_429', 'u1', '2026-07-06T15:40:00.000Z', 'push', 'sent', '2026-07-06T15:40:00.000Z');
+    `);
+
+    const escAcceptedByKey = new Map();
+    let escTransmitted = 0;
+    let escCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (!String(url).includes('api.telnyx.com')) return { ok: true, status: 201 };
+      escCalls++;
+      const idemKey = init.headers['Idempotency-Key'];
+      const payload = JSON.parse(init.body);
+      if (escCalls === 1) {
+        escAcceptedByKey.set(idemKey, payload.text);
+        escTransmitted++;
+        throw new Error('esc_response_timeout_after_accept');
+      }
+      if (escCalls === 2) {
+        return { ok: false, status: 429, text: async () => '{"errors":[{"detail":"Too Many Requests"}]}' };
+      }
+      if (!escAcceptedByKey.has(idemKey)) {
+        escAcceptedByKey.set(idemKey, payload.text);
+        escTransmitted++;
+      }
+      return { ok: true, status: 200, text: async () => '{"data":{"id":"msg_esc_dedup"}}' };
+    }));
+
+    const e1 = await runEscalations({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:00:00.000Z' });
+    expect(e1.failed).toBe(1);
+    expect(escTransmitted).toBe(1);
+
+    const e2 = await runEscalations({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:01:05.000Z' });
+    expect(e2.failed).toBe(1);
+    expect(db.sqlite.prepare(`SELECT escalated_at, last_error FROM commitment_checkins WHERE id = 'ci_esc_429'`).get().last_error).toMatch(/^__sms_attempt__:/);
+
+    db.sqlite.exec(`UPDATE commitments SET title = 'completely renamed escalation title' WHERE id = 'cm_esc_429'`);
+
+    const e3 = await runEscalations({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:02:10.000Z' });
+    expect(e3.escalated).toBe(1);
+    expect(escCalls).toBe(3);
+    expect(escTransmitted).toBe(1);
+    const finalEsc = db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at, last_error FROM commitment_checkins WHERE id = 'ci_esc_429'`).get();
+    expect(finalEsc).toEqual({
+      escalated_at: '2026-07-06T16:02:10.000Z',
+      escalation_sent_at: '2026-07-06T16:02:10.000Z',
+      last_error: null,
+    });
   });
 });

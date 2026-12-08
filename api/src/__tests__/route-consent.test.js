@@ -243,12 +243,15 @@ suite('POST /api/consent/opt-out (real D1) — the TCPA stop', () => {
     expect(await gate(env, b)).toEqual({ allow: true });
   });
 
-  it('is idempotent and invents no consent row for someone who never opted in', async () => {
+  it('is idempotent and records a durable revoked tombstone even for someone who never opted in', async () => {
     const env = makeEnv();
     const me = await register(env, 'never@example.com');
-    expect((await optOut(env, me)).status).toBe(200);
-    expect(consentRow(env, me.id)).toBeUndefined();
-    expect(await gate(env, me)).toEqual({ skip: 'no_consent' });
+    const r0 = await optOut(env, me);
+    expect(r0.status).toBe(200);
+    const row0 = consentRow(env, me.id);
+    expect(row0).toMatchObject({ status: 'revoked', phone: null, revoke_source: 'user' });
+    expect(row0.revoked_at).toBeTruthy();
+    expect(await gate(env, me)).toEqual({ skip: 'opted_out' });
 
     const opted = await grantedAndVerified(env, 'twice@example.com');
     await optOut(env, opted);
@@ -256,5 +259,6 @@ suite('POST /api/consent/opt-out (real D1) — the TCPA stop', () => {
     expect((await optOut(env, opted)).status).toBe(200);
     expect(consentRow(env, opted.id).status).toBe('revoked');
     expect(first).toBeTruthy();
+    expect(consentRow(env, opted.id).revoked_at).not.toBe(first);
   });
 });

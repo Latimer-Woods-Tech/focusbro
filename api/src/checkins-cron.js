@@ -1031,15 +1031,15 @@ async function deliverText(env, row, message, opts = {}) {
     }
     const permanent = res._netErr ? false : isPermanentDeliveryError(status);
     const uncertainTransport = Boolean(res._netErr) || status === 408;
-    const uncertainDelivery = uncertainTransport || status >= 500;
+    const preserveFrozenAttempt = uncertainTransport || status >= 500 || (!permanent && priorAttemptMarker !== null);
     return {
       status: 'failed',
       detail: (res._netErr || `telnyx_status_${status}`),
       permanent,
       idempotencyKey,
-      attemptMarker: uncertainDelivery ? postFetchAttemptMarker : null,
-      clearAttemptMarker: !uncertainDelivery,
-      uncertainEscalationRetry: uncertainTransport && nextAttemptTries < MAX_ATTEMPTS,
+      attemptMarker: preserveFrozenAttempt ? postFetchAttemptMarker : null,
+      clearAttemptMarker: permanent,
+      uncertainEscalationRetry: (uncertainTransport || (!permanent && priorAttemptMarker !== null)) && nextAttemptTries < MAX_ATTEMPTS,
     };
   } finally {
     if (markedInFlight) {
@@ -1499,11 +1499,17 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         const nextErrorValue = !terminal
           ? (outcome.attemptMarker || outcome.preserveAttemptMarker || rowPriorAttempt || outcome.detail)
           : outcome.detail;
+        const preserveD1AttemptSql = (!terminal && !outcome.clearAttemptMarker)
+          ? `CASE WHEN ? LIKE '__sms_attempt__:%' THEN ? WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE ? END`
+          : `?`;
+        const errorBinds = (!terminal && !outcome.clearAttemptMarker)
+          ? [nextErrorValue, nextErrorValue, nextErrorValue]
+          : [nextErrorValue];
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = ?, attempts = ?, last_error = ?, delivered_at = NULL, lease_until = NULL
+              SET status = ?, attempts = ?, last_error = ${preserveD1AttemptSql}, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
-        ).bind(terminal ? 'failed' : 'pending', nextAttempts, nextErrorValue, row.checkin_id, ...ours.binds).run();
+        ).bind(terminal ? 'failed' : 'pending', nextAttempts, ...errorBinds, row.checkin_id, ...ours.binds).run();
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
@@ -1753,9 +1759,15 @@ export async function runEscalations(rawEnv, opts = {}) {
             ? new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + 60_000).toISOString()
             : null;
           try {
+            const escErrSql = !outcome.clearAttemptMarker
+              ? `CASE WHEN ? LIKE '__sms_attempt__:%' THEN ? WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE ? END`
+              : `?`;
+            const escErrBinds = !outcome.clearAttemptMarker
+              ? [retryErrorValue, retryErrorValue, retryErrorValue]
+              : [retryErrorValue];
             await env.DB.prepare(
-              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ? WHERE id = ? AND COALESCE(escalated_at, '') = ''`
-            ).bind(nextEscRetryISO, retryErrorValue, row.checkin_id).run();
+              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ${escErrSql} WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+            ).bind(nextEscRetryISO, ...escErrBinds, row.checkin_id).run();
           } catch { /* lease expires naturally */ }
           summary.failed++;
           continue;

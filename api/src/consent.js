@@ -1694,18 +1694,9 @@ export function registerConsentRoutes(router, ctx) {
       existing = null;
     }
     const revokedAt = nextRevokedAtISO(env, existing && existing.revoked_at);
-    try {
-      await env.DB.prepare(
-        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-         VALUES ('opt_out_fence', ?1, ?2, 1, ?3)
-         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
-           SET segments = sms_send_counters.segments + 1,
-               updated_at = excluded.updated_at`,
-      ).bind(userId, channel, revokedAt).run();
-    } catch { /* minimal mock DBs without sms_send_counters */ }
+    const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
 
     if (source === 'sms' && trimmedInbound) {
-      const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
       await env.DB.prepare(
         `INSERT INTO contact_consent
            (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
@@ -1722,49 +1713,43 @@ export function registerConsentRoutes(router, ctx) {
            updated_at = datetime('now')
          WHERE (contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = '' OR TRIM(contact_consent.phone) = ?4)`
       ).bind(rowId, userId, channel, trimmedInbound, revokedAt, source || 'sms').run();
-      return revokedAt;
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO contact_consent
+           (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
+         VALUES (
+           ?1,
+           ?2,
+           ?3,
+           'revoked',
+           '',
+           '',
+           (SELECT CASE WHEN phone IS NOT NULL AND TRIM(phone) != '' THEN TRIM(phone) ELSE NULL END FROM users WHERE id = ?2),
+           NULL,
+           ?4,
+           ?5,
+           datetime('now')
+         )
+         ON CONFLICT(user_id, channel) DO UPDATE SET
+           status = 'revoked',
+           revoked_at = ?4,
+           revoke_source = CASE
+             WHEN contact_consent.revoke_source = 'phone_changed' THEN 'phone_changed'
+             ELSE ?5
+           END,
+           updated_at = datetime('now')`
+      ).bind(rowId, userId, channel, revokedAt, source || 'user').run();
     }
-    if (!existing) {
-      let userPhone = null;
-      try {
-        const uRow = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(userId).first();
-        userPhone = (uRow && typeof uRow.phone === 'string' && uRow.phone.trim()) ? uRow.phone.trim() : null;
-      } catch {
-        userPhone = null;
-      }
-      if (userPhone) {
-        const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
-        await env.DB.prepare(
-          `INSERT INTO contact_consent
-             (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
-           VALUES (?1, ?2, ?3, 'revoked', '', '', ?4, NULL, ?5, ?6, datetime('now'))
-           ON CONFLICT(user_id, channel) DO UPDATE SET
-             status = 'revoked',
-             revoked_at = ?5,
-             revoke_source = CASE
-               WHEN contact_consent.revoke_source = 'phone_changed'
-                 OR contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = ''
-               THEN 'phone_changed'
-               ELSE ?6
-             END,
-             updated_at = datetime('now')`
-        ).bind(rowId, userId, channel, userPhone, revokedAt, source || 'user').run();
-        return revokedAt;
-      }
-    }
-    const upd = await env.DB.prepare(
-      `UPDATE contact_consent
-          SET status = 'revoked',
-              revoked_at = ?4,
-              revoke_source = CASE
-                WHEN revoke_source = 'phone_changed'
-                  OR phone IS NULL OR TRIM(phone) = ''
-                THEN 'phone_changed'
-                ELSE ?1
-              END,
-              updated_at = datetime('now')
-        WHERE user_id = ?2 AND channel = ?3`
-    ).bind(source || 'user', userId, channel, revokedAt).run();
-    return (upd && upd.meta && upd.meta.changes > 0) ? revokedAt : null;
+
+    try {
+      await env.DB.prepare(
+        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+         VALUES ('opt_out_fence', ?1, ?2, 1, ?3)
+         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
+           SET segments = sms_send_counters.segments + 1,
+               updated_at = excluded.updated_at`,
+      ).bind(userId, channel, revokedAt).run();
+    } catch { /* minimal mock DBs without sms_send_counters */ }
+    return revokedAt;
   }
 }
