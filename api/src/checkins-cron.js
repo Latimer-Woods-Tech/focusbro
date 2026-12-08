@@ -474,17 +474,9 @@ async function deliverPush(env, row, message) {
     ).bind(row.user_id).all();
     list = (subs && subs.results) || [];
   }
-  const mobilePrep = hasFcm
-    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO)
-    : { devices: [], accessToken: null, error: null };
-  const mobileList = mobilePrep.devices;
-  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
-    return { status: 'skipped', detail: 'no_subscription' };
-  }
-
   let webAnySent = false;
   let fcmAnySent = false;
-  let lastErr = mobilePrep.error || 'push_failed';
+  let lastErr = 'push_failed';
   const deactivate = [];
   const suspect = [];
 
@@ -511,6 +503,15 @@ async function deliverPush(env, row, message) {
         else if (r.suspect) suspect.push(list[i].endpoint);
       }
     });
+  }
+
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO)
+    : { devices: [], accessToken: null, error: null };
+  const mobileList = mobilePrep.devices;
+  if (mobilePrep.error) lastErr = mobilePrep.error;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
+    return { status: 'skipped', detail: 'no_subscription' };
   }
 
   if (mobileList.length > 0) {
@@ -1452,26 +1453,18 @@ async function deliverReturnPush(env, userId, message, nowISO) {
     ).bind(userId).all();
     list = (subs && subs.results) || [];
   }
-  const mobilePrep = hasFcm
-    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO)
-    : { devices: [], accessToken: null, error: null };
-  const mobileList = mobilePrep.devices;
-  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
-    return { status: 'skipped', detail: 'no_subscription' };
-  }
-
-  const payload = {
-    title: 'FocusBro',
-    body: message,
-    tag: 'return-nudge',
-    data: { type: 'return_nudge', url: RETURN_NUDGE_DEEPLINK },
-  };
   let webAnySent = false;
   let fcmAnySent = false;
-  let lastErr = mobilePrep.error || 'push_failed';
+  let lastErr = 'push_failed';
   const suspects = [];
 
   if (list.length > 0) {
+    const payload = {
+      title: 'FocusBro',
+      body: message,
+      tag: 'return-nudge',
+      data: { type: 'return_nudge', url: RETURN_NUDGE_DEEPLINK },
+    };
     const results = await sendAll(env, list, payload);
     for (let i = 0; i < results.length; i++) {
       const r = results[i];
@@ -1487,6 +1480,15 @@ async function deliverReturnPush(env, userId, message, nowISO) {
       }
     }
     await settleSuspects(env, suspects, webAnySent);
+  }
+
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO)
+    : { devices: [], accessToken: null, error: null };
+  const mobileList = mobilePrep.devices;
+  if (mobilePrep.error) lastErr = mobilePrep.error;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
+    return { status: 'skipped', detail: 'no_subscription' };
   }
 
   if (mobileList.length > 0) {

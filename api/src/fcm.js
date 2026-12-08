@@ -295,16 +295,19 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
 
     const errJson = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
     const details = Array.isArray(errJson?.error?.details) ? errJson.error.details : [];
-    const unregistered =
-      errJson?.error?.errorCode === 'UNREGISTERED' ||
-      errJson?.errorCode === 'UNREGISTERED' ||
-      details.some((d) => d && d.errorCode === 'UNREGISTERED');
-    const gone = res.status === 404 || res.status === 410 || unregistered;
+    const unregistered = details.some(
+      (d) =>
+        d &&
+        typeof d['@type'] === 'string' &&
+        (d['@type'] === 'type.googleapis.com/google.firebase.fcm.v1.FcmError' || d['@type'].endsWith('/FcmError')) &&
+        d.errorCode === 'UNREGISTERED'
+    );
 
     return {
       ok: false,
       status: res.status || 0,
-      gone,
+      gone: unregistered,
+      unregistered,
       error: unregistered ? 'fcm_unregistered' : (res._netErr || `fcm_status_${res.status || 0}`),
     };
   } catch (err) {

@@ -638,6 +638,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   function later() { if (timer) w.clearTimeout(timer); timer = w.setTimeout(function () { timer = null; sync(); }, 400); }
 
   // ── Cross-device FCM device token consumer (/api/push/device) ──────────────
+  // mobile/package.json intentionally omits @capacitor/push-notifications and iOS
+  // aps-environment in Phase 1 Mechanism A per docs/MOBILE_APP.md (zero permission creep).
   function isMobilePushPlatform() { return platform === 'android' || platform === 'ios'; }
   function validPushToken(raw) {
     if (typeof raw !== 'string') return null;
