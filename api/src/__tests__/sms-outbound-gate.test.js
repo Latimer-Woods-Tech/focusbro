@@ -7055,4 +7055,138 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       status: 'sent', delivered_at: '2026-07-06T15:50:00.000Z', escalated_at: null, escalation_retry_after: null, last_error: null,
     });
   });
+
+  describe('P1: STOP receipts never strand in processing, overlapping STOPs confirm once, and STOP sweeps the number in SQL', () => {
+    const consentRow = () => db.sqlite.prepare(`SELECT status, revoked_at FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    const fences = () => db.sqlite.prepare(`SELECT COALESCE(SUM(segments), 0) AS n FROM sms_send_counters WHERE scope = 'opt_out_fence' AND scope_key = 'u1'`).get().n;
+    const seedReceipt = (id, startedAtSql) => db.sqlite.prepare(`INSERT INTO webhook_inbox (provider, event_id, event_type, raw_payload, status, processing_started_at) VALUES ('telnyx', ?, 'message.received', '{}', 'processing', ${startedAtSql})`).run(id);
+
+    it('(a) a stale processing receipt is reclaimed by the retry and revokes exactly once', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      seedReceipt('evt_stale_proc', `datetime('now', '-10 minutes')`);
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stale_proc', 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, action: 'opted_out' });
+      expect(consentRow().status).toBe('revoked');
+      expect(fences()).toBe(1);
+      expect(telnyxCalls(spy)).toHaveLength(1);
+    });
+
+    it('(b) a fresh processing receipt (another worker mid-flight) is still a duplicate and revokes nothing', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      seedReceipt('evt_fresh_proc', `CURRENT_TIMESTAMP`);
+      const before = consentRow();
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_fresh_proc', 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, duplicate: true });
+      expect(consentRow()).toEqual(before);
+      expect(telnyxCalls(spy)).toHaveLength(0);
+    });
+
+    it('(c) a D1 outage that fails the revoke batch AND the catch-path status write leaves a receipt that a healthy retry after the lease revokes', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      const outageDb = {
+        prepare(sql) {
+          const st = db.prepare(sql);
+          if (/UPDATE webhook_inbox\s+SET status = 'failed'/i.test(sql)) return { bind(...a) { const b = st.bind(...a); return { ...b, async run() { throw new Error('d1_outage'); } }; } };
+          return st;
+        },
+        async batch() { throw new Error('d1_outage'); },
+      };
+      const r = await postInbound({ DB: outageDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_outage_stop', 'STOP', '+15557650001');
+      expect(r.status).toBeGreaterThanOrEqual(500);
+      expect(db.sqlite.prepare(`SELECT status FROM webhook_inbox WHERE event_id = 'evt_outage_stop'`).get().status).toBe('processing');
+      expect(consentRow().status).toBe('granted');
+      const fresh = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_outage_stop', 'STOP', '+15557650001');
+      expect(await fresh.json()).toEqual({ ok: true, duplicate: true });
+      db.sqlite.exec(`UPDATE webhook_inbox SET processing_started_at = datetime('now', '-10 minutes') WHERE event_id = 'evt_outage_stop'`);
+      const after = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_outage_stop', 'STOP', '+15557650001');
+      expect(await after.json()).toEqual({ ok: true, action: 'opted_out' });
+      expect(consentRow().status).toBe('revoked');
+    });
+
+    it('two overlapping STOPs: the older invocation sends no second confirmation after the newer one revoked and confirmed', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      let clock = Date.parse('2026-07-06T15:00:01.000Z');
+      let release; const gate = new Promise((res) => { release = res; });
+      let reached; const atDrain = new Promise((res) => { reached = res; });
+      let stalled = false;
+      const stallDb = {
+        prepare(sql) {
+          const st = db.prepare(sql);
+          if (stalled || !/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) return st;
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async first() { stalled = true; reached(); await gate; return b.first(); } }; } };
+        },
+        batch: (x) => db.batch(x),
+      };
+      const env = (d) => ({ DB: d, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => clock });
+      const older = postInbound(env(stallDb), 'evt_stop_older', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:01.000Z' });
+      await atDrain;
+      clock = Date.parse('2026-07-06T15:00:03.000Z');
+      const newer = await postInbound(env(db), 'evt_stop_newer', 'STOP', '+15557650001', { occurredAt: '2026-07-06T15:00:03.000Z' });
+      expect(await newer.json()).toEqual({ ok: true, action: 'opted_out' });
+      release();
+      const olderRes = await older;
+      expect(await olderRes.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+      expect(telnyxCalls(spy)).toHaveLength(1);
+      expect(consentRow().status).toBe('revoked');
+    });
+
+    it('STOP revokes in SQL, keyed on the phone: an account that verifies the number between the holder lookup and the revoke batch ends revoked', async () => {
+      db.sqlite.exec(`UPDATE users SET phone_verified_at = NULL WHERE id = 'u1'`);
+      const postInbound = makeInboundPoster();
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+      let raced = false;
+      const racing = {
+        prepare(sql) {
+          const st = db.prepare(sql);
+          if (!/SELECT id FROM users WHERE phone = \?1\s+UNION/i.test(sql)) return st;
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async all() {
+            const res = await b.all();
+            if (!raced) {
+              raced = true;
+              db.sqlite.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at) VALUES ('u2', 'u2@example.com', 'x', '+15557650001', datetime('now'));
+                INSERT INTO contact_consent (id, user_id, channel, status, consent_version, consent_text, phone, granted_at) VALUES ('cc2', 'u2', 'text', 'granted', '${CONSENT_VERSION}', 'ok to text', '+15557650001', '2026-07-02T00:00:00Z')`);
+            }
+            return res;
+          } }; } };
+        },
+        batch: (x) => db.batch(x),
+      };
+      await postInbound({ DB: racing, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_sweep', 'STOP', '+15557650001');
+      expect(raced).toBe(true);
+      expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u2' AND channel = 'text'`).get().status).toBe('revoked');
+      expect(await evaluateContactGate({ DB: db }, { userId: 'u2', channel: 'text', nowISO: DAYTIME })).toMatchObject({ skip: 'opted_out' });
+    });
+  });
+
+  it('P1: an escalation whose delivered_at changes between the claim and the preLatch is never texted (preLatch pin alone)', async () => {
+    seedCm(db, { id: 'ci_esc_prelatch_pin', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    let swapped = false;
+    const afterClaimDb = {
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (!/UPDATE commitment_checkins SET escalation_retry_after = \? WHERE id = \? AND delivered_at IS \?/i.test(sql)) return st;
+        return { bind(...a) { const b = st.bind(...a); return { ...b, async run() {
+          const res = await b.run();
+          if (!swapped) { swapped = true; db.sqlite.exec(`UPDATE commitment_checkins SET delivered_at = '2026-07-06T15:50:00.000Z' WHERE id = 'ci_esc_prelatch_pin'`); }
+          return res;
+        } }; } };
+      },
+      batch: (x) => db.batch(x),
+    };
+    const sum = await runEscalations({ DB: afterClaimDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(swapped).toBe(true);
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(sum.escalated).toBe(0);
+    expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_esc_prelatch_pin'`).get().escalated_at).toBeNull();
+  });
 });

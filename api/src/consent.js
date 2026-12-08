@@ -421,6 +421,8 @@ export function hasRecordedDisclosure(row) {
   return Boolean(row && row.granted_at && hasNonBlankDisclosureValue(row.consent_version) && hasNonBlankDisclosureValue(row.consent_text));
 }
 
+const INBOX_PROCESSING_LEASE_SECONDS = 120;
+
 export async function evaluateContactGate(env, { userId, channel, nowISO, requireFollowupDisclosure = false } = {}) {
   if (!CONSENT_CHANNELS.includes(channel)) return { allow: true };
 
@@ -1249,14 +1251,19 @@ export function registerConsentRoutes(router, ctx) {
       ).bind(eventId, eventType, event.occurred_at || null, raw, sig, ts).run();
       if (!(receipt && receipt.meta && receipt.meta.changes)) {
         // A provider retry may be the recovery path for an event we explicitly
-        // recorded as failed. Claim only that terminal failure state; completed
-        // and already-processing rows are immutable duplicate acknowledgements.
+        // recorded as failed, OR for a receipt stranded in 'processing' by a worker that died
+        // (D1 outage failing both the work and the failure write). A processing row is
+        // reclaimable only once its own processing_started_at is older than the lease; a fresh
+        // one (another worker genuinely mid-flight) and completed rows stay duplicate acks.
         const reclaim = await env.DB.prepare(
           `UPDATE webhook_inbox
               SET status = 'processing', processing_started_at = CURRENT_TIMESTAMP,
                   failed_at = NULL,
                   last_error = CASE WHEN last_error LIKE '%revoke_committed:%' THEN last_error ELSE NULL END
-            WHERE provider = 'telnyx' AND event_id = ? AND status = 'failed'`
+            WHERE provider = 'telnyx' AND event_id = ?
+              AND (status = 'failed'
+                   OR (status = 'processing'
+                       AND (processing_started_at IS NULL OR processing_started_at < datetime('now', '-${INBOX_PROCESSING_LEASE_SECONDS} seconds'))))`
         ).bind(eventId).run();
         if (!(reclaim && reclaim.meta && reclaim.meta.changes)) {
           return jsonResponse({ ok: true, duplicate: true }, 200);
@@ -1324,7 +1331,31 @@ export function registerConsentRoutes(router, ctx) {
           const markerStmt = env.DB.prepare(
             `UPDATE webhook_inbox SET last_error = ? WHERE provider = 'telnyx' AND event_id = ? AND status = 'processing'`,
           ).bind(`revoke_committed:${committedToken}`, eventId);
-          const stmts = [...prepared.map((p) => p.mainStmt), ...prepared.map((p) => p.fenceStmt), markerStmt];
+          // Phone-keyed sweep in the same batch: every still-granted text row for this number,
+          // and every row of a user whose VERIFIED phone is this number, is revoked in SQL, so a
+          // holder that appeared after the lookup above is not missed. Fences first (they select
+          // the not-yet-revoked rows), then the monotonic revoke.
+          const sweepWhere = `channel = 'text' AND status <> 'revoked'
+              AND ((phone IS NOT NULL AND TRIM(phone) = ?2)
+                   OR user_id IN (SELECT id FROM users WHERE phone IS NOT NULL AND TRIM(phone) = ?2 AND phone_verified_at IS NOT NULL))`;
+          const sweepFenceStmt = env.DB.prepare(
+            `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+             SELECT 'opt_out_fence', user_id, 'text', 1, ?1 FROM contact_consent WHERE ${sweepWhere}
+             ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
+               SET segments = sms_send_counters.segments + 1, updated_at = excluded.updated_at`,
+          ).bind(committedToken, phone);
+          const sweepStmt = env.DB.prepare(
+            `UPDATE contact_consent
+                SET status = 'revoked',
+                    revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?1 THEN revoked_at ELSE ?1 END,
+                    revoke_source = CASE
+                      WHEN revoke_source = 'phone_changed' OR phone IS NULL OR TRIM(phone) = '' THEN 'phone_changed'
+                      ELSE 'sms'
+                    END,
+                    updated_at = datetime('now')
+              WHERE ${sweepWhere}`,
+          ).bind(committedToken, phone);
+          const stmts = [...prepared.map((p) => p.mainStmt), ...prepared.map((p) => p.fenceStmt), sweepFenceStmt, sweepStmt, markerStmt];
           if (typeof env.DB.batch === 'function') {
             await env.DB.batch(stmts);
           } else {
@@ -1368,7 +1399,7 @@ export function registerConsentRoutes(router, ctx) {
         }
         // The confirmation itself is registered atomically only while no holder's text
         // consent row for this number has been restored (or, on replay, re-revoked later).
-        const confirmGuard = { holderIds, phone, token: isReplay ? committedToken : '', superseded: false };
+        const confirmGuard = { holderIds, phone, token: committedToken, superseded: false };
         await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO, confirmGuard });
         if (confirmGuard.superseded) return finish({ ok: true, ignored: 'stop_superseded' });
         return finish({ ok: true, action: 'opted_out' });

@@ -566,7 +566,7 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
           if (/INSERT INTO webhook_inbox/.test(sql)) {
             return { success: true, meta: { changes: duplicate ? 0 : 1 } };
           }
-          if (/event_id = \? AND status = 'failed'/.test(sql)) {
+          if (/event_id = \?\s+AND \(status = 'failed'/.test(sql)) {
             return { success: true, meta: { changes: retryFailed ? 1 : 0 } };
           }
           // START re-grant only "changes" a row when the user was opted out.
@@ -1838,7 +1838,7 @@ function makeWindowDB({ open, user = { id: 'u1' } } = {}) {
         async run() {
           runs.push({ sql, params });
           if (/INSERT INTO webhook_inbox/.test(sql)) return { success: true, meta: { changes: 1 } };
-          if (/event_id = \? AND status = 'failed'/.test(sql)) return { success: true, meta: { changes: 0 } };
+          if (/event_id = \?\s+AND \(status = 'failed'/.test(sql)) return { success: true, meta: { changes: 0 } };
           if (/UPDATE contact_consent[\s\S]*status = 'revoked'/.test(sql)) return { success: true, meta: { changes: 0 } };
           return { success: true, meta: { changes: 1 } };
         },
