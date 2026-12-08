@@ -241,7 +241,7 @@ describe('FCM Web Crypto RS256 OAuth2 token minting & caching (unit)', () => {
       { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/', reply: 'secret-ticket' } },
       { fetch: mockFetch }
     );
-    expect(okRes.ok).toBe(true);
+    expect(okRes).toMatchObject({ ok: true, status: 200, gone: false, unregistered: false });
     expect(sentBody.message.data).toEqual({ url: '/me/' });
     expect(sentBody.message.data).not.toHaveProperty('reply');
   });
@@ -1482,10 +1482,10 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(sumB.nudged).toBe(0);
   });
 
-  it('P1: bounds HTTP 200 stalled body streams with timeoutMs (< 200ms) for both Google OAuth and FCM messages:send', async () => {
+  it('P1 + P3: settles HTTP 2xx FCM immediately without body stall/duplicate send, bounds stalled OAuth 200 and non-2xx FCM bodies (< 200ms), and rejects > 64 KiB bodies', async () => {
     const { serviceAccount, jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-stalled-body');
 
-    // 1. Stalled HTTP 200 body on Google OAuth token endpoint
+    // 1. Stalled HTTP 200 body on Google OAuth token endpoint MUST fail open within < 200ms
     resetFcmTokenCache();
     const stalledOauthStart = Date.now();
     await expect(
@@ -1496,20 +1496,124 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     ).rejects.toThrow(/fcm_timeout/);
     expect(Date.now() - stalledOauthStart).toBeLessThan(200);
 
-    // 2. Stalled HTTP 200 body on FCM messages:send endpoint
-    resetFcmTokenCache();
-    const stalledSendStart = Date.now();
-    const sendRes = await sendFcmPush(
+    // 2. Stalled HTTP 200 body on FCM messages:send: FCM already accepted the push, so cancel body immediately and return ok:true (never requeue/duplicate!)
+    let cancelCalled200 = false;
+    const stalled200Start = Date.now();
+    const send200Res = await sendFcmPush(
       { FCM_SERVICE_ACCOUNT_JSON: fcmJson },
-      { token: 'fcm_stalled_stream_device_token_1111111111', platform: 'android' },
+      { token: 'fcm_stalled_200_device_token_111111111111', platform: 'android' },
       { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/' } },
       {
         accessToken: 'ya29.pre-minted',
         timeoutMs: 25,
-        fetch: async () => new Response(new ReadableStream({ start() { /* never closes */ } }), { status: 200 }),
+        fetch: async () =>
+          new Response(
+            new ReadableStream({
+              start() { /* never closes */ },
+              cancel() { cancelCalled200 = true; },
+            }),
+            { status: 200 }
+          ),
       }
     );
-    expect(Date.now() - stalledSendStart).toBeLessThan(200);
-    expect(sendRes).toMatchObject({ ok: false, gone: false, error: 'fcm_timeout' });
+    expect(Date.now() - stalled200Start).toBeLessThan(200);
+    expect(cancelCalled200).toBe(true);
+    expect(send200Res).toEqual({ ok: true, status: 200, gone: false, unregistered: false });
+
+    // Verify through runDueCheckins: stalled 200 FCM body marks check-in sent:1 so next cron tick does NOT send a duplicate
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const { cookie, userId } = await createGuestSession(env);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie,
+          body: { platform: 'android', token: 'fcm_cron_stalled_200_no_dup_token_111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    const now = '2026-12-08T23:30:00.000Z';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, status)
+         VALUES ('c-nodup', ?, 'stretch', '2026-12-08T23:20:00.000Z', 'active')`
+      )
+      .run(userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES ('ck-nodup', 'c-nodup', ?, '2026-12-08T23:25:00.000Z', 'push', 'pending')`
+      )
+      .run(userId);
+
+    resetFcmTokenCache();
+    let fcmCronHits = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.cron', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmCronHits += 1;
+        return new Response(new ReadableStream({ start() { /* never closes */ } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const tick1 = await runDueCheckins(env, { now });
+    expect(tick1.sent).toBe(1);
+    const tick2 = await runDueCheckins(env, { now: '2026-12-08T23:31:00.000Z' });
+    expect(tick2.sent).toBe(0);
+    expect(fcmCronHits).toBe(1);
+    vi.restoreAllMocks();
+
+    // 3. Stalled non-2xx (404 / 500) body on FCM messages:send times out in < 200ms with ok:false, unregistered:false
+    const stalled404Start = Date.now();
+    const send404Res = await sendFcmPush(
+      { FCM_SERVICE_ACCOUNT_JSON: fcmJson },
+      { token: 'fcm_stalled_404_device_token_222222222222', platform: 'ios' },
+      { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/' } },
+      {
+        accessToken: 'ya29.pre-minted',
+        timeoutMs: 25,
+        fetch: async () => new Response(new ReadableStream({ start() { /* never closes */ } }), { status: 404 }),
+      }
+    );
+    expect(Date.now() - stalled404Start).toBeLessThan(200);
+    expect(send404Res).toMatchObject({ ok: false, gone: false, unregistered: false, error: 'fcm_timeout' });
+
+    // 4. P3: Oversized (> 64 KiB) response bodies are rejected by readBoundedResponseJson on both OAuth 200 and non-2xx FCM 404
+    const hugePad = 'x'.repeat(70 * 1024);
+    resetFcmTokenCache();
+    await expect(
+      getFcmAccessToken(serviceAccount, {
+        fetch: async () =>
+          new Response(JSON.stringify({ access_token: 'ya29.oversized', expires_in: 3600, pad: hugePad }), {
+            status: 200,
+          }),
+      })
+    ).rejects.toThrow(/fcm_oauth_missing_token/);
+
+    const oversized404 = await sendFcmPush(
+      { FCM_SERVICE_ACCOUNT_JSON: fcmJson },
+      { token: 'fcm_oversized_404_device_tok_333333333333', platform: 'android' },
+      { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/' } },
+      {
+        accessToken: 'ya29.pre-minted',
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 404,
+                status: 'NOT_FOUND',
+                pad: hugePad,
+                details: [{ '@type': 'type.googleapis.com/google.firebase.fcm.v1.FcmError', errorCode: 'UNREGISTERED' }],
+              },
+            }),
+            { status: 404 }
+          ),
+      }
+    );
+    expect(oversized404).toMatchObject({ ok: false, status: 404, gone: false, unregistered: false });
   });
 });

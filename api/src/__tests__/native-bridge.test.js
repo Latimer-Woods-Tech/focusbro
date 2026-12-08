@@ -453,6 +453,26 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     ]);
     expect(b.calls[0].body).toEqual({ token: rotatedTok });
   });
+
+  it('refuses POST /api/push/device on delayed registration or focusbro:push-token when checkPermissions is denied or PushNotifications is missing', async () => {
+    const denied = bootWithPush({ receive: 'denied', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+    denied.calls.length = 0;
+
+    // Fire both a delayed PushNotifications registration event and a focusbro:push-token event on an authenticated session
+    denied.listeners['PN:registration']({ value: 'fcm_denied_delayed_reg_token_111111111111' });
+    denied.win.dispatchWin('focusbro:push-token', { token: 'fcm_denied_custom_evt_token_222222222222' });
+    await denied.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(denied.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device')).toEqual([]);
+
+    // Without PushNotifications plugin present, focusbro:push-token also makes zero POST /api/push/device calls
+    const noPlugin = bootWithPush({ withPlugin: false, platform: 'android' });
+    noPlugin.win.dispatchWin('focusbro:push-token', { token: 'fcm_no_plugin_custom_token_3333333333333' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(noPlugin.calls.filter((c) => c.url === '/api/push/device')).toEqual([]);
+  });
 });
 
 describe('Android App Links', () => {
