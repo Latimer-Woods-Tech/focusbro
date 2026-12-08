@@ -164,6 +164,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(clean).not.toContain('123-4567');
     expect(scrubSentryPii('(555) 123-4567')).toBe('[REDACTED_PHONE]');
     expect(scrubSentryPii('Twilio error for (415) 555-0100')).toBe('Twilio error for [REDACTED_PHONE]');
+    expect(scrubSentryPii('US 11-digit hyphen 1555-123-4567 and 1(555)123-4567')).toBe('US 11-digit hyphen [REDACTED_PHONE] and [REDACTED_PHONE]');
     expect(scrubSentryPii('order 12345 on v1.2.3')).toBe('order 12345 on v1.2.3');
     expect(clean).not.toContain('7946 0958');
     expect(clean).not.toContain('07911 123456');
