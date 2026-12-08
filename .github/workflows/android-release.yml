@@ -5,13 +5,13 @@ name: Android Release — build + sign (AAB + APK)
 # deploys ARE its updates. This workflow only builds the native shell.
 #
 # Triggers:
-#   - workflow_dispatch: signed AAB + APK; optional Firebase App Distribution
-#     to the emails in `distribute_to`.
-#   - tags android-vX.Y.Z: signed AAB + APK (versionName from the tag).
+#   - workflow_dispatch on main: signed AAB + APK; optional Firebase App
+#     Distribution to the emails in `distribute_to`. There is NO tag or push
+#     trigger (G1587: WIF requires refs/heads/main).
 #   - pull_request touching mobile/** or this file: job `unsigned` only, an
 #     UNSIGNED debug compile. It has contents: read, NO id-token, NO GCP auth, NO
 #     secrets and no signing. Signing runs only in job `signed`, which is limited
-#     to tags and workflow_dispatch on main. Never distributes.
+#     to workflow_dispatch on refs/heads/main. Never distributes.
 #
 # Secrets: GCP Secret Manager (factory-495015) via WIF ONLY — no GitHub secrets
 # (Standing Law 3). factory-sa needs secretAccessor on:
@@ -36,9 +36,6 @@ on:
         description: 'Release notes shown in the tester invite'
         required: false
         default: 'FocusBro for Android — test build.'
-  push:
-    tags:
-      - 'android-v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     paths:
       - 'mobile/**'
@@ -103,8 +100,8 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
   signed:
-    # Release path only: tags and workflow_dispatch on main. Never a pull_request.
-    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    # Release path only: workflow_dispatch on refs/heads/main (G1587). Never a tag push or pull_request.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       id-token: write   # WIF → GCP Secret Manager (this job only)
@@ -117,6 +114,60 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+
+      # FIRST step after checkout, before any WIF auth or secret on disk:
+      # every input is passed as env data, validated, and never interpolated into shell text.
+      - name: Determine version
+        id: version
+        env:
+          VERSION_INPUT: ${{ inputs.version_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VERSION_INPUT" ]; then
+            VERSION_NAME="$VERSION_INPUT"
+          else
+            VERSION_NAME="$(node -p "require('./mobile/package.json').version")"
+          fi
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || {
+            echo "::error::invalid version_name (expected semver x.y.z)"
+            exit 1
+          }
+          [[ "$RUN_NUMBER" =~ ^[0-9]+$ ]] || {
+            echo "::error::invalid github.run_number"
+            exit 1
+          }
+          # Strictly monotonic: Play rejects a reused versionCode.
+          VERSION_CODE=$(( 10000 + RUN_NUMBER ))
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Building v$VERSION_NAME (code $VERSION_CODE)"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          accept-android-sdk-licenses: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci --ignore-scripts
+
+      - name: Capacitor sync
+        working-directory: mobile
+        run: npx cap sync android
 
       - name: Authenticate to GCP (WIF)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
@@ -145,60 +196,25 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "keystore: $(wc -c < "$KS") bytes; password length ${#PW}"
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-        with:
-          accept-android-sdk-licenses: true
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: mobile/package-lock.json
-
-      - name: Install mobile dependencies
-        working-directory: mobile
-        run: npm ci
-
-      - name: Determine version
-        id: version
-        run: |
-          if [ -n "${{ inputs.version_name }}" ]; then
-            VERSION_NAME="${{ inputs.version_name }}"
-          elif [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
-            VERSION_NAME="${GITHUB_REF_NAME#android-v}"
-          else
-            VERSION_NAME=$(node -p "require('./mobile/package.json').version")
-          fi
-          # Strictly monotonic: Play rejects a reused versionCode.
-          VERSION_CODE=$(( 10000 + ${{ github.run_number }} ))
-          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "Building v$VERSION_NAME (code $VERSION_CODE)"
-
-      - name: Capacitor sync
-        working-directory: mobile
-        run: npx cap sync android
-
       - name: Build signed release AAB + APK
         working-directory: mobile/android
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+          VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
         run: |
+          set -euo pipefail
           chmod +x gradlew
           ./gradlew bundleRelease assembleRelease \
-            -PVERSION_CODE=${{ steps.version.outputs.VERSION_CODE }} \
-            -PVERSION_NAME=${{ steps.version.outputs.VERSION_NAME }} \
+            "-PVERSION_CODE=$VERSION_CODE" \
+            "-PVERSION_NAME=$VERSION_NAME" \
             --no-daemon
 
       # A build that is unsigned, signed with the wrong key, or carries the wrong
       # package/App Link must not be reported as a release.
       - name: Verify signature, package, and App Links
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+          VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
         run: |
           set -euo pipefail
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
@@ -208,11 +224,11 @@ jobs:
           "$BT/apksigner" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
           grep -q "SHA-256 digest: $EXPECT" "$RUNNER_TEMP/certs.txt" || { echo "::error::APK not signed with the upload key in assetlinks.js"; exit 1; }
           jarsigner -verify "$AAB" | grep -q "jar verified" || { echo "::error::AAB signature does not verify"; exit 1; }
-          "$BT/aapt2" dump badging "$APK" | grep -q "^package: name='net.focusbro.app' versionCode='${{ steps.version.outputs.VERSION_CODE }}'" \
+          "$BT/aapt2" dump badging "$APK" | grep -q "^package: name='net.focusbro.app' versionCode='$VERSION_CODE'" \
             || { echo "::error::wrong package or versionCode"; exit 1; }
           "$BT/aapt2" dump xmltree --file AndroidManifest.xml "$APK" | grep -q 'host(0x01010028)="focusbro.net"' \
             || { echo "::error::App Link host missing from the manifest"; exit 1; }
-          echo "verified: signed by the upload key, net.focusbro.app v${{ steps.version.outputs.VERSION_NAME }} (${{ steps.version.outputs.VERSION_CODE }})"
+          echo "verified: signed by the upload key, net.focusbro.app v$VERSION_NAME ($VERSION_CODE)"
 
       - name: Upload AAB artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
@@ -235,10 +251,12 @@ jobs:
         env:
           NOTES: ${{ inputs.release_notes }}
           TO: ${{ inputs.distribute_to }}
+          VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+          VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
         run: |
           bash mobile/scripts/firebase-distribute.sh \
             mobile/android/app/build/outputs/apk/release/app-release.apk \
-            "$NOTES (v${{ steps.version.outputs.VERSION_NAME }}, build ${{ steps.version.outputs.VERSION_CODE }})" \
+            "$NOTES (v$VERSION_NAME, build $VERSION_CODE)" \
             "$TO"
 
       - name: Remove keystore
