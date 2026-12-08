@@ -21,7 +21,7 @@
 // accountability surface carries.
 // ════════════════════════════════════════════════════════════
 
-import { consentPanelCopy, consentLanguage } from './consent.js';
+import { CONSENT_VERSION, consentPanelCopy, consentLanguage } from './consent.js';
 import { phoneVerifyCopy } from './phone-verify.js';
 import {
   momentumSelfHeadingCopy,
@@ -1819,6 +1819,7 @@ function buildMePageScript() {
   }
 
   var CONSENT_COPY = ${JSON.stringify(consentPanelCopy())};
+  var CONSENT_VER = ${JSON.stringify(CONSENT_VERSION)};
   var VERIFY_COPY = ${JSON.stringify(phoneVerifyCopy())};
 
   // ── Escalation ceiling (the wedge): the person caps how far the ladder may
@@ -2002,8 +2003,8 @@ function buildMePageScript() {
         if (text.quiet_start != null) el('quietStart').value = String(text.quiet_start);
         if (text.quiet_end != null) el('quietEnd').value = String(text.quiet_end);
         var msg = el('consentMsg');
-        if (text.status === 'granted') { msg.textContent = ''; el('agree').checked = true; if (!data.phone_verified) show(el('verifyBox')); }
-        else if (text.status === 'revoked') { msg.textContent = CONSENT_COPY.optedOut; show(msg); }
+        if (text.status === 'granted') { msg.textContent = ''; el('agree').checked = text.followup_consent_granted === true; if (!data.phone_verified) show(el('verifyBox')); }
+        else if (text.status === 'revoked') { msg.textContent = CONSENT_COPY.optedOut; el('agree').checked = false; show(msg); }
       })
       .catch(function () {});
   }
@@ -2029,7 +2030,7 @@ function buildMePageScript() {
       fetch('/api/consent', {
         method: 'POST', headers: authHeaders(),
         body: JSON.stringify({
-          channel: 'text', agree: true, phone: phone,
+          channel: 'text', agree: true, consent_version: CONSENT_VER, phone: phone,
           quiet_start: qs === '' ? null : Number(qs),
           quiet_end: qe === '' ? null : Number(qe),
           timezone: tzGuess()

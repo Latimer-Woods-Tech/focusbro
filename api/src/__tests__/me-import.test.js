@@ -15,6 +15,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import worker from '../index.js';
 import { scanDesignLaw } from '../design-law.js';
+import { CONSENT_VERSION, consentLanguage } from '../consent.js';
 import {
   renderMePage,
   ME_PAGE_SCRIPT,
@@ -812,6 +813,88 @@ describe('TB-4 positive, negative, & real-D1 end-to-end scheduling accuracy', ()
         .get().n;
       expect(commitmentsAfterAuthed).toBe(0);
       expect(checkinsAfterAuthed).toBe(0);
+    });
+  });
+
+  d1Suite('GET /me/ legacy vs follow-up consent checkbox & explicit versioned assent', () => {
+    it('leaves #agree unchecked for legacy 2026-07-06.1 consent, refuses unconsented submit, and sends consent_version=CONSENT_VERSION once affirmatively checked', async () => {
+      const env = makeWorkerEnv();
+      const member = await registerAccount(env, 'legacy-consent@example.invalid');
+      env.DB.sqlite
+        .prepare(
+          `UPDATE users SET phone = '+15557650099', phone_verified_at = '2026-07-06T00:00:00.000Z' WHERE id = ?`,
+        )
+        .run(member.userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO contact_consent
+             (id, user_id, channel, status, consent_text, consent_version, phone, quiet_start, quiet_end, timezone, granted_at)
+           VALUES ('cc_legacy_me', ?, 'text', 'granted',
+             'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.',
+             '2026-07-06.1', '+15557650099', 22, 7, 'America/New_York', '2026-07-06T00:00:00.000Z')`,
+        )
+        .run(member.userId);
+
+      // 1) Legacy 2026-07-06.1 user loads /me/ -> quiet hours populate, but #agree MUST NOT be pre-checked!
+      const pageLegacy = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageLegacy.els.quietStart.value).toBe('22');
+      expect(pageLegacy.els.quietEnd.value).toBe('7');
+      expect(pageLegacy.els.agree.checked).toBe(false);
+
+      // 2) Clicking Save without affirmatively checking #agree does NOT submit POST /api/consent
+      pageLegacy.els.phone.value = '+15557650099';
+      pageLegacy.els.quietStart.value = '23';
+      pageLegacy.els.consentForm.dispatch('submit');
+      await flushAsync();
+      const postCallsBeforeCheck = pageLegacy.fetchCalls.filter(
+        (c) => c.method === 'POST' && c.url === '/api/consent',
+      );
+      expect(postCallsBeforeCheck).toHaveLength(0);
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT consent_version, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({ consent_version: '2026-07-06.1', quiet_start: 22 });
+
+      // 3) User affirmatively checks #agree next to the follow-up disclosure and clicks Save -> sends consent_version: CONSENT_VERSION
+      pageLegacy.els.agree.checked = true;
+      pageLegacy.els.consentForm.dispatch('submit');
+      await flushAsync();
+      const postCallsAfterCheck = pageLegacy.fetchCalls.filter(
+        (c) => c.method === 'POST' && c.url === '/api/consent',
+      );
+      expect(postCallsAfterCheck).toHaveLength(1);
+      expect(JSON.parse(postCallsAfterCheck[0].body)).toMatchObject({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        phone: '+15557650099',
+        quiet_start: 23,
+        quiet_end: 7,
+      });
+      expect(
+        env.DB.sqlite
+          .prepare(`SELECT consent_version, consent_text, quiet_start FROM contact_consent WHERE user_id = ? AND channel = 'text'`)
+          .get(member.userId),
+      ).toEqual({
+        consent_version: CONSENT_VERSION,
+        consent_text: consentLanguage('text'),
+        quiet_start: 23,
+      });
+
+      // 4) Reloading /me/ AFTER explicit follow-up assent now pre-checks #agree
+      const pageUpgraded = await bootMePageScript({
+        timezone: 'America/New_York',
+        workerEnv: env,
+        cookie: member.cookie,
+      });
+      await flushAsync();
+      expect(pageUpgraded.els.agree.checked).toBe(true);
     });
   });
 });

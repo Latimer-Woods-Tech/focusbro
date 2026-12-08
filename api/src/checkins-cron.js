@@ -1702,6 +1702,20 @@ export async function runEscalations(rawEnv, opts = {}) {
           summary.deferred++;
           continue;
         }
+        if (outcome && outcome.status === 'superseded') {
+          try {
+            await env.DB.prepare(
+              `UPDATE commitment_checkins
+                  SET escalation_retry_after = NULL
+                WHERE id = ? AND status = 'sent' AND responded_at IS NULL
+                  AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?`
+            ).bind(row.checkin_id, escClaimUntil).run();
+          } catch (err) {
+            console.error('[checkins-cron] escalation superseded unclaim failed:', safeErrorCategory(err));
+          }
+          summary.skipped++;
+          continue;
+        }
         if (
           outcome
           && (

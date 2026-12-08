@@ -96,6 +96,10 @@ export const CONSENT_CHANNELS = ['text', 'voice'];
  */
 export const CONSENT_VERSION = '2026-12-08.1';
 export const FOLLOWUP_CONSENT_MIN_VERSION = '2026-12-08.1';
+export const LEGACY_SCHEDULED_ONLY_VERSION = '2026-07-06.1';
+export const LEGACY_SCHEDULED_ONLY_TEXT =
+  'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. '
+  + 'Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.';
 
 export function hasFollowupTextConsent(row) {
   if (!row) return false;
@@ -667,12 +671,16 @@ export function registerConsentRoutes(router, ctx) {
       let textFollowupOk = false;
       let textNeedsFollowupReconsent = false;
       for (const r of (rows && rows.results) || []) {
-        if (r.channel === 'text' && r.status === 'granted') {
-          textFollowupOk = hasFollowupTextConsent(r);
-          textNeedsFollowupReconsent = !textFollowupOk;
-        }
         const { consent_text: _omitConsentText, ...publicChannel } = r;
         void _omitConsentText;
+        if (r.channel === 'text') {
+          const channelFollowupOk = r.status === 'granted' && hasFollowupTextConsent(r);
+          if (r.status === 'granted') {
+            textFollowupOk = channelFollowupOk;
+            textNeedsFollowupReconsent = !textFollowupOk;
+          }
+          publicChannel.followup_consent_granted = channelFollowupOk;
+        }
         channels[r.channel] = publicChannel;
       }
 
@@ -732,12 +740,34 @@ export function registerConsentRoutes(router, ctx) {
           timezone = trimmedTz;
         }
       }
+      let explicitVersionProvided = false;
+      let targetVersion = LEGACY_SCHEDULED_ONLY_VERSION;
+      let targetConsentText = LEGACY_SCHEDULED_ONLY_TEXT;
+      if (body.consent_version !== undefined && body.consent_version !== null) {
+        if (typeof body.consent_version !== 'string') {
+          return jsonResponse({ error: 'Unrecognized consent disclosure version — refresh the page and try again.' }, 400);
+        }
+        if (body.consent_version === CONSENT_VERSION) {
+          explicitVersionProvided = true;
+          targetVersion = CONSENT_VERSION;
+          targetConsentText = consentLanguage(channel);
+        } else if (body.consent_version === LEGACY_SCHEDULED_ONLY_VERSION) {
+          explicitVersionProvided = true;
+          targetVersion = LEGACY_SCHEDULED_ONLY_VERSION;
+          targetConsentText = LEGACY_SCHEDULED_ONLY_TEXT;
+        } else {
+          return jsonResponse({ error: 'Unrecognized consent disclosure version — refresh the page and try again.' }, 400);
+        }
+      }
       const now = new Date().toISOString();
-      const consentText = consentLanguage(channel);
 
       // Store the phone on the user and upsert the consent record in one atomic batch.
       // A CHANGED number is unverified until a code sent to it is confirmed (FBQ-12).
+      // When body.consent_version is omitted (e.g. a pre-deploy tab showing the old
+      // scheduled-only wording), never silently upgrade to follow-up consent; preserve
+      // existing follow-up consent only when already granted on this exact phone.
       const id = generateUUID();
+      const explicitFlag = explicitVersionProvided ? 1 : 0;
       const updateUserStmt = env.DB.prepare(
         `UPDATE users SET phone_verified_at = CASE WHEN phone = ?1 THEN phone_verified_at ELSE NULL END,
                 phone = ?1, updated_at = datetime('now') WHERE id = ?2`,
@@ -749,8 +779,30 @@ export function registerConsentRoutes(router, ctx) {
          VALUES (?, ?, ?, 'granted', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
          ON CONFLICT(user_id, channel) DO UPDATE SET
            status = 'granted',
-           consent_text = excluded.consent_text,
-           consent_version = excluded.consent_version,
+           consent_text = CASE
+             WHEN ? = 0
+               AND contact_consent.status = 'granted'
+               AND contact_consent.phone IS NOT NULL
+               AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
+               AND (
+                 COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
+                 OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
+               )
+             THEN contact_consent.consent_text
+             ELSE excluded.consent_text
+           END,
+           consent_version = CASE
+             WHEN ? = 0
+               AND contact_consent.status = 'granted'
+               AND contact_consent.phone IS NOT NULL
+               AND TRIM(contact_consent.phone) = TRIM(excluded.phone)
+               AND (
+                 COALESCE(contact_consent.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}'
+                 OR LOWER(COALESCE(contact_consent.consent_text, '')) LIKE '%follow-up%'
+               )
+             THEN contact_consent.consent_version
+             ELSE excluded.consent_version
+           END,
            phone = excluded.phone,
            quiet_start = excluded.quiet_start,
            quiet_end = excluded.quiet_end,
@@ -759,14 +811,21 @@ export function registerConsentRoutes(router, ctx) {
            revoked_at = NULL,
            revoke_source = NULL,
            updated_at = datetime('now')`
-      ).bind(id, auth.userId, channel, consentText, CONSENT_VERSION, phone,
-             quietStart, quietEnd, timezone, now);
+      ).bind(id, auth.userId, channel, targetConsentText, targetVersion, phone,
+             quietStart, quietEnd, timezone, now, explicitFlag, explicitFlag);
       if (typeof env.DB.batch === 'function') {
         await env.DB.batch([updateUserStmt, upsertConsentStmt]);
       } else {
         await updateUserStmt.run();
         await upsertConsentStmt.run();
       }
+      const savedConsent = await env.DB.prepare(
+        `SELECT status, consent_version, consent_text FROM contact_consent WHERE user_id = ? AND channel = ?`
+      ).bind(auth.userId, channel).first();
+      const effectiveVersion = (savedConsent && savedConsent.consent_version) || targetVersion;
+      const followupGranted = savedConsent
+        ? (savedConsent.status === 'granted' && hasFollowupTextConsent(savedConsent))
+        : (targetVersion >= FOLLOWUP_CONSENT_MIN_VERSION);
       const mine = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(auth.userId).first();
       const verified = hasVerifiedTextChannel(mine);
       // New quiet hours / timezone: release any hold computed under the old ones
@@ -778,7 +837,8 @@ export function registerConsentRoutes(router, ctx) {
         ok: true,
         channel,
         status: 'granted',
-        consent_version: CONSENT_VERSION,
+        consent_version: effectiveVersion,
+        followup_consent_granted: followupGranted,
         quiet_hours: (quietStart !== null && quietEnd !== null && quietStart !== quietEnd)
           ? { start: quietStart, end: quietEnd, timezone } : null,
         message: consentSavedCopy(),
@@ -919,7 +979,30 @@ export function registerConsentRoutes(router, ctx) {
 
       // ── Compliance keywords first (STOP always wins; HELP is informational) ──
       if (isStopKeyword(text)) {
-        for (const h of holders.results) await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
+        for (const h of holders.results) {
+          await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
+        }
+        try {
+          for (const h of holders.results) {
+            await drainInFlightSmsDispatches(env, h.id);
+          }
+        } catch (drainErr) {
+          if (isOptOutDrainUnavailableError(drainErr)) {
+            if (inboxEventId && env && env.DB) {
+              try {
+                await env.DB.prepare(
+                  `UPDATE webhook_inbox
+                      SET status = 'failed', failed_at = CURRENT_TIMESTAMP, last_error = ?
+                    WHERE provider = 'telnyx' AND event_id = ?`
+                ).bind('opt_out_drain_unavailable', inboxEventId).run();
+              } catch (recordError) {
+                console.error('[consent] webhook drain failure recording error:', recordError && recordError.message);
+              }
+            }
+            return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', action: 'opted_out' }, 503);
+          }
+          throw drainErr;
+        }
         await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
         return finish({ ok: true, action: 'opted_out' });
       }

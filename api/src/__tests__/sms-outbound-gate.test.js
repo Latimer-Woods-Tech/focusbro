@@ -4074,7 +4074,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const grantRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: 'text', phone: '+15557650001', agree: true, timezone: 'UTC' }),
+      body: JSON.stringify({ channel: 'text', phone: '+15557650001', agree: true, consent_version: CONSENT_VERSION, timezone: 'UTC' }),
     }), { DB: db, JWT_SECRET: 's'.repeat(40) });
     expect(grantRes.status).toBe(200);
 
@@ -4419,5 +4419,409 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
     const r200 = await p;
     expect(r200.status).toBe(200);
+  });
+
+  it('P1: POST /api/consent without explicit consent_version===CONSENT_VERSION never upgrades legacy/pre-deploy callers to follow-up texts, rejects unknown versions with 400, and preserves follow-up scope only on same-phone granted updates', async () => {
+    const handlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok',
+        verifyToken: async () => ({ sub: 'u1' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+    const legacyText = 'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.';
+    db.sqlite.prepare(
+      `UPDATE contact_consent
+          SET consent_version = '2026-07-06.1',
+              consent_text = ?,
+              quiet_start = 22,
+              quiet_end = 7
+        WHERE user_id = 'u1' AND channel = 'text'`
+    ).run(legacyText);
+
+    // (a) GET /api/consent flags channels.text.followup_consent_granted === false for legacy 2026-07-06.1 row
+    const getLegacyRes = await handlers['GET /api/consent'](new Request('https://focusbro.net/api/consent'), {
+      DB: db, JWT_SECRET: 's'.repeat(40),
+    });
+    expect(getLegacyRes.status).toBe(200);
+    const getLegacyBody = await getLegacyRes.json();
+    expect(getLegacyBody.followup_consent_granted).toBe(false);
+    expect(getLegacyBody.needs_followup_reconsent).toBe(true);
+    expect(getLegacyBody.channels.text.followup_consent_granted).toBe(false);
+
+    // (b) Pre-deploy tab / legacy quiet-hours save submits agree:true WITHOUT consent_version -> updates quiet hours, keeps 2026-07-06.1, and runEscalations sends ZERO follow-up SMS!
+    const preDeploySaveRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        phone: '+15557650001',
+        quiet_start: 23,
+        quiet_end: 6,
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(preDeploySaveRes.status).toBe(200);
+    const preDeployBody = await preDeploySaveRes.json();
+    expect(preDeployBody.consent_version).toBe('2026-07-06.1');
+    expect(db.sqlite.prepare(`SELECT consent_version, consent_text, quiet_start, quiet_end FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      consent_version: '2026-07-06.1',
+      consent_text: legacyText,
+      quiet_start: 23,
+      quiet_end: 6,
+    });
+
+    seedCm(db, {
+      id: 'ci_predeploy_esc_0',
+      ch: 'push',
+      status: 'sent',
+      start: '2026-07-06T15:00:00.000Z',
+      sched: '2026-07-06T15:30:00.000Z',
+      delivered: '2026-07-06T15:30:00.000Z',
+    });
+    const spyBlocked = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyBlocked);
+    const sBlocked = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sBlocked.escalated).toBe(0);
+    expect(telnyxCalls(spyBlocked)).toHaveLength(0);
+
+    // Scheduled text check-ins outside quiet hours STILL deliver under 2026-07-06.1 consent
+    db.sqlite.exec(`UPDATE commitments SET channel = 'text' WHERE id = 'cm1'`);
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+      VALUES ('ci_predeploy_sched_ok', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending')`);
+    const spySchedOk = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spySchedOk);
+    const sSchedOk = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sSchedOk.sent).toBe(1);
+    expect(telnyxCalls(spySchedOk)).toHaveLength(1);
+
+    // (c) Brand-new user submitting POST /api/consent from a pre-deploy tab (omitted consent_version) also receives 2026-07-06.1 scheduled-only consent
+    db.sqlite.exec(`INSERT INTO users (id, email, password_hash) VALUES ('u_predeploy_new', 'predeploy@example.com', 'h')`);
+    const newHandlers = {};
+    registerConsentRoutes(
+      { get: (p, h) => { newHandlers['GET ' + p] = h; }, post: (p, h) => { newHandlers['POST ' + p] = h; } },
+      {
+        getAuthToken: () => 'tok2',
+        verifyToken: async () => ({ sub: 'u_predeploy_new' }),
+        jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+        generateUUID: () => crypto.randomUUID(),
+      },
+    );
+    const newPreDeployRes = await newHandlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', agree: true, phone: '+15557650999', timezone: 'UTC' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(newPreDeployRes.status).toBe(200);
+    expect((await newPreDeployRes.json()).consent_version).toBe('2026-07-06.1');
+    expect(db.sqlite.prepare(`SELECT consent_version, consent_text FROM contact_consent WHERE user_id = 'u_predeploy_new' AND channel = 'text'`).get()).toEqual({
+      consent_version: '2026-07-06.1',
+      consent_text: legacyText,
+    });
+
+    // (d) Unknown / malformed consent_version is rejected with HTTP 400 without mutating contact_consent
+    for (const badVer of ['1999-01-01', '', 123]) {
+      const badVerRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'text',
+          agree: true,
+          consent_version: badVer,
+          phone: '+15557650001',
+          quiet_start: 20,
+          quiet_end: 8,
+          timezone: 'UTC',
+        }),
+      }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+      expect(badVerRes.status).toBe(400);
+    }
+    expect(db.sqlite.prepare(`SELECT consent_version, quiet_start FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      consent_version: '2026-07-06.1',
+      quiet_start: 23,
+    });
+
+    // (e) Explicit consent_version === CONSENT_VERSION upgrades u1 to follow-up consent and enables runEscalations;
+    // subsequent same-phone omitted-version quiet-hours edit preserves CONSENT_VERSION, whereas a new phone with omitted version drops back to 2026-07-06.1!
+    const upgradeRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        consent_version: CONSENT_VERSION,
+        phone: '+15557650001',
+        quiet_start: 23,
+        quiet_end: 6,
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(upgradeRes.status).toBe(200);
+    expect((await upgradeRes.json()).consent_version).toBe(CONSENT_VERSION);
+
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_upgraded_esc_1', 'cm1', 'u1', '2026-07-06T15:31:00.000Z', 'push', 'sent', '2026-07-06T15:31:00.000Z')`);
+    const spyAllowed = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyAllowed);
+    const sAllowed = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sAllowed.escalated).toBe(1);
+    expect(telnyxCalls(spyAllowed)).toHaveLength(1);
+
+    // Same-phone omitted consent_version preserves already-granted CONSENT_VERSION
+    const preserveRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        phone: '+15557650001',
+        quiet_start: 21,
+        quiet_end: 7,
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(preserveRes.status).toBe(200);
+    expect((await preserveRes.json()).consent_version).toBe(CONSENT_VERSION);
+    expect(db.sqlite.prepare(`SELECT consent_version, quiet_start FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      consent_version: CONSENT_VERSION,
+      quiet_start: 21,
+    });
+
+    // Different phone with omitted consent_version stamps 2026-07-06.1 (never assuming follow-up assent for a new number from an old tab)
+    const diffPhoneRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'text',
+        agree: true,
+        phone: '+15557650888',
+        timezone: 'UTC',
+      }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(diffPhoneRes.status).toBe(200);
+    expect((await diffPhoneRes.json()).consent_version).toBe('2026-07-06.1');
+  });
+
+  it('P1: inbound STOP webhook revokes consent immediately AND drains in-flight SMS dispatches BEFORE sending optOutConfirmCopy() or returning 200 (and returns retryable 503 on D1 drain read failure)', async () => {
+    const postInbound = makeInboundPoster();
+
+    // (a) Cron preLatch commits 'inflight_user' and stalls -> concurrent inbound STOP commits status='revoked' immediately,
+    // waits for the already-authorized reminder fetch to finish BEFORE sending optOutConfirmCopy() and BEFORE returning 200!
+    seedCm(db, { id: 'ci_stop_drain_1', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyPreLatchCommitted;
+    const preLatchCommitted = new Promise((r) => { notifyPreLatchCommitted = r; });
+    let releasePreLatchReturn;
+    const preLatchReturnBarrier = new Promise((r) => { releasePreLatchReturn = r; });
+
+    let notifyReminderFetchStarted;
+    const reminderFetchStarted = new Promise((r) => { notifyReminderFetchStarted = r; });
+    let releaseReminderFetch;
+    const reminderFetchBarrier = new Promise((r) => { releaseReminderFetch = r; });
+
+    const suspendCronLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /INSERT INTO sms_send_counters[\s\S]*'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyPreLatchCommitted();
+          await preLatchReturnBarrier;
+        }
+        return res;
+      },
+    };
+
+    const events = [];
+    const spyOrder = vi.fn(async (url, init = {}) => {
+      if (String(url).includes('telnyx.com')) {
+        const bodyObj = JSON.parse(String(init.body || '{}'));
+        const isStopConfirm = /won't text you anymore|all set/i.test(String(bodyObj.text || ''));
+        if (!isStopConfirm) {
+          events.push('reminder_fetch_started');
+          notifyReminderFetchStarted();
+          await reminderFetchBarrier;
+          events.push('reminder_fetch_finished');
+        } else {
+          events.push('stop_confirm_sent');
+        }
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyOrder);
+
+    const cronPromise = runDueCheckins({ DB: suspendCronLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    await preLatchCommitted;
+
+    let stopDone = false;
+    const stopPromise = postInbound(
+      { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      'evt_stop_drain_order_1',
+      'STOP',
+      '+15557650001',
+    ).then((res) => {
+      stopDone = true;
+      events.push('stop_webhook_returned');
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 45));
+    // Revocation is durable immediately, while STOP confirmation SMS and 200 response wait for drain!
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(stopDone).toBe(false);
+    expect(events).not.toContain('stop_confirm_sent');
+
+    // Resume preLatch -> cron starts its already-authorized reminder fetch; STOP STILL waits until reminder fetch finishes!
+    releasePreLatchReturn();
+    await reminderFetchStarted;
+    await new Promise((r) => setTimeout(r, 35));
+    expect(stopDone).toBe(false);
+    expect(events).toEqual(['reminder_fetch_started']);
+
+    // Finish reminder fetch -> clears 'inflight_user' -> STOP now sends optOutConfirmCopy() strictly AFTER reminder and returns 200!
+    releaseReminderFetch();
+    const [sCron, stopRes] = await Promise.all([cronPromise, stopPromise]);
+    expect(sCron.sent).toBe(1);
+    expect(stopRes.status).toBe(200);
+    expect(await stopRes.json()).toEqual({ ok: true, action: 'opted_out' });
+    expect(events).toEqual([
+      'reminder_fetch_started',
+      'reminder_fetch_finished',
+      'stop_confirm_sent',
+      'stop_webhook_returned',
+    ]);
+
+    // (b) When D1 marker reads fail during inbound STOP drain within the 15s window, STOP returns retryable 503 with ZERO premature confirmation SMS,
+    // keeps status='revoked' durable, marks webhook_inbox status='failed', and a Telnyx retry once D1 recovers sends optOutConfirmCopy() and returns 200!
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    const simMs = Date.now();
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:stop-503', 1, ?)`
+    ).run(new Date(simMs + 10_000).toISOString());
+
+    const brokenDrainDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind() { return { async first() { throw new Error('d1_stop_drain_down'); } }; } };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyFailClosed = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyFailClosed);
+
+    const stop503 = await postInbound(
+      { DB: brokenDrainDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => simMs },
+      'evt_stop_drain_503',
+      'STOP',
+      '+15557650001',
+    );
+    expect(stop503.status).toBe(503);
+    expect(await stop503.json()).toMatchObject({ ok: false, error: 'opt_out_drain_unavailable', action: 'opted_out' });
+    expect(telnyxCalls(spyFailClosed)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(db.sqlite.prepare(`SELECT status FROM webhook_inbox WHERE provider = 'telnyx' AND event_id = 'evt_stop_drain_503'`).get().status).toBe('failed');
+
+    // Clear inflight marker and replay the exact same Telnyx event_id against healthy D1 -> reclaims 'failed' inbox row, sends confirmation once, marks 'completed'!
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    const stopRetry200 = await postInbound(
+      { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      'evt_stop_drain_503',
+      'STOP',
+      '+15557650001',
+    );
+    expect(stopRetry200.status).toBe(200);
+    expect(await stopRetry200.json()).toEqual({ ok: true, action: 'opted_out' });
+    expect(telnyxCalls(spyFailClosed)).toHaveLength(1);
+    expect(db.sqlite.prepare(`SELECT status FROM webhook_inbox WHERE provider = 'telnyx' AND event_id = 'evt_stop_drain_503'`).get().status).toBe('completed');
+  });
+
+  it('P2: isolates preLatch COALESCE(commitment_checkins.last_error, "") = ? SQL pin by mutating last_error between readPostMeterState() and preLatch in both scheduled and escalation paths', async () => {
+    const concurrentFrozenMarker = `__sms_attempt__:${JSON.stringify({
+      key: 'fb-sched-0123456789abcdef0123456789abcdef0123456789abcdef',
+      from: '+15550001111',
+      to: '+15557650001',
+      text: 'Frozen concurrent payload',
+      scheduledFor: '2026-07-06T15:59:00.000Z',
+      tries: 1,
+    })}`;
+
+    const makeMutateAfterPostMeterDb = (checkinIdToMutate, injectedLastError) => {
+      let mutated = false;
+      return {
+        get didMutate() { return mutated; },
+        prepare(sql) {
+          const stmt = db.prepare(sql);
+          if (/AS checkin_last_error[\s\S]*FROM users u[\s\S]*LEFT JOIN contact_consent c/i.test(sql)) {
+            return {
+              bind(...args) {
+                const bound = stmt.bind(...args);
+                return {
+                  ...bound,
+                  async first() {
+                    const fresh = await bound.first();
+                    // Right AFTER readPostMeterState() observes checkin_last_error === null and BEFORE preLatch DB.batch runs:
+                    // mutate commitment_checkins.last_error directly in SQLite!
+                    if (!mutated) {
+                      db.sqlite
+                        .prepare(`UPDATE commitment_checkins SET last_error = ? WHERE id = ?`)
+                        .run(injectedLastError, checkinIdToMutate);
+                      mutated = true;
+                    }
+                    return fresh;
+                  },
+                };
+              },
+            };
+          }
+          return stmt;
+        },
+        batch: (stmts) => db.batch(stmts),
+      };
+    };
+
+    // (a) Scheduled path (checkins-cron.js:813): mutation between readPostMeterState and preLatch causes preLatch to match 0 rows and make 0 Telnyx calls!
+    seedCm(db, { id: 'ci_pin_sched', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const schedWrapDb = makeMutateAfterPostMeterDb('ci_pin_sched', concurrentFrozenMarker);
+    const spySched = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spySched);
+
+    const sSched = await runDueCheckins({ DB: schedWrapDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(schedWrapDb.didMutate).toBe(true);
+    expect(sSched.sent).toBe(0);
+    expect(sSched.superseded).toBe(1);
+    expect(telnyxCalls(spySched)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_pin_sched'`).get().last_error).toBe(concurrentFrozenMarker);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'inflight_user'`).get().n).toBe(0);
+
+    // (b) Escalation path (checkins-cron.js:831): mutation between readPostMeterState and preLatch causes preLatch to match 0 rows and make 0 Telnyx calls!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_pin_esc', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    const escWrapDb = makeMutateAfterPostMeterDb('ci_pin_esc', concurrentFrozenMarker);
+    const spyEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc);
+
+    const sEsc = await runEscalations({ DB: escWrapDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(escWrapDb.didMutate).toBe(true);
+    expect(sEsc.escalated).toBe(0);
+    expect(telnyxCalls(spyEsc)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_pin_esc'`).get().last_error).toBe(concurrentFrozenMarker);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'inflight_user'`).get().n).toBe(0);
   });
 });
