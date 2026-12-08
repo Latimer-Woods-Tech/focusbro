@@ -1331,24 +1331,26 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:want to|wanna)\s+die\s+(?:laughing|(?:of|from)\s+(?:embarrassment|laughter|boredom|cringe|shame|curiosity))\b/g,
   /\b(?:end my|take my own)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support)\b/g,
   /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
-  /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|training|workshop|course|class|certification|seminar|study|research|literature|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king)\b/g,
+  /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|recovery|literacy|intervention|training|workshop|course|class|certification|seminar|study|research|literature|article|book|paper|essay|podcast|documentary|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king|rates?|statistics|data|trends?|history)\b/g,
   /\bkill myself\s+(?:laughing|working|at the gym|exercising|trying|over)\b/g,
   /\b(?:hurt|harm) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
   /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
 ]);
 
+const DISTRESS_META_TASK_PREFIX = /^(?:to\s+)?(?:read|reading|research|researching|study|studying|write|writing|draft|drafting|edit|editing|review|reviewing|teach|teaching|attend|attending|watch|watching|listen|listening|summarize|outline|annotate|cite|grade|present|presenting)\b.*\b(?:about|on|why|how|into|regarding|article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|report|policy|protocol|recovery|prevention|rates?|statistics|people|patients|clients|students|teens|youth)\b/;
+
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
-  /\b(?:want to|wanna) die\b/,
+  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still|so))?\s+)(?:want to|wanna) die(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week|in my sleep|here|so badly|(?:of|from)\s+(?:this|the)\b))/,
   /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:don'?t|do not) want to (?:live|be alive|be here)(?: anymore| any more| like this)?$/,
-  /\b(?:end my|take my own) life\b/,
-  /\bend it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week))/,
+  /(?:^|\b(?:i|i'?m|im|just|going to|gonna|about to|want to|wanna|need to|ready to|plan to|planning to|might)\s+)(?:end my|take my own) life(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week))/,
+  /(?:^|\b(?:i|i'?m|im|just|going to|gonna|about to|want to|wanna|need to|ready to)\s+)(?:want to\s+|wanna\s+)?end it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week))/,
   /\bkill myself\b/,
   /\b(?:hurt|harm) myself\b/,
-  /\bself\s?harm(?:ing)?\b/,
-  /\bsuicid(?:e|al)\b/,
-  /\bno reason to live\b/,
-  /\bbetter off dead\b/,
+  /(?:^|\b(?:i|i'?m|im|i feel|feel|feeling|am|been|so|still|stop|don'?t|do not|not|urge to|urges? to|want to|wanna|going to|gonna|thinking (?:about|of)|thoughts? of)\s+)(?:suicidal|self\s?harm(?:ing)?)(?=$|\s+(?:tonight|today|tomorrow|now|right now|again|anymore|any more|thoughts?|urges?))/,
+  /(?:^suicide$|\b(?:commit|committing|committed|contemplating|considering|attempt|attempting|thoughts? of|thinking (?:about|of)|plan(?:ning)?)\s+suicide\b)/,
+  /(?:^|\b(?:i have|i'?ve got|ive got|there'?s|there is)\s+)no reason to live(?=$|\s+(?:anymore|any more|like this))/,
+  /(?:^|\b(?:i'?m|im|i am|i'?d be|id be|i would be)\s+)better off dead\b/,
 ]);
 
 const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
@@ -1374,6 +1376,7 @@ export function isDistressSignalingWord(title) {
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
     if (!norm) continue;
+    if (DISTRESS_META_TASK_PREFIX.test(norm)) continue;
     for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
       norm = norm.replace(ex, ' ');
     }
