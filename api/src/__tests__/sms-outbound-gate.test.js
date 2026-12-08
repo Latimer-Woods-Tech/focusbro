@@ -32,14 +32,46 @@ async function realPushKeys() {
   return { env: { VAPID_PUBLIC_KEY: bytesToB64url(pubRaw), VAPID_PRIVATE_KEY: bytesToB64url(b64ToBytes(jwk.d)), JWT_SECRET: 's'.repeat(40) }, sub: { p256dh: bytesToB64url(new Uint8Array(await crypto.subtle.exportKey('raw', ua.publicKey))), auth: bytesToB64url(crypto.getRandomValues(new Uint8Array(16))) } };
 }
 
+function parseTomlSections(toml) {
+  const sections = new Map([['<root>', []]]);
+  let current = '<root>';
+  for (const rawLine of toml.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    const hdr = line.match(/^\[\[?([^\]]+?)\]\]?$/);
+    if (hdr) {
+      current = hdr[1].trim();
+      if (!sections.has(current)) sections.set(current, []);
+      continue;
+    }
+    sections.get(current).push(line);
+  }
+  return sections;
+}
+
+function findEnabledSmsSections(toml) {
+  const enabled = [];
+  for (const [name, lines] of parseTomlSections(toml).entries()) {
+    if (/\bSMS_OUTBOUND_ENABLED\s*=\s*(?:"1"|'1'|1\b|true\b)/i.test(lines.join('\n'))) {
+      enabled.push(name);
+    }
+  }
+  return enabled;
+}
+
 describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 / #443 MNO_PROVISIONED)', () => {
-  it('pins SMS_OUTBOUND_ENABLED = "1" in [env.production].vars and keeps default scope unpinned', () => {
+  it('pins SMS_OUTBOUND_ENABLED = "1" only in [env.production] and never in top-level [vars] or any other [env.*] section', () => {
     const toml = readFileSync(fileURLToPath(new URL('../../../wrangler.toml', import.meta.url)), 'utf8');
-    const defaultSection = toml.split(/^\[env\./m)[0] || '';
-    const prodSection = toml.split(/^\[env\.production\]/m)[1]?.split(/^\[/m)[0] || '';
-    expect(prodSection).toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"1"/);
-    expect(prodSection).not.toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"0"/);
-    expect(defaultSection).not.toMatch(/SMS_OUTBOUND_ENABLED\s*=\s*"1"/);
+    const sections = parseTomlSections(toml);
+    const prodLines = [...(sections.get('env.production') || []), ...(sections.get('env.production.vars') || [])].join('\n');
+    expect(prodLines).toMatch(/\bSMS_OUTBOUND_ENABLED\s*=\s*"1"/);
+    expect(prodLines).not.toMatch(/\bSMS_OUTBOUND_ENABLED\s*=\s*"0"/);
+    const enabled = findEnabledSmsSections(toml);
+    expect(enabled.length).toBeGreaterThan(0);
+    expect(enabled.every((s) => s === 'env.production' || s === 'env.production.vars')).toBe(true);
+    // Proof-of-rejection on the section scanner for top-level [vars] and non-prod [env.*]
+    expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production']);
+    expect(findEnabledSmsSections('[env.development]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['env.development']);
   });
 
   it('isSmsOutboundEnabled requires exact string "1"', () => {
@@ -304,5 +336,144 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard WHERE guard_key LIKE ? OR guard_key = 'unclear:ci_del_1'`).get(`phone:${pHash}:%`).n).toBe(0);
     expect(db.sqlite.prepare(`SELECT segments FROM sms_send_counters WHERE scope = 'global' AND bucket_date = '2026-07-06'`).get().segments).toBe(2);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard`).get().n).toBe(1);
+  });
+
+  it('P1: verifying a different phone B does NOT carry over phone A SMS opt-in; falls back to Push until B explicitly opts in', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    const handlers = {};
+    let lastOtp = null;
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+      sendVerificationSms: async (_env, _phone, msg) => {
+        const m = String(msg).match(/\b(\d{6})\b/);
+        lastOtp = m ? m[1] : null;
+        return true;
+      },
+    });
+    const envOn = { DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' };
+
+    // User previously opted in & verified +15557650001. Now verifies a DIFFERENT phone +15557650002 without submitting /api/consent for +15557650002.
+    const rCode = await handlers['POST /api/consent/phone/code'](new Request('https://focusbro.net/api/consent/phone/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: '+15557650002' }),
+    }), envOn);
+    expect(rCode.status).toBe(200);
+    expect(lastOtp).toMatch(/^\d{6}$/);
+    const rVer = await handlers['POST /api/consent/phone/verify'](new Request('https://focusbro.net/api/consent/phone/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: lastOtp }),
+    }), envOn);
+    expect(rVer.status).toBe(200);
+
+    seedCm(db, { id: 'ci_new_phone' });
+    const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spy);
+    const s1 = await runDueCheckins(envOn, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(s1.sent).toBe(1);
+
+    // Escalation on a push check-in also sends ZERO SMS to +15557650002 without fresh consent.
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES ('ci_esc_np', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    const esc1 = await runEscalations(envOn, { now: DAYTIME });
+    expect(esc1.escalated).toBe(0);
+    expect(telnyxCalls(spy)).toHaveLength(0);
+
+    // Once user explicitly submits SMS opt-in for +15557650002, SMS check-ins go to +15557650002.
+    const rOptIn = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', phone: '+15557650002', agree: true, timezone: 'UTC' }),
+    }), envOn);
+    expect(rOptIn.status).toBe(200);
+    expect(await rOptIn.json()).toMatchObject({ ok: true, phone_verified: true, status: 'granted' });
+
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ci_after_optin', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending')`);
+    const spy2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy2);
+    const s2 = await runDueCheckins(envOn, { now: DAYTIME });
+    expect(s2.sent).toBe(1);
+    expect(telnyxCalls(spy2)).toHaveLength(1);
+    expect(JSON.parse(telnyxCalls(spy2)[0][1].body).to).toBe('+15557650002');
+
+    // Consent-first-then-verify on a third phone +15557650003 preserves consent on +15557650003.
+    await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', phone: '+15557650003', agree: true, timezone: 'UTC' }),
+    }), envOn);
+    await handlers['POST /api/consent/phone/code'](new Request('https://focusbro.net/api/consent/phone/code', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: '+15557650003' }),
+    }), envOn);
+    await handlers['POST /api/consent/phone/verify'](new Request('https://focusbro.net/api/consent/phone/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: lastOtp }),
+    }), envOn);
+    expect(db.sqlite.prepare(`SELECT status, phone FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'granted', phone: '+15557650003',
+    });
+  });
+
+  it('P1: eliminates TOCTOU when users.phone changes to unverified after evaluateContactGate passes', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    seedCm(db, { id: 'ci_race' });
+
+    let gatePhoneReads = 0;
+    const racingDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/SELECT phone.*FROM users WHERE id = \?/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  gatePhoneReads++;
+                  if (gatePhoneReads === 1) {
+                    // Concurrent request mutates users.phone to unverified right after evaluateContactGate succeeds!
+                    db.sqlite.exec(`UPDATE users SET phone = '+15557659999', phone_verified_at = NULL WHERE id = 'u1'`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+    vi.stubGlobal('fetch', spy);
+    const summary = await runDueCheckins({ DB: racingDb, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+    expect(summary.sent).toBe(1);
+
+    // Same TOCTOU protection on runEscalations: zero Telnyx calls when phone becomes unverified mid-pass.
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = datetime('now') WHERE id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES ('ci_esc_race', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    gatePhoneReads = 0;
+    const escSpy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', escSpy);
+    const esc = await runEscalations({ DB: racingDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(escSpy)).toHaveLength(0);
+    expect(esc.escalated).toBe(0);
+    expect(esc.skipped).toBe(1);
+  });
+
+  it('P1: dormant runReturnNudges is Push-only and sends ZERO Telnyx SMS even when SMS_OUTBOUND_ENABLED === "1"', async () => {
+    seedCm(db, { title: 'stretch', ch: 'push', status: 'kept', start: '2026-06-20T15:00:00.000Z', sched: '2026-06-20T15:30:00.000Z', delivered: '2026-06-20T15:30:00.000Z' });
+    db.sqlite.exec(`UPDATE commitment_checkins SET responded_at = '2026-06-20T15:35:00.000Z';
+      INSERT INTO analytics_events (user_id, event_type, created_at) VALUES ('u1', 'commitment_created', '2026-06-20 15:00:00');`);
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const noPush = await runReturnNudges({ DB: db, KV_CACHE: makeKV(), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(noPush).toMatchObject({ scanned: 1, nudged: 0, skipped: 1 });
   });
 });

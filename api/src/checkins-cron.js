@@ -26,7 +26,8 @@ import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
 import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
-import { isProUser, recheckDueProRefunds } from './pro.js';
+import { hasVerifiedTextChannel } from './phone-verify.js';
+import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
 const SMS_METER = Symbol('tickSmsMeter');
 import { generateUUID } from './middleware.js';
@@ -283,7 +284,7 @@ export async function deliverCheckin(env, row) {
   if (channel === 'text') {
     const smsPrefix = buildSmsCheckinPrefix({ opener, title: row.title, persona, seed: row.checkin_id ?? row.commitment_id });
     const smsSuffix = smsReplyStopHint(smsPrefix, checkinReplyHint(persona, { title: row.title }));
-    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO });
+    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO, expectedPhone: row._verifiedPhone || null });
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
       if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
@@ -494,9 +495,15 @@ async function deliverText(env, row, message, opts = {}) {
     return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
   }
   if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) return { status: 'skipped', detail: 'text_not_configured' };
-  const user = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(row.user_id).first();
+  const expectedPhone = (opts && typeof opts.expectedPhone === 'string' && opts.expectedPhone.trim())
+    || (row && typeof row._verifiedPhone === 'string' && row._verifiedPhone.trim())
+    || null;
+  const user = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(row.user_id).first();
   const to = user && typeof user.phone === 'string' ? user.phone.trim() : '';
   if (!to) return { status: 'skipped', detail: 'no_phone' };
+  if (!hasVerifiedTextChannel(user) || (expectedPhone && to !== expectedPhone)) {
+    return { status: 'skipped', detail: 'phone_unverified', fallbackToPush: true };
+  }
   const suffix = typeof opts.suffix === 'string' ? opts.suffix : '';
   const outboundText = fitSingleSegmentSms(message, suffix, { separator: suffix ? '\n' : '', normalizeTypographyIfNeeded: true });
   const cap = await reserveSmsSegments(env, { scopeKey: row.user_id || to, secondaryScopeKey: to, segments: 1, nowISO: opts.nowISO });
@@ -622,7 +629,8 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // channel — the same push fallback applies (hasVerifiedTextChannel's SQL twin).
     const textNotPro = scanned.channel === 'text' && !Number(scanned.is_pro);
     const textUnverified = scanned.channel === 'text' && !textNotPro && !Number(scanned.phone_ok);
-    const row = (textNotPro || textUnverified) ? { ...scanned, channel: 'push' } : scanned;
+    let textPhoneConsentReset = false;
+    let row = (textNotPro || textUnverified) ? { ...scanned, channel: 'push' } : scanned;
 
     // CONSENT BY CONSTRUCTION (TCPA): text/voice cannot send without granted
     // consent, inside recipient quiet hours, or after opt-out. Push is app UX,
@@ -641,7 +649,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         continue;
       }
       if (gate.skip) {
-        outcome = { status: 'skipped', detail: gate.skip };
+        if (gate.fallbackToPush && row.channel === 'text') {
+          textPhoneConsentReset = true;
+          row = { ...row, channel: 'push' };
+        } else {
+          outcome = { status: 'skipped', detail: gate.skip };
+        }
+      } else if (gate.verifiedPhone) {
+        row = { ...row, _verifiedPhone: gate.verifiedPhone };
       }
     } catch (err) {
       outcome = { status: 'failed', detail: (err && err.message) || 'consent_gate_error' };
@@ -726,6 +741,9 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       }
       if (textUnverified && outcome.status === 'skipped') {
         outcome = { ...outcome, detail: `phone_unverified_${outcome.detail}` };
+      }
+      if (textPhoneConsentReset && outcome.status === 'skipped') {
+        outcome = { ...outcome, detail: `no_consent_${outcome.detail}` };
       }
     }
 
@@ -1012,7 +1030,7 @@ export async function runEscalations(rawEnv, opts = {}) {
           // somehow absent — mirrors deliverCheckin's nudge seeding.
           const escPrefix = buildSmsCheckinPrefix({ opener: '', title: row.title, persona, seed: row.checkin_id ?? row.commitment_id, isEscalation: true });
           const escSuffix = smsReplyStopHint(escPrefix, checkinReplyHint(persona, { title: row.title }));
-          outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now });
+          outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now, expectedPhone: gate.verifiedPhone || null });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
         }
@@ -1425,25 +1443,13 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const opener = coach ? safeCoachOpener(coach.script) : '';
     const timezone = (pref && pref.timezone) || 'UTC';
 
-    // Pick a reachable channel: push first (subscribed, no TCPA), else text if
-    // consent was granted. No channel at all → nothing to reach them on. For a
-    // text we also carry the consent row's timezone — the phone's jurisdiction —
-    // because that, not the commitment zone, is the clock that locates the
-    // recipient for the night guard below.
-    let channel = null;
-    let consentTimezone = null;
+    // Dormant return nudges deliver over Push only (never unsolicited outbound SMS:
+    // the 10DLC/TCPA opt-in disclosure covers scheduled check-ins at chosen times
+    // plus one follow-up on an unanswered check-in, never multi-day dormancy texts).
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub) channel = 'push';
-    // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
-    // no push subscription is simply not reached (latched below, no SMS).
-    else if (await isProUser(env, userId)) {
-      const consented = await env.DB.prepare(
-        `SELECT timezone FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' LIMIT 1`
-      ).bind(userId).first();
-      if (consented) { channel = 'text'; consentTimezone = consented.timezone || null; }
-    }
+    const channel = sub ? 'push' : null;
 
     if (!channel) {
       // Latch so we don't rescan every tick; resets naturally on their return.
@@ -1480,37 +1486,15 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     // consent-tz-3am SMS through whenever the two zones differed and quiet hours
     // were unset. Consent tz missing → fall back to the commitment zone (then UTC
     // inside withinReturnDaytime).
-    const guardTimezone = channel === 'text' ? (consentTimezone || timezone) : timezone;
-    if (!withinReturnDaytime(now, guardTimezone)) {
+    if (!withinReturnDaytime(now, timezone)) {
       // FBQ-07b: hold until the daytime window opens, so a night full of deferred people never fills the batch.
-      await holdReturnNudge(env, userId, nextInstantWhere(now, (iso) => withinReturnDaytime(iso, guardTimezone)));
+      await holdReturnNudge(env, userId, nextInstantWhere(now, (iso) => withinReturnDaytime(iso, timezone)));
       summary.deferred++; continue;
     }
-    if (channel === 'push') {
-      try {
-        outcome = await deliverReturnPush(env, userId, message);
-      } catch (err) {
-        outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
-      }
-    } else {
-      // Text passes the same TCPA gate as every text (consent + quiet hours). A
-      // quiet-hours defer leaves the user eligible for a later tick (no latch).
-      let gate;
-      try {
-        gate = await evaluateContactGate(env, { userId, channel: 'text', nowISO: now });
-      } catch (err) {
-        gate = { skip: (err && err.message) || 'consent_gate_error' };
-      }
-      if (gate.defer) { await holdReturnNudge(env, userId, gate.until); summary.deferred++; continue; }
-      if (gate.skip) {
-        outcome = { status: 'skipped', detail: gate.skip };
-      } else {
-        try {
-          outcome = await deliverText(env, { user_id: userId }, message, { suffix: '', nowISO: now });
-        } catch (err) {
-          outcome = { status: 'failed', detail: (err && err.message) || 'return_text_error' };
-        }
-      }
+    try {
+      outcome = await deliverReturnPush(env, userId, message);
+    } catch (err) {
+      outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
     }
 
     // Latch on any terminal outcome (sent / skipped / failed): one attempt per

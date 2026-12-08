@@ -66,7 +66,7 @@ export function proFeatureList() {
 export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it\u2019s yours to keep.`; }
 export function proFreeStaysCopy() { return 'Everything you use for free today stays free.'; }
 export function proUnavailableCopy() { return 'Pro is not available right now. Everything you already use keeps working — check back soon.'; }
-export function proActiveCopy() { return 'You\u2019re Pro. Text check-ins, one follow-up on an unanswered check-in, your full weekly report, and saved mixes are on now.'; }
+export function proActiveCopy() { return 'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (plus one follow-up if you don\u2019t reply to one) are ready whenever you verify your number and turn them on.'; }
 export function proActiveNativeCopy() { return 'Pro is active on this account.'; }
 export function proInactiveNativeCopy() { return 'Pro isn\u2019t active on this account.'; }
 export function proSignedOutCopy() { return 'Pro lives on your account, so it follows you to every device. Start one in a second — no email needed.'; }

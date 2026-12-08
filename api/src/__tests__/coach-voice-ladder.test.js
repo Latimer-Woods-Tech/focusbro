@@ -30,8 +30,14 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { runEscalations, runReturnNudges } from '../checkins-cron.js';
+import { sendWebPush } from '../webpush.js';
 
-const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' };
+vi.mock('../webpush.js', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, sendWebPush: vi.fn(async () => ({ ok: true, status: 201 })) };
+});
+
+const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111', VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv' };
 const GRANTED = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' };
 
 // Copy markers (from accountability.js escalationCopy / returnNudgeCopy).
@@ -115,14 +121,14 @@ function makeReturnDB({ candidates = [], pref = { persona: 'ally', timezone: 'UT
         bind(...a) { params = a; return stmt; },
         async all() {
           if (/FROM analytics_events e/.test(sql)) return { results: candidates };
-          if (/FROM push_subscriptions/.test(sql)) return { results: [] };
+          if (/FROM push_subscriptions/.test(sql)) return { results: [{ endpoint: 'https://push.example/u9', p256dh: 'p', auth: 'a' }] };
           return { results: [] };
         },
         async first() {
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
           if (/FROM coach_clients cc/.test(sql)) return resolveCoach(params[0]);
           if (/FROM commitments/.test(sql)) return pref;
-          if (/SELECT 1 FROM push_subscriptions/.test(sql)) return null; // force text channel
+          if (/SELECT 1 FROM push_subscriptions/.test(sql)) return { 1: 1 }; // return nudges are Push-only
           if (/SELECT timezone FROM contact_consent/.test(sql)) return (textConsent && textConsent.status === 'granted') ? { timezone: textConsent.timezone ?? null } : null;
           if (/SELECT status.*FROM contact_consent/s.test(sql)) return textConsent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
@@ -145,9 +151,15 @@ const cand = (over = {}) => ({ user_id: 'u9', last_event_at: '2026-07-01T09:00:0
 
 /** Run one pass and return the single text body Telnyx was asked to send. */
 async function sentBody(fn, env, opts) {
+  vi.mocked(sendWebPush).mockClear();
   const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
   vi.stubGlobal('fetch', fetchSpy);
   const summary = await fn(env, opts);
+  if (fn === runReturnNudges) {
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const pushBody = vi.mocked(sendWebPush).mock.calls.length ? vi.mocked(sendWebPush).mock.calls[0][2].body : null;
+    return { summary, body: pushBody, calls: vi.mocked(sendWebPush).mock.calls.length };
+  }
   const body = fetchSpy.mock.calls.length ? JSON.parse(fetchSpy.mock.calls[0][1].body).text : null;
   return { summary, body, calls: fetchSpy.mock.calls.length };
 }

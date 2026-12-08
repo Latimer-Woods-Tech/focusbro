@@ -200,7 +200,7 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
       'Your scheduled check-ins arrive by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.'
     );
     expect(proActiveCopy()).toBe(
-      'You\u2019re Pro. Text check-ins, one follow-up on an unanswered check-in, your full weekly report, and saved mixes are on now.'
+      'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (plus one follow-up if you don\u2019t reply to one) are ready whenever you verify your number and turn them on.'
     );
     expect(proCeilingNoteCopy()).toBe(
       'Text follow-ups are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'

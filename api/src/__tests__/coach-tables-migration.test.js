@@ -146,7 +146,7 @@ suite('FBQ-10: coach onboarding → roster → cron voice on the real tables', (
     //    coach_checkin_config) resolves, so the client's check-in leads with
     //    the coach's line. Asserted over the text channel, whose body is the
     //    whole composed message.
-    env.DB.sqlite.prepare('UPDATE users SET phone = ? WHERE id = ?').run('+15557654321', client.userId);
+    env.DB.sqlite.prepare('UPDATE users SET phone = ?, phone_verified_at = CURRENT_TIMESTAMP WHERE id = ?').run('+15557654321', client.userId);
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', fetchSpy);
     const out = await deliverCheckin({ ...env, TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111' }, {

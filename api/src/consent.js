@@ -338,12 +338,16 @@ export async function evaluateContactGate(env, { userId, channel, nowISO } = {})
   if (!CONSENT_CHANNELS.includes(channel)) return { allow: true };
 
   const row = await env.DB.prepare(
-    `SELECT status, quiet_start, quiet_end, timezone
+    `SELECT status, phone, revoke_source, quiet_start, quiet_end, timezone
        FROM contact_consent WHERE user_id = ? AND channel = ?`
   ).bind(userId, channel).first();
 
   if (!row) return { skip: 'no_consent' };
-  if (row.status === 'revoked') return { skip: 'opted_out' };
+  if (row.status === 'revoked') {
+    return row.revoke_source === 'phone_changed'
+      ? { skip: 'no_consent', fallbackToPush: true }
+      : { skip: 'opted_out' };
+  }
   if (row.status !== 'granted') return { skip: 'no_consent' };
 
   // FBQ-12: consent alone is not enough — the number must be VERIFIED (a code
@@ -351,13 +355,20 @@ export async function evaluateContactGate(env, { userId, channel, nowISO } = {})
   // to push or skip with this reason. Never throws on a missing user row.
   const who = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(userId).first();
   if (!hasVerifiedTextChannel(who)) return { skip: 'phone_unverified' };
+  const verifiedPhone = String(who.phone).trim();
+  const consentedPhone = row.phone && typeof row.phone === 'string' ? row.phone.trim() : '';
+  if (consentedPhone && consentedPhone !== verifiedPhone) {
+    return { skip: 'no_consent', fallbackToPush: true };
+  }
 
   if (isWithinQuietHours(nowISO, row.timezone, row.quiet_start, row.quiet_end)) {
     // `until`: the instant the window ends, so the cron can park the row until then (FBQ-06).
     const until = nextInstantWhere(nowISO, (iso) => !isWithinQuietHours(iso, row.timezone, row.quiet_start, row.quiet_end));
     return { defer: 'quiet_hours', until };
   }
-  return { allow: true };
+  const allowed = { allow: true };
+  Object.defineProperty(allowed, 'verifiedPhone', { value: verifiedPhone, enumerable: false });
+  return allowed;
 }
 
 // ── TELNYX INBOUND SIGNATURE (Ed25519) ───────────────────────
@@ -698,8 +709,10 @@ export function registerConsentRoutes(router, ctx) {
         const res = await env.DB.prepare(
           `UPDATE contact_consent
               SET status = 'granted', revoked_at = NULL, revoke_source = NULL, updated_at = datetime('now')
-            WHERE user_id = ? AND channel = 'text' AND status = 'revoked'`
-        ).bind(user.id).run();
+            WHERE user_id = ? AND channel = 'text' AND status = 'revoked'
+              AND COALESCE(revoke_source, '') != 'phone_changed'
+              AND (phone IS NULL OR phone = ?)`
+        ).bind(user.id, phone).run();
         if (res && res.meta && res.meta.changes) {
           await sendSms(env, phone, optInConfirmCopy(), undefined, { inboundLoopGuard: true, scopeKey: user.id, nowISO: inboundNowISO });
           return finish({ ok: true, action: 'opted_in' });

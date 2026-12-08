@@ -340,7 +340,7 @@ realSuite('check-ins by text are Pro — runDueCheckins on the real schema', () 
   });
 });
 
-realSuite('the return-nudge text fallback is Pro — runReturnNudges on the real schema', () => {
+realSuite('dormant return nudges are push-only (never unsolicited SMS) — runReturnNudges on the real schema', () => {
   let db;
   beforeEach(() => {
     db = makeMigratedD1();
@@ -355,11 +355,13 @@ realSuite('the return-nudge text fallback is Pro — runReturnNudges on the real
     s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'paid', 'cs_paid', 'paid', '2026-06-01T00:00:00.000Z')`);
   });
 
-  it('a FREE person with no push subscription is never texted; a PRO person is', async () => {
+  it('neither a FREE person nor a PRO person without a push subscription is ever texted by a dormant return nudge', async () => {
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
     const s = await runReturnNudges({ DB: db, KV_CACHE: makeKV(), ...TELNYX_ENV }, { now: DAYTIME });
     expect(s.scanned).toBe(2);
-    expect(telnyxCalls(spy).map(([, init]) => JSON.parse(init.body).to)).toEqual(['+15557650002']);
+    expect(s.nudged).toBe(0);
+    expect(s.skipped).toBe(2);
+    expect(telnyxCalls(spy)).toHaveLength(0);
   });
 });
