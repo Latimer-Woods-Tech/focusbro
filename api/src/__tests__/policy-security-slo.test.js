@@ -217,7 +217,15 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].body).not.toContain('123-4567');
     expect(payloads[0].body).not.toContain('1(555)987-6543');
     expect(payloads[0].body).not.toContain('987-6543');
-    expect(payloads[0].body).toContain('usHyphen [REDACTED_PHONE] usParen1 [REDACTED_PHONE] paren [REDACTED_PHONE]');
+    const sentryEvent = JSON.parse(payloads[0].body.trim().split('\n')[2]);
+    const excVal = sentryEvent.exception.values[0].value;
+    const stackFn = sentryEvent.exception.values[0].stacktrace.frames[0].function;
+    expect(excVal).toContain('usHyphen [REDACTED_PHONE] usParen1 [REDACTED_PHONE] paren [REDACTED_PHONE]');
+    expect(excVal).not.toContain('1555-123-4567');
+    expect(excVal).not.toContain('1(555)987-6543');
+    expect(excVal).not.toContain('(415) 555-0100');
+    expect(stackFn).toContain('usHyphen [REDACTED_PHONE] usParen1 [REDACTED_PHONE] paren [REDACTED_PHONE]');
+    expect(stackFn).not.toContain('1555-123-4567');
     expect(payloads[0].body).not.toContain('(415) 555-0100');
     expect(payloads[0].body).not.toContain('555-0100');
     expect(payloads[0].body).not.toContain('+44 20 7946 0958');
