@@ -1394,6 +1394,7 @@ export function isDistressSignalingWord(title) {
     .toLowerCase()
     .replace(/[\u2018\u2019\u02bc`]/g, "'")
     .replace(/,\s*(?=(?:who|that|which)\b)/g, ' ')
+    .replace(/[.!?;,\n\r\u2014\u2013]+\s*(?=(?:(?:and|but)\s+)?(?:so\s+(?:am|do|would|did|have|was)\s+i|i(?:'?m|\s+(?:am|do|would|did|have|was|feel))\s+(?:too|also|as\s+well)|me\s+(?:too|neither|either|as\s+well)|same\s+(?:for\s+me|with\s+me|here))\b)/g, ' ')
     .split(/[.!?;,\n\r\u2014\u2013]+/);
   for (const rawClause of clauses) {
     let norm = rawClause
@@ -1418,7 +1419,7 @@ export function isDistressSignalingWord(title) {
       if (/\b(?:someone|anyone|person|people|folks)\b/.test(match) && /\bi(?:'?m|'?ve|'?d|'?ll)?\b/.test(before) && !/\b(?:help(?:ing)?|call(?:ing)?|text(?:ing)?|visit(?:ing)?|support(?:ing)?|assist(?:ing)?|counsel(?:ing)?|treat(?:ing)?|coach(?:ing)?|mentor(?:ing)?|guid(?:e|ing)|sav(?:e|ing)|protect(?:ing)?|comfort(?:ing)?|consol(?:e|ing)|check(?:ing)?\s+on|talk(?:ing)?\s+(?:to|with)|speak(?:ing)?\s+(?:to|with)|listen(?:ing)?\s+to|reach(?:ing)?\s+out\s+to|car(?:e|ing)\s+for|pray(?:ing)?\s+for|worry(?:ing)?\s+about|writ(?:e|ing)\s+about|read(?:ing)?\s+about|learn(?:ing)?\s+about|research(?:ing)?|study(?:ing)?|interview(?:ing)?|know|knew|met|meet(?:ing)?|see(?:ing)?|saw|watch(?:ing)?|hear(?:d)?\s+about|why|how|when|where|whether|if)(?:\s+(?:my|a|an|the|this|that|our|their|some|any|other))?\s*$/.test(before)) {
         return match;
       }
-      if (/^\s+and\s+so\s+(?:am|do)\s+i\b/.test(after)) {
+      if (/^\s+(?:(?:and|but)\s+)?(?:so\s+(?:am|do|would|did|have|was)\s+i|i(?:'?m|\s+(?:am|do|would|did|have|was|feel))\s+(?:too|also|as\s+well)|me\s+(?:too|neither|either|as\s+well)|same\s+(?:for\s+me|with\s+me|here))\b/.test(after)) {
         return match;
       }
       return ' ';
