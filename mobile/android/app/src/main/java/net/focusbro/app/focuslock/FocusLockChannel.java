@@ -124,7 +124,7 @@ public final class FocusLockChannel {
                 }
                 case "ticked":
                     // A dateless event: the date is stamped natively (spec r4 §2.7, jc-privacy #34901).
-                    store.ticked(clock.today());
+                    if (store.ticked(clock.today()) && onChange != null) onChange.run();
                     return status(store, clock);
                 default:
                     // completeManual, skipToday, disable and anything else are NOT web operations.

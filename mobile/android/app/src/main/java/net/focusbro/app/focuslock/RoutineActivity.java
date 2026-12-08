@@ -44,10 +44,16 @@ public final class RoutineActivity extends Activity {
                 col.addView(text((done[i] ? "✓ " : "○ ") + name, 18, false));
                 if (s.kind == Routine.Kind.MANUAL && !done[i]) {
                     final int index = i;
-                    col.addView(button("I did it", () -> store.completeManual(Prefs.today(), index)));
+                    col.addView(button("I did it", () -> {
+                        store.completeManual(Prefs.today(), index);
+                        RoutineAlarm.schedule(this, r);
+                    }));
                 }
             }
-            col.addView(button("Skip today", () -> store.skipToday(Prefs.today())));
+            col.addView(button("Skip today", () -> {
+                store.skipToday(Prefs.today());
+                RoutineAlarm.schedule(this, r);
+            }));
             col.addView(button("Turn routine off", () -> {
                 store.disable();
                 RoutineAlarm.cancel(this);

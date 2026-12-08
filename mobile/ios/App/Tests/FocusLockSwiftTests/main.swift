@@ -169,6 +169,51 @@ runSuite("FileBackedRoutineKv enforces synchronous isExcludedFromBackup=true on 
     reopened.disable()
     check(!FileManager.default.fileExists(atPath: fileKv.fileURL.path), "routine.plist deleted from disk on disable")
     check(!FileManager.default.fileExists(atPath: fileKv.directoryURL.path), "backing directory deleted from disk on disable")
+
+    // Law 1 P2-2 fail-closed cleanup proof: if backup exclusion throws AFTER routine.plist is written,
+    // both routine.plist and its backing directory MUST be removed (removing either removeItem in catch fails this test).
+    var sawDirectoryExclusion = false
+    var plistExistedBeforeThrow = false
+    let failingFileKv = FileBackedRoutineKv(
+        baseDirectory: tempBase,
+        purgeLegacyUserDefaultsSuite: false,
+        excludeFromBackup: { url in
+            if url.lastPathComponent == FileBackedRoutineKv.fileName {
+                plistExistedBeforeThrow = FileManager.default.fileExists(atPath: url.path)
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            sawDirectoryExclusion = true
+        }
+    )
+    let failingStore = RoutineStore(kv: failingFileKv)
+    failingStore.save(routine)
+    check(sawDirectoryExclusion && plistExistedBeforeThrow, "routine.plist was written to disk before file backup exclusion threw")
+    check(!FileManager.default.fileExists(atPath: failingFileKv.fileURL.path), "fail-closed catch deleted routine.plist after exclusion throw")
+    check(!FileManager.default.fileExists(atPath: failingFileKv.directoryURL.path), "fail-closed catch deleted backing directory after exclusion throw")
+    check(failingStore.load() == nil, "store reads nil after fail-closed write cleanup")
+
+    // Also verify RoutineStore's injectable excludeFromBackup convenience initializer directly
+    let tempBase2 = FileManager.default.temporaryDirectory
+        .appendingPathComponent("focuslock-test-store-inject-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempBase2) }
+    let expectedDir2 = tempBase2.appendingPathComponent(RoutineStore.suiteName, isDirectory: true)
+    let expectedFile2 = expectedDir2.appendingPathComponent(FileBackedRoutineKv.fileName, isDirectory: false)
+    var conveniencePlistExisted = false
+    let injectedStore = RoutineStore(
+        baseDirectory: tempBase2,
+        purgeLegacyUserDefaultsSuite: false,
+        excludeFromBackup: { url in
+            if url.lastPathComponent == FileBackedRoutineKv.fileName {
+                conveniencePlistExisted = FileManager.default.fileExists(atPath: url.path)
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+    )
+    injectedStore.save(routine)
+    check(conveniencePlistExisted, "RoutineStore injectable excludeFromBackup ran after plist write")
+    check(!FileManager.default.fileExists(atPath: expectedFile2.path), "RoutineStore fail-closed cleanup removed routine.plist")
+    check(!FileManager.default.fileExists(atPath: expectedDir2.path), "RoutineStore fail-closed cleanup removed directory")
+    check(injectedStore.load() == nil, "RoutineStore reads nil after fail-closed exclusion error")
 }
 
 // 3. Early skip before wake time cancels today's pending background notification while keeping tomorrow..N armed
@@ -407,6 +452,60 @@ runSuite("Pre-wake completion, post-wake .daily restoration, and Law 1 delayed-c
     check(fakeCenter.pending.count == 1, "newer sync re-enabled .daily reminder")
     delayedCancelSweep(["net.focusbro.app.focuslock.morning.daily"])
     check(fakeCenter.pending.count == 1, "stale cancel sweep does not delete reminder from newer sync generation")
+
+    // Law 1 P2-1 enabled-replacement delayed-add race proof #4:
+    // Sync A (07:00) submits .morning.daily and pauses in addPlanned; Sync B (08:30, store STILL ENABLED) completes
+    // while A is in flight; then A's late XPC add/completion arrives. Coordinator MUST protect and restore B's 08:30
+    // .morning.daily trigger (never deleting .morning.daily and never leaving it stuck at 07:00).
+    let routine0700 = try Routine.of(hour: 7, minute: 0, rawSteps: [("today-list", "")])
+    let routine0830 = try Routine.of(hour: 8, minute: 30, rawSteps: [("today-list", "")])
+    store.save(routine0700)
+    fakeCenter.deferAddPlanned = true
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar) // Sync A (07:00, paused in addPlanned)
+    check(fakeCenter.queuedAddCompletions.count == 1, "Sync A (07:00) addPlanned held in flight")
+    let delayedSyncAAdd = fakeCenter.queuedAddCompletions.removeFirst()
+    fakeCenter.deferAddPlanned = false
+
+    store.save(routine0830)
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar) // Sync B (08:30, completes immediately)
+    check(
+        fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.hour == 8
+            && fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.minute == 30,
+        "Sync B scheduled .morning.daily at 08:30 while Sync A was still in flight"
+    )
+
+    delayedSyncAAdd() // Late XPC delivery + completion from superseded Sync A (07:00)
+    check(
+        fakeCenter.pending.keys.sorted() == ["net.focusbro.app.focuslock.morning.daily"],
+        "late Sync A completion must NOT delete Sync B's active .morning.daily notification"
+    )
+    check(
+        fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.hour == 8
+            && fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.minute == 30,
+        "late Sync A completion restores Sync B's 08:30 .morning.daily trigger rather than leaving stale 07:00"
+    )
+
+    // Law 1 P2-1 non-overlapping identifier scrub proof #5:
+    // Sync A submits 4 dated pre-wake slots (06:15, skipped today) and pauses in addPlanned; Sync B runs post-wake (08:30)
+    // and schedules steady-state .morning.daily; when A's 4 late completions arrive, A's unowned dated slots are scrubbed
+    // while B's active .morning.daily remains untouched.
+    store.save(routine0830)
+    store.skipToday(today: "2026-12-08")
+    fakeCenter.deferAddPlanned = true
+    coordinator.sync(client: fakeCenter, store: store, now: { at0615 }, calendar: utcCalendar) // Sync A (4 dated slots paused)
+    check(fakeCenter.queuedAddCompletions.count == 4, "Sync A queued 4 pre-wake dated addPlanned calls")
+    let delayedDatedAdds = fakeCenter.queuedAddCompletions
+    fakeCenter.queuedAddCompletions.removeAll()
+    fakeCenter.deferAddPlanned = false
+
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar) // Sync B (post-wake .morning.daily)
+    for finishDatedAdd in delayedDatedAdds { finishDatedAdd() }
+    check(
+        fakeCenter.pending.keys.sorted() == ["net.focusbro.app.focuslock.morning.daily"]
+            && fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.hour == 8
+            && fakeCenter.pending["net.focusbro.app.focuslock.morning.daily"]?.minute == 30,
+        "late dated completions from Sync A are scrubbed while Sync B's active .morning.daily (08:30) stays armed"
+    )
 
     // Law 1 64-notification budget & error flag proof: 62 existing check-ins leave only 2 slots for a 4-slot pre-wake skip
     store.save(routine)
