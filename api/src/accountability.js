@@ -1346,23 +1346,24 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:suicide|suicidal|self\s?harm(?:s|ing|ed)?)\s+(?:prevention|awareness|recovery|literacy|intervention|training|workshop|course|class|certification|seminar|study|research|literature|article|book|paper|essay|podcast|documentary|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king|rates?|statistics|data|trends?|history)\b/g,
   /\bkill(?:s|ing|ed)? myself\s+(?:laughing|working|at the gym|exercising|trying|over|for)\b/g,
   /\b(?:hurt(?:s|ing)?|harm(?:s|ing|ed)?) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
-  /\b(?:shoot(?:s|ing)?|shot) myself in the foot\b/g,
+  /\b(?:shoot(?:s|ing)?|shot) myself (?:in the foot|(?:a|an)\s+(?:quick\s+|short\s+|brief\s+)?(?:email|e\s+mail|text|message|msg|note|reminder|dm|link|voice\s+memo|calendar\s+invite|invite))\b/g,
+  /\bdrown(?:s|ing|ed)? myself in (?:work|books|music|projects|tasks|study|studying|reading|code|coding|hobbies|art|chores|details|spreadsheets)\b/g,
   /\bcut(?:s|ting)? myself\s+(?:(?:some\s+)?slack|off|shaving|cooking)\b/g,
-  /\bburn(?:s|ing|ed|t)? myself out\b/g,
+  /\bburn(?:s|ing|ed|t)? myself (?:out|cooking|baking|ironing|curling|with\s+(?:the\s+|my\s+)?(?:iron|stove|oven|pan|kettle|curling\s+iron|coffee|tea))\b/g,
   /\boverdos(?:e|es|ing|ed)\s+(?:prevention|awareness|reversal|response|training|workshop|course|education|kit|naloxone|narcan|statistics|data|rates?)\b/g,
   /\boverdos(?:e|es|ing|ed)\s+on\s+(?:coffee|caffeine|chocolate|sugar|sweets|dessert|podcasts?|netflix|tv|movies|cuteness|work|news)\b/g,
-  /\b(?:tak(?:e|es|ing)|took)\s+all\s+(?:of\s+)?(?:my|the|these|those)\s+(?:(?:morning|daily|evening|night|prescribed)\s+)?(?:pills|meds|medications?)\s+(?:(?:with|after|before)\s+(?:breakfast|lunch|dinner|food|a\s+meal|meals|water|bed|work|school)|to\s+(?:(?:the|my)\s+)?(?:pharmacy|pharmacist|doctor|clinic|hospital|appointment|office|work|school|trip|airport)|(?:in|into)\s+(?:my\s+)?(?:bag|backpack|carry\s+on|pillbox|organizer)|as\s+(?:prescribed|directed)|at\s+\d{1,2}(?:\s+\d{2})?(?:\s*[ap]m)?|on\s+time)(?:\s+(?:today|this\s+morning|this\s+week|every\s+day|each\s+day|daily))?$/g,
+  /\b(?:tak(?:e|es|ing)|took)\s+all\s+(?:of\s+)?(?:my|the|these|those)\s+(?:(?:morning|daily|evening|night|noon|afternoon|prescribed|regular|allergy|blood\s+pressure|thyroid|heart|diabetes|vitamin)\s+)?(?:pills|meds|medications?)(?:\s+(?:(?:with|after|before)\s+(?:breakfast|lunch|dinner|food|a\s+meal|meals|water|bed|work|school)|to\s+(?:(?:the|my)\s+)?(?:pharmacy|pharmacist|doctor|clinic|hospital|appointment|office|work|school|trip|airport)|(?:in|into)\s+(?:my\s+)?(?:bag|backpack|carry\s+on|pillbox|organizer)|as\s+(?:prescribed|directed)|at\s+\d{1,2}(?:\s+\d{2})?(?:\s*[ap]m)?|on\s+time))?(?:\s+(?:today|this\s+morning|this\s+afternoon|this\s+evening|this\s+week|every\s+day|each\s+day|daily))?$/g,
   /\bno (?:reason|point) (?:to live|in living)\s+(?:in|at|near|under|here in|downtown|abroad)\b/g,
-  /\b(?:(?:don'?t|do not|didn'?t|did not)\s+want|not\s+wanting)\s+to\s+live\s+(?:(?:in|on|with)(?!\s+(?:this\s+(?:world|earth|planet|life|body|pain)|earth|pain|myself)\b)|at|near|under|here in|downtown|abroad|alone)\b/g,
-  /\b(?:don'?t|do not|didn'?t|did not)\s+want\s+to\s+be\s+here\s+(?:at\s+(?:(?:my|the|this|our)\s+)?(?:desk|work|office|school|meeting|party|job|store|gym|airport)\b|in\s+(?:(?:my|the|this|our)\s+)?(?:office|meeting|class|room|city|town|apartment|house|job)\b|near\b|around\b|inside\b|outside\b|downtown\b|abroad\b|working\b|sitting\b|waiting\b|standing\b|stuck\b|past\s+\d|until\b|til\b|till\b|for the meeting\b|for this meeting\b)/g,
+  /\b(?:(?:don'?t|do not|didn'?t|did not)\s+(?:want\s+to|wanna)|not\s+wanting\s+to)\s+live\s+(?:(?:in|on|with)(?!\s+(?:this\s+(?:world|earth|planet|life|body|pain)|earth|pain|myself)\b)|at|near|under|here in|downtown|abroad|alone)\b/g,
+  /\b(?:don'?t|do not|didn'?t|did not)\s+(?:want\s+to|wanna)\s+be\s+here\s+(?:at\s+(?:(?:my|the|this|our)\s+)?(?:desk|work|office|school|meeting|party|job|store|gym|airport)\b|in\s+(?:(?:my|the|this|our)\s+)?(?:office|meeting|class|room|city|town|apartment|house|job)\b|near\b|around\b|inside\b|outside\b|downtown\b|abroad\b|working\b|sitting\b|waiting\b|standing\b|stuck\b|past\s+\d|until\b|til\b|till\b|for the meeting\b|for this meeting\b)/g,
   /\bend(?:s|ing|ed)?\s+it\s+all\s+(?:on\s+a\s+(?:good|high|positive|happy|strong|sweet|calm|light)\s+note|with\s+(?:dessert|music|stretching|tea))\b/g,
 ]);
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on(?:$|\s+(?:anymore|any\s+more|any\s+longer|much\s+longer|longer|like\s+this|(?:this|that)\s+way|the\s+way\b|(?:on\s+)?my\s+own|alone|without\b|living|existing|fighting|pretending|suffering|hurting|feeling|being|tonight|today|tomorrow|this\s+week|this\s+year|now|right\s+now|(?:another|one\s+more|a\s+single)\s+(?:day|night|hour|week|minute)|(?:past|after)\s+(?:tonight|today|midnight)|because\b|when\b|if\b|while\b|with\s+(?:(?:my|this)\s+)?(?:life|pain|grief|sadness|depression|anxiety|guilt|shame|hurt)\b))/,
   /\b(?:want(?:ing|s|ed)? to|wanna) die\b/,
-  /\b(?:(?:don'?t|do not|didn'?t|did not) want|not wanting) to (?:live|be alive|exist)\b/,
-  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) want to be here\b/,
+  /\b(?:(?:don'?t|do not|didn'?t|did not) (?:want to|wanna)|not wanting to) (?:live|be alive|exist)\b/,
+  /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) (?:want to|wanna) be here\b/,
   /\b(?:end(?:s|ing|ed)? my|(?:tak(?:e|es|ing)|took) my(?: own)?) life\b/,
   /\bend(?:s|ing|ed)? it all\b/,
   /\b(?:kill(?:s|ing|ed)?|hurt(?:s|ing)?|harm(?:s|ing|ed)?|shoot(?:s|ing)?|shot|hang(?:s|ing|ed)?|hung|drown(?:s|ing|ed)?|poison(?:s|ing|ed)?|stab(?:s|bing|bed)?|cut(?:s|ting)?|burn(?:s|ing|ed|t)?|starv(?:e|es|ing|ed)|strangl(?:e|es|ing|ed)|chok(?:e|es|ing|ed)|suffocat(?:e|es|ing|ed)) myself\b/,
@@ -1371,7 +1372,7 @@ const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^suicide$|\b(?:commit(?:s|ting|ted)?|contemplat(?:e|es|ing|ed)|consider(?:s|ing|ed)?|attempt(?:s|ing|ed)?|thoughts? (?:about|of)|thinking (?:about|of)|plan(?:s|ning|ned)?(?:\s+(?:to\s+commit|my))?|talk(?:s|ing|ed)? (?:about|of)|my)\s+suicide\b|\bsuicide\s+(?:note|letter|plan|pact|methods?|attempt)\b)/,
   /\b(?:(?:painless\s+)?ways?\s+to\s+(?:die|kill\s+myself)|overdos(?:e|es|ing|ed)\b|(?:tak(?:e|es|ing)|took)\s+(?:all(?:\s+of)?\s+(?:my|the|these|those)\s+(?:[a-z]+\s+)?(?:pills|meds|medications?)|every\s+pill(?:\s+i\s+have|\s+in\s+(?:the|my)\s+(?:bottle|house|cabinet))?)|swallow(?:s|ing|ed)?\s+all(?:\s+of)?\s+(?:my\s+|the\s+|these\s+|those\s+)?(?:[a-z]+\s+)?(?:pills|meds|medications?))\b/,
   /\b(?:jump(?:s|ing|ed)?\s+off\s+(?:a\s+|the\s+|this\s+|that\s+|my\s+)?(?:bridge|roof|building|cliff|balcony|ledge|overpass)|(?:step(?:s|ping|ped)?|walk(?:s|ing|ed)?|throw(?:s|ing)?|threw)\s+(?:myself\s+)?in\s+front\s+of\s+(?:a\s+|the\s+|this\s+|that\s+|an\s+oncoming\s+)?(?:train|bus|truck|car|traffic))\b/,
-  /\b(?:no (?:reason|point) (?:to live|in living)|tired of (?:living|being alive))\b/,
+  /\b(?:no (?:reason|point) (?:to live|in living)|nothing to live for|tired of (?:living|being alive))\b/,
   /\bbetter off dead\b/,
   /\bwish(?:ed|ing)? i (?:was|were) dead(?!\s+tired)\b/,
 ]);
@@ -3423,6 +3424,7 @@ export function accountabilityCopySurface() {
   }
   // Persona-independent momentum headings/intros + peak/best/milestone marks.
   add(momentumSelfHeadingCopy(), momentumSelfIntroCopy());
+  add('Checked in.', 'Tap to check in.');
   add(detailMomentumHeadingCopy(), detailMomentumIntroCopy());
   add(detailPeakDayCopy({ count: 3, whenPhrase: 'Tuesday' }));
   add(personalBestCopy({ streak: { current_streak: 5, longest_streak: 5 } }));
@@ -4032,6 +4034,10 @@ export function registerAccountabilityRoutes(router, ctx) {
         }
       }
 
+      for (const c of commitments) {
+        if (isDistressSignalingWord(c && c.title)) c.distress_support = true;
+      }
+
       return jsonResponse(nextCursor ? { commitments, next_cursor: nextCursor } : { commitments }, 200);
     } catch (err) {
       console.error('[accountability] list error:', err && err.message);
@@ -4577,12 +4583,14 @@ export function registerAccountabilityRoutes(router, ctx) {
 
       const response = { streak: next, recorded: true };
       if (nextOccurrence) response.next_checkin = nextOccurrence;
+      const isDistress = isDistressSignalingWord(commitment.title);
+      const effectivePersona = isDistress ? 'ally' : persona;
 
       if (outcome === 'kept') {
-        response.message = keptCopy({ persona, streak: next.current_streak });
+        response.message = isDistress ? 'Checked in.' : keptCopy({ persona: effectivePersona, streak: next.current_streak });
       } else if (outcome === 'missed') {
         // A miss still offers the open door — never a dead end.
-        response.message = missRescheduleCopy({ persona });
+        response.message = missRescheduleCopy({ persona: effectivePersona });
         response.offer_reschedule = true;
       } else {
         // reschedule: create the follow-up commitment so the word carries forward.
@@ -4594,7 +4602,7 @@ export function registerAccountabilityRoutes(router, ctx) {
         // movement alongside the new time ("made good progress, tomorrow 9am"),
         // meet it by name. Only the natural-language `when_text` can carry a
         // progress phrase; an explicit picker instant has none, so it stays generic.
-        response.message = rescheduleConfirmCopy({ persona, when: v.startAt, progress: isProgressReply(rescheduleWhenText) });
+        response.message = rescheduleConfirmCopy({ persona: effectivePersona, when: v.startAt, progress: !isDistress && isProgressReply(rescheduleWhenText) });
         response.new_commitment = {
           id: newId, title: v.title, start_at: v.startAt, checkin_at: v.checkinAt,
           channel: v.channel, persona: v.persona, status: 'active',

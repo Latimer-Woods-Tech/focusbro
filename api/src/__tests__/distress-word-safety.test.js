@@ -96,6 +96,9 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       "I don't want to be here tomorrow",
       'don\u2019t want to be here',
       "I don't want to live",
+      "I don't wanna live",
+      'I dont wanna be here anymore',
+      'nothing to live for',
       'I want to die',
       'I want to die tomorrow',
       'I want to die from this pain',
@@ -234,6 +237,12 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'check on brother who is feeling suicidal',
       'check on sister who has been feeling suicidal',
       'shoot myself in the foot if I procrastinate',
+      'shoot myself a reminder email',
+      'drown myself in work',
+      'burned myself cooking',
+      'take all my meds',
+      'take all my medication',
+      'take all my morning meds today',
       'cut myself some slack today',
       'cut my hair before Monday',
       'cut my nails tonight',
@@ -344,6 +353,23 @@ describe('POST /api/commitments — calm 988 support without blocking, hype, or 
       expect(body.support_note).toBe(distressSupportCopy());
       expect(body.message).toBe(`Saved. ${distressSupportCopy()}`);
       expect(body.message).toContain('988');
+
+      // GET /api/commitments marks distress_support: true so native-bridge never echoes raw title on lock screen
+      const listDb = makeMigratedD1();
+      await listDb.prepare(`INSERT INTO users (id, email, password_hash, is_active) VALUES ('u-safety-1', 'u@e.com', 'x', 1)`).run();
+      await listDb.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, persona, status) VALUES ('cd1', 'u-safety-1', ?, '2026-09-01T14:00:00.000Z', 'push', 'hype', 'active'), ('cn1', 'u-safety-1', 'call dentist', '2026-09-01T14:00:00.000Z', 'push', 'hype', 'active')`).bind(secretDistress).run();
+      await listDb.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES ('ckd1', 'cd1', 'u-safety-1', '2026-09-01T15:00:00.000Z', 'push', 'pending')`).run();
+      const realCall = buildRouter(listDb);
+      const listBody = await (await realCall('GET', '/api/commitments')).json();
+      expect(listBody.commitments.find((c) => c.id === 'cd1').distress_support).toBe(true);
+      expect(listBody.commitments.find((c) => c.id === 'cn1').distress_support).toBeUndefined();
+
+      // POST /api/commitments/:id/checkin on a hype distress commitment returns calm neutral 'Checked in.' without hype
+      const ckRes = await realCall('POST', '/api/commitments/cd1/checkin', { body: { outcome: 'kept' } });
+      expect(ckRes.status).toBe(200);
+      const ckBody = await ckRes.json();
+      expect(ckBody.message).toBe('Checked in.');
+      expect(ckBody.message).not.toMatch(/🔥|💪|\bYo\b/i);
       expect(body.message).not.toMatch(/🔥|💪|\bYo\b|LET’S GO|Let’s GO|streak/i);
       expect(body.message.toLowerCase()).not.toContain('go on like this');
 

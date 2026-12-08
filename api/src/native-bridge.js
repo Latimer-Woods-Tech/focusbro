@@ -94,13 +94,15 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   // bound by its id (checkinId); a later day pre-scheduled here has no row yet,
   // so it is bound by its own instant (occurrenceAt, matched to that local day).
   function notification(c, atMs, slot, checkinId) {
-    var title = clip(c.title, 60) || 'Your check-in';
+    var isDistress = Boolean(c && c.distress_support);
+    var title = isDistress ? 'Your check-in is ready.' : (clip(c.title, 60) || 'Your check-in');
+    var body = isDistress ? 'Tap to check in.' : 'This is the moment you picked. Tap to tell me how it went.';
     var extra = { fb: 'checkin', commitmentId: String(c.id), url: '/me/?word=' + encodeURIComponent(String(c.id)), occurrenceAt: new Date(atMs).toISOString() };
     if (checkinId) extra.checkinId = String(checkinId);
     return {
       id: hashId(String(c.id) + ':' + slot),
       title: title,
-      body: 'This is the moment you picked. Tap to tell me how it went.',
+      body: body,
       channelId: CHANNEL_ID,
       smallIcon: 'ic_stat_focusbro',
       iconColor: '#14b8a6',
