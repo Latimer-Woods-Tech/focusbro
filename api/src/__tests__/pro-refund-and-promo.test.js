@@ -78,7 +78,18 @@ async function buy(env, stripe, paymentStatus = 'paid') {
 
 suite('FBQ-21 R3/R4 — refunds revoke Pro, a 100%-off code grants it', () => {
   let stripe;
-  beforeEach(() => { stripe = stubStripe(); vi.stubGlobal('fetch', stripe.fetchSpy); });
+  beforeEach(() => {
+    stripe = stubStripe();
+    stripe.state.disputes = [];
+    const base = stripe.fetchSpy;
+    stripe.fetchSpy = vi.fn(async (url, init) => {
+      const u = String(url);
+      if (u.includes('latest_charge.dispute')) return { ok: false, status: 400, json: async () => ({ error: { type: 'invalid_request_error' } }) };
+      if (u.includes('/disputes')) return { ok: true, status: 200, json: async () => ({ object: 'list', data: stripe.state.disputes }) };
+      return base(url, init);
+    });
+    vi.stubGlobal('fetch', stripe.fetchSpy);
+  });
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('R4: payment_status no_payment_required (100%-off promo) grants Pro', async () => {
@@ -162,13 +173,24 @@ suite('FBQ-21 R3/R4 — refunds revoke Pro, a 100%-off code grants it', () => {
   });
 });
 
-import { proFeatureList, proActiveCopy, proCeilingNoteCopy, proChannelNoteCopy, proCopySurface, renderProPage, recheckDueProRefunds } from '../pro.js';
+import { proFeatureList, proActiveCopy, proCeilingNoteCopy, proChannelNoteCopy, proCopySurface, renderProPage, recheckDueProRefunds, startProCheckout } from '../pro.js';
 import { runEscalations } from '../checkins-cron.js';
 import { scanDesignLaw } from '../design-law.js';
 
 suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck, and guest recovery', () => {
   let stripe;
-  beforeEach(() => { stripe = stubStripe(); vi.stubGlobal('fetch', stripe.fetchSpy); });
+  beforeEach(() => {
+    stripe = stubStripe();
+    stripe.state.disputes = [];
+    const base = stripe.fetchSpy;
+    stripe.fetchSpy = vi.fn(async (url, init) => {
+      const u = String(url);
+      if (u.includes('latest_charge.dispute')) return { ok: false, status: 400, json: async () => ({ error: { type: 'invalid_request_error' } }) };
+      if (u.includes('/disputes')) return { ok: true, status: 200, json: async () => ({ object: 'list', data: stripe.state.disputes }) };
+      return base(url, init);
+    });
+    vi.stubGlobal('fetch', stripe.fetchSpy);
+  });
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('#443: proFeatureList()[0] has exact truthful carrier-approval title & desc, and active/note copy aligns cleanly', () => {
@@ -220,16 +242,30 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
     expect(esc.escalated).toBe(1);
     expect(row(env, users[0].userId).refunded_at).toBeTruthy();
     expect(row(env, users[2].userId).refunded_at).toBeNull();
+    stripe.state.charge = { id: 'ch_3', amount: 999, amount_refunded: 0, refunded: false, disputed: true };
+    stripe.state.disputes = [{ id: 'dp_3', status: 'lost' }];
+    ageCheck(env, users[2].userId, 2 * DAY);
+    expect((await status(env, users[2].cookie)).pro).toBe(false);
   });
 
-  it('#467: guest checkout records receipt email on reconcile and /pro/ renders cookie-loss recovery copy', async () => {
+  it('#467: guest checkout persists receipt email via cron/session_id even when cookie is lost before returning, and /pro/ renders recovery copy', async () => {
     const env = makeEnv();
     const g = await startGuest(env);
     await call(env, req('POST', '/api/pro/checkout', { cookie: g.cookie, body: {} }));
-    Object.assign(stripe.state.sessions.cs_test_1, { status: 'complete', payment_status: 'paid', customer_details: { email: 'buyer@example.com' } });
-    expect((await status(env, g.cookie)).pro).toBe(true);
-    expect(row(env, g.userId).receipt_email).toBe('buyer@example.com');
-    const signedOutHtml = renderProPage({ available: true, signedIn: false });
+    Object.assign(stripe.state.sessions.cs_test_1, { status: 'complete', payment_status: 'paid', customer_details: { email: 'lostcookie@example.com' } });
+    // Cookie lost before guest ever hits /pro/ or /api/pro/status: cron reconciles pending row + stores receipt_email
+    await recheckDueProRefunds(env, { nowISO: '2026-07-06T16:00:00.000Z' });
+    expect(row(env, g.userId)).toMatchObject({ status: 'paid', receipt_email: 'lostcookie@example.com' });
+    // Registered user stores receipt_email immediately on checkout creation
+    env.DB.sqlite.prepare(`INSERT INTO users (id, email, password_hash, is_guest) VALUES ('reg1', 'reg@example.com', 'x', 0)`).run();
+    expect((await startProCheckout(env, { userId: 'reg1', generateUUID: () => 'pp_reg_1' })).status).toBe(200);
+    expect(row(env, 'reg1')).toMatchObject({ status: 'pending', receipt_email: 'reg@example.com' });
+    const g2 = await startGuest(env);
+    await call(env, req('POST', '/api/pro/checkout', { cookie: g2.cookie, body: {} }));
+    Object.assign(stripe.state.sessions.cs_test_3, { status: 'complete', payment_status: 'paid', customer_details: { email: 'redirect@example.com' } });
+    // Cookie lost on Stripe redirect back to /pro/?session_id=cs_test_3 (no cookie header): D1 still captures paid + receipt_email
+    const signedOutHtml = await (await call(env, req('GET', '/pro/?session_id=cs_test_3'))).text();
+    expect(row(env, g2.userId)).toMatchObject({ status: 'paid', receipt_email: 'redirect@example.com' });
     expect(signedOutHtml).toContain('support@focusbro.net');
     expect(signedOutHtml).toMatch(/Stripe receipt/i);
     expect(renderProPage({ available: true, signedIn: true, guest: true, pro: false })).toContain('support@focusbro.net');

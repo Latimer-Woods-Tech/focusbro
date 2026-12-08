@@ -181,9 +181,9 @@ export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = nul
   const hPhone = await hashSmsScopeKey(phone, env);
   const pLo = `phone:${hPhone}:`; const pHi = `phone:${hPhone};`; const slotKey = `${pLo}${iso}#${randomNonce()}`;
   try {
-    const pruneStmt = env.DB.prepare(`DELETE FROM sms_reply_guard WHERE (guard_key >= 'phone:' AND guard_key < 'phone;' AND window_start <= ?1) OR (guard_key >= 'unclear:' AND guard_key < 'unclear;' AND window_start <= ?2)`).bind(cutoff, uCutoff);
+    const pruneStmt = env.DB.prepare(`DELETE FROM sms_reply_guard WHERE (guard_key >= 'phone:' AND guard_key < 'phone;' AND window_start <= ?1) OR (guard_key >= 'unclear:' AND guard_key < 'unclear;' AND window_start <= ?2 AND NOT EXISTS (SELECT 1 FROM commitment_checkins c JOIN commitments m ON m.id = c.commitment_id WHERE c.id = substr(sms_reply_guard.guard_key, 9) AND c.responded_at IS NULL AND m.status = 'active'))`).bind(cutoff, uCutoff);
     if (isUnclear && checkinId) {
-      const unclearKey = `unclear:${await hashSmsScopeKey(checkinId, env)}`;
+      const unclearKey = `unclear:${checkinId}`;
       const res = await env.DB.batch([
         pruneStmt,
         env.DB.prepare(`INSERT INTO sms_reply_guard (guard_key, count, window_start, updated_at) SELECT ?1, 1, ?2, ?3 WHERE COALESCE((SELECT count FROM sms_reply_guard WHERE guard_key = ?1), 0) < ${SMS_CAPS.UNCLEAR_PER_CHECKIN_LIMIT} AND (SELECT COUNT(*) FROM sms_reply_guard WHERE guard_key >= ?4 AND guard_key < ?5 AND window_start > ?6) < ${SMS_CAPS.REPLY_WINDOW_LIMIT} ON CONFLICT(guard_key) DO UPDATE SET count = sms_reply_guard.count + 1, updated_at = excluded.updated_at`).bind(unclearKey, iso, slotKey, pLo, pHi, cutoff),

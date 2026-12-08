@@ -267,7 +267,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     } finally { vi.useRealTimers(); }
   });
 
-  it('uses HMAC-keyed hashes, sweeps stale guard/counter rows globally, and erases user/phone counters + guard slots on account deletion', async () => {
+  it('uses HMAC-keyed hashes, keeps unclear guard on open check-ins >48h, sweeps closed/stale rows, and fails closed + erases on account deletion', async () => {
     const env = { DB: db, JWT_SECRET: 'secret-pepper-for-hmac-0123456789' };
     expect(await hashSmsScopeKey('+15557650001', env)).not.toBe(await hashSmsScopeKey('+15557650001'));
     expect(await hashSmsScopeKey('+15557650001', env)).not.toBe(await hashSmsScopeKey('+15557650001', { JWT_SECRET: 'other-secret' }));
@@ -278,14 +278,28 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect((await reserveSmsSegments(env, { scopeKey: 'u1', secondaryScopeKey: '+15557650001', segments: 1, nowISO: DAYTIME })).allowed).toBe(true);
     expect((await reserveSmsSegments(env, { scopeKey: 'u_other', secondaryScopeKey: '+15559998888', segments: 1, nowISO: DAYTIME })).allowed).toBe(true);
     expect((await checkAndRecordReplyLoopGuard(env, { phone: '+15557650001', checkinId: 'ci_del_1', isUnclear: true, nowISO: DAYTIME })).allowed).toBe(true);
-    expect((await checkAndRecordReplyLoopGuard(env, { phone: '+15559998888', nowISO: DAYTIME })).allowed).toBe(true);
+    // 49 hours later, ci_del_1 is STILL open (responded_at IS NULL, commitment active): 2nd unclear reply MUST still be blocked
+    expect(await checkAndRecordReplyLoopGuard(env, { phone: '+15557650001', checkinId: 'ci_del_1', isUnclear: true, nowISO: '2026-07-08T17:30:00.000Z' })).toMatchObject({ allowed: false, reason: 'unclear_checkin_limit' });
+    expect((await checkAndRecordReplyLoopGuard(env, { phone: '+15559998888', nowISO: '2026-07-08T17:30:00.000Z' })).allowed).toBe(true);
 
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard WHERE guard_key IN ('unclear:deadbeef', 'phone:deadbeef:old')`).get().n).toBe(0);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key = 'stale_key'`).get().n).toBe(0);
+
+    // Lookup failure during deleteAccount MUST throw (never report deleted:true while leaving guard rows)
+    const brokenDb = {
+      prepare: (sql) => {
+        if (/SELECT id FROM commitment_checkins/i.test(sql)) return { bind: () => ({ all: async () => { throw new Error('d1_lookup_boom'); } }) };
+        return db.prepare(sql);
+      },
+      batch: (s) => db.batch(s),
+    };
+    await expect(deleteAccount({ ...env, DB: brokenDb }, 'u1')).rejects.toThrow('d1_lookup_boom');
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard WHERE guard_key = 'unclear:ci_del_1'`).get().n).toBe(1);
+
     await deleteAccount(env, 'u1');
-    const [uHash, pHash, cHash] = await Promise.all(['u1', '+15557650001', 'ci_del_1'].map((v) => hashSmsScopeKey(v, env)));
+    const [uHash, pHash] = await Promise.all(['u1', '+15557650001'].map((v) => hashSmsScopeKey(v, env)));
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope_key IN (?, ?)`).get(uHash, pHash).n).toBe(0);
-    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard WHERE guard_key LIKE ? OR guard_key = ?`).get(`phone:${pHash}:%`, `unclear:${cHash}`).n).toBe(0);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard WHERE guard_key LIKE ? OR guard_key = 'unclear:ci_del_1'`).get(`phone:${pHash}:%`).n).toBe(0);
     expect(db.sqlite.prepare(`SELECT segments FROM sms_send_counters WHERE scope = 'global' AND bucket_date = '2026-07-06'`).get().segments).toBe(2);
     expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_reply_guard`).get().n).toBe(1);
   });

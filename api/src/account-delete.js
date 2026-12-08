@@ -119,24 +119,18 @@ async function existingTables(env) {
 async function phonesFor(env, userId, tables) {
   const phones = new Set();
   const add = (v) => { if (typeof v === 'string' && v.trim()) phones.add(v.trim()); };
-  try {
-    if (tables.has('users')) add((await env.DB.prepare('SELECT phone FROM users WHERE id = ?').bind(userId).first() || {}).phone);
-    if (tables.has('contact_consent')) {
-      const rows = await env.DB.prepare('SELECT phone FROM contact_consent WHERE user_id = ?').bind(userId).all();
-      for (const r of (rows && rows.results) || []) add(r.phone);
-    }
-  } catch (err) {
-    console.warn('[account-delete] phone lookup failed:', err && err.message);
+  if (tables.has('users')) add((await env.DB.prepare('SELECT phone FROM users WHERE id = ?').bind(userId).first() || {}).phone);
+  if (tables.has('contact_consent')) {
+    const rows = await env.DB.prepare('SELECT phone FROM contact_consent WHERE user_id = ?').bind(userId).all();
+    for (const r of (rows && rows.results) || []) add(r.phone);
   }
   return [...phones];
 }
 
 async function checkinIdsFor(env, userId, tables) {
   if (!tables.has('commitment_checkins')) return [];
-  try {
-    const sql = tables.has('commitments') ? 'SELECT id FROM commitment_checkins WHERE user_id = ?1 OR commitment_id IN (SELECT id FROM commitments WHERE user_id = ?1)' : 'SELECT id FROM commitment_checkins WHERE user_id = ?1';
-    return (((await env.DB.prepare(sql).bind(userId).all()) || {}).results || []).map((r) => r.id).filter(Boolean);
-  } catch { return []; }
+  const sql = tables.has('commitments') ? 'SELECT id FROM commitment_checkins WHERE user_id = ?1 OR commitment_id IN (SELECT id FROM commitments WHERE user_id = ?1)' : 'SELECT id FROM commitment_checkins WHERE user_id = ?1';
+  return (((await env.DB.prepare(sql).bind(userId).all()) || {}).results || []).map((r) => r.id).filter(Boolean);
 }
 
 /**
@@ -195,7 +189,7 @@ export async function deleteAccount(env, userId) {
   const smsKeys = {
     scopeKeys: [...new Set(await Promise.all([userId, ...phones].map((v) => hashSmsScopeKey(v, env))))],
     phoneKeys: await Promise.all(phones.map((v) => hashSmsScopeKey(v, env))),
-    unclearKeys: await Promise.all(checkinIds.map((v) => hashSmsScopeKey(v, env))),
+    unclearKeys: checkinIds,
   };
   const { statements, tombstone, plan } = buildDeletionStatements(env, userId, tables, phones, smsKeys);
   await env.DB.batch(statements);
