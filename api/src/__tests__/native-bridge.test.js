@@ -634,6 +634,35 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     expect(coldOk.win.localStorage.getItem('fb_push_reg')).toBeNull();
   });
 
+  it('P1: bounds hung DELETE /api/push/device with AbortController timeout so subsequent resume retries and clears fb_push_reg', async () => {
+    const b = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+    });
+    // Re-boot a fresh window with __FOCUSBRO_PUSH_TIMEOUT_MS = 25 and stalled DELETE on boot
+    const doc = b.doc;
+    b.win.__FOCUSBRO_PUSH_TIMEOUT_MS = 25;
+    b.win.localStorage.setItem('fb_push_reg', '1');
+    b.calls.length = 0;
+    b.setStallDeletePush(true);
+
+    // Trigger first resume: DELETE hangs forever -> times out after ~25ms, keeping fb_push_reg='1' and clearing in-flight lock
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 45));
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    // Network recovers on second resume -> retries DELETE /api/push/device and clears fb_push_reg!
+    b.calls.length = 0;
+    b.setStallDeletePush(false);
+    void doc;
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBeNull();
+  });
+
   it('refuses POST /api/push/device on delayed registration or focusbro:push-token when checkPermissions is denied or PushNotifications is missing', async () => {
     const denied = bootWithPush({ receive: 'denied', platform: 'android' });
     await new Promise((r) => setTimeout(r, 0));

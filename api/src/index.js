@@ -1092,7 +1092,7 @@ async function verifyToken(token, jwtSecret, env = null) {
 
   try {
     const session = await findActiveSession(env, token, payload);
-    return session ? payload : null;
+    return session ? (payload.sid ? payload : { ...payload, sid: session.session_id }) : null;
   } catch (error) {
     console.error('[AUTH] Session validation failed:', safeErrorCategory(error));
     return null;
@@ -1467,8 +1467,6 @@ router.post('/auth/refresh', async (request, env) => {
       return jsonResponse({ error: 'Invalid token' }, 401);
     }
 
-    await rotateMobilePushSessionHash(env, session.user_id, tokenHash, newTokenHash);
-
     return responseWithCookie(jsonResponse({
       success: true,
       user_id: session.user_id,
@@ -1507,23 +1505,6 @@ async function purgeMobilePushTokensOnLogout(env, sql, binds) {
     }
   } finally {
     clearTimeout(timer);
-  }
-}
-
-async function rotateMobilePushSessionHash(env, userId, oldHash, newHash) {
-  try {
-    const res = await env.DB.prepare(
-      `UPDATE mobile_push_tokens
-          SET session_hash = ?, updated_at = datetime('now')
-        WHERE user_id = ? AND session_hash = ?`
-    ).bind(newHash, userId, oldHash).run();
-    if (res && res.success === false) {
-      console.warn('[AUTH] mobile_push_tokens session rotation returned false');
-    }
-  } catch (rotErr) {
-    if (!isMissingMobilePushTableError(rotErr)) {
-      console.warn('[AUTH] mobile_push_tokens session rotation failed:', safeErrorCategory(rotErr));
-    }
   }
 }
 
@@ -1566,11 +1547,10 @@ router.post('/auth/logout', async (request, env) => {
         expiredSessionCookie()
       );
     }
-    const tokHash = await hashSessionCredential(auth.token);
     await purgeMobilePushTokensOnLogout(
       env,
-      'DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_hash = ?',
-      [auth.payload.sub, tokHash]
+      'DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_id = ?',
+      [auth.payload.sub, auth.session.session_id]
     );
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
@@ -1665,8 +1645,6 @@ router.post('/auth/exchange', async (request, env) => {
     if (!rotation.success || rotation.meta?.changes !== 1) {
       return invalid();
     }
-
-    await rotateMobilePushSessionHash(env, session.user_id, oldTokenHash, newTokenHash);
 
     return responseWithCookie(
       jsonResponse({ success: true, user_id: session.user_id }, 200),

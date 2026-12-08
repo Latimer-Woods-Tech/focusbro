@@ -698,22 +698,34 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       lsDel(PUSH_REG_KEY);
       return Promise.resolve({ ok: false, skipped: 'unavailable' });
     }
-    unregistering = origFetch.call(w, '/api/push/device', {
+    var timeoutMs = Number(w.__FOCUSBRO_PUSH_TIMEOUT_MS) > 0 ? Number(w.__FOCUSBRO_PUSH_TIMEOUT_MS) : 5000;
+    var ctl = typeof w.AbortController === 'function' ? new w.AbortController() : (typeof AbortController === 'function' ? new AbortController() : null);
+    var timerId = null;
+    var reqOpts = {
       method: 'DELETE', credentials: 'same-origin', headers: pushHeaders(),
       body: JSON.stringify(tok ? { token: tok } : {})
-    }).then(function (r) {
+    };
+    if (ctl) reqOpts.signal = ctl.signal;
+    var timeoutPromise = new Promise(function (resolve) {
+      timerId = setTimeout(function () {
+        if (ctl) { try { ctl.abort(); } catch (e) {} }
+        resolve({ _timedOut: true });
+      }, timeoutMs);
+    });
+    var fetchPromise = origFetch.call(w, '/api/push/device', reqOpts).then(
+      function (r) { return r; },
+      function () { return null; }
+    );
+    unregistering = Promise.race([fetchPromise, timeoutPromise]).then(function (r) {
+      clearTimeout(timerId);
       unregistering = null;
-      if (r && (r.ok || r.status === 401)) {
+      if (r && !r._timedOut && (r.ok || r.status === 401)) {
         if (lastRegisteredToken === tok) lastRegisteredToken = null;
         lsDel(PUSH_REG_KEY);
         return { ok: true };
       }
       if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
-      return { ok: false, status: r ? r.status : 0 };
-    }, function () {
-      unregistering = null;
-      if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
-      return { ok: false };
+      return { ok: false, status: (r && r.status) || 0 };
     });
     return unregistering;
   }

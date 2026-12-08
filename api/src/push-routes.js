@@ -23,12 +23,6 @@ export const ALLOWED_MOBILE_PLATFORMS = Object.freeze(['android', 'ios']);
 
 const MAX_KEY_LEN = 256;
 const MAX_LABEL_LEN = 100;
-const ENC = new TextEncoder();
-
-async function sha256Hex(value) {
-  const digest = await crypto.subtle.digest('SHA-256', ENC.encode(String(value)));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 function parseMobileDeviceToken(raw) {
   if (typeof raw !== 'string') return null;
@@ -162,12 +156,14 @@ export function registerPushRoutes(router, ctx) {
       return jsonResponse({ error: 'Invalid device token' }, 400);
     }
 
-    const sessionHash = await sha256Hex(auth.authToken);
+    if (!auth.sessionId) {
+      return jsonResponse({ error: 'Invalid token' }, 401);
+    }
     const nowISO = new Date().toISOString();
 
     try {
       const upsertStmt = env.DB.prepare(
-        `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash, created_at, updated_at)
+        `INSERT INTO mobile_push_tokens (user_id, token, platform, session_id, created_at, updated_at)
          SELECT ?, ?, ?, ?, datetime(?), datetime(?)
           WHERE EXISTS (
             SELECT 1
@@ -175,23 +171,23 @@ export function registerPushRoutes(router, ctx) {
               INNER JOIN sessions s ON s.user_id = u.id
              WHERE u.id = ?
                AND u.is_active = 1
-               AND s.token_hash = ?
+               AND s.id = ?
                AND s.is_active = 1
                AND s.revoked_at IS NULL
                AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
           )
          ON CONFLICT(token) DO UPDATE SET
-           user_id      = excluded.user_id,
-           platform     = excluded.platform,
-           session_hash = excluded.session_hash,
-           updated_at   = excluded.updated_at
+           user_id    = excluded.user_id,
+           platform   = excluded.platform,
+           session_id = excluded.session_id,
+           updated_at = excluded.updated_at
           WHERE EXISTS (
             SELECT 1
               FROM users u
               INNER JOIN sessions s ON s.user_id = u.id
              WHERE u.id = excluded.user_id
                AND u.is_active = 1
-               AND s.token_hash = excluded.session_hash
+               AND s.id = excluded.session_id
                AND s.is_active = 1
                AND s.revoked_at IS NULL
                AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(excluded.updated_at))
@@ -200,11 +196,11 @@ export function registerPushRoutes(router, ctx) {
         auth.userId,
         deviceToken,
         platform,
-        sessionHash,
+        auth.sessionId,
         nowISO,
         nowISO,
         auth.userId,
-        sessionHash,
+        auth.sessionId,
         nowISO
       );
 
@@ -258,10 +254,12 @@ export function registerPushRoutes(router, ctx) {
           `DELETE FROM mobile_push_tokens WHERE user_id = ? AND token = ?`
         ).bind(auth.userId, deviceToken).run();
       } else {
-        const tokHash = await sha256Hex(auth.authToken);
+        if (!auth.sessionId) {
+          return jsonResponse({ error: 'Invalid token' }, 401);
+        }
         await env.DB.prepare(
-          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_hash = ?`
-        ).bind(auth.userId, tokHash).run();
+          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_id = ?`
+        ).bind(auth.userId, auth.sessionId).run();
       }
     } catch {
       return jsonResponse({ error: 'Failed to remove device' }, 500);
