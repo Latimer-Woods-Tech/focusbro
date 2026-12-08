@@ -260,6 +260,9 @@ export async function deliverCheckin(env, row) {
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
       if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
+      if (textOut.unconfiguredWithoutFlag && pushOut.detail === 'push_not_configured') {
+        return { ...pushOut, status: 'skipped', detail: 'text_not_configured' };
+      }
       return { ...pushOut, status: 'skipped', detail: `${textOut.detail}_${pushOut.detail}` };
     }
     return textOut;
@@ -480,14 +483,13 @@ async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
 
 /** Deliver over SMS via Telnyx, gated by SMS_OUTBOUND_ENABLED === '1', 1-segment cap, and fail-closed D1 counters. */
 async function deliverText(env, row, message, opts = {}) {
-  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) {
-    if (!isSmsOutboundEnabled(env) && env && env.SMS_OUTBOUND_ENABLED !== undefined) {
-      return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true };
-    }
-    return { status: 'skipped', detail: 'text_not_configured' };
-  }
   if (!isSmsOutboundEnabled(env)) {
-    return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true };
+    const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER))
+      && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
+    return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
+  }
+  if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) {
+    return { status: 'skipped', detail: 'text_not_configured' };
   }
 
   const user = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(row.user_id).first();

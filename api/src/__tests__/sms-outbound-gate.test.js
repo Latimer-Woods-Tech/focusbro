@@ -138,13 +138,15 @@ realSuite('SMS_OUTBOUND_ENABLED default-off gate + Web Push fallback + STOP/HELP
       VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
 
     for (const badFlag of [undefined, '0', 'true', false]) {
-      db.sqlite.exec(`UPDATE commitment_checkins SET status = 'pending', delivered_at = NULL, attempts = 0`);
-      const spy = vi.fn(async () => ({ ok: true, status: 201 }));
-      vi.stubGlobal('fetch', spy);
-      const summary = await runDueCheckins({ DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: badFlag }, { now: DAYTIME });
-      expect(telnyxCalls(spy)).toHaveLength(0);
-      expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
-      expect(summary.sent).toBe(1);
+      for (const telnyxCfg of [TELNYX_BASE, {}]) {
+        db.sqlite.exec(`UPDATE commitment_checkins SET status = 'pending', delivered_at = NULL, attempts = 0`);
+        const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+        vi.stubGlobal('fetch', spy);
+        const summary = await runDueCheckins({ DB: db, ...telnyxCfg, ...keys.env, SMS_OUTBOUND_ENABLED: badFlag }, { now: DAYTIME });
+        expect(telnyxCalls(spy)).toHaveLength(0);
+        expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+        expect(summary.sent).toBe(1);
+      }
     }
   });
 
