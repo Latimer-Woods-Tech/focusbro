@@ -1,6 +1,7 @@
 import UIKit
 import SwiftUI
 import UserNotifications
+import WebKit
 import Capacitor
 
 /// Distinct `UIHostingController` subclass so we never stack duplicate routine sheets.
@@ -32,7 +33,7 @@ final class RoutineNotificationDelegate: NSObject, UNUserNotificationCenterDeleg
     ) {
         if Self.isRoutineNotification(notification.request) {
             let today = RoutineStore.todayString()
-            guard store.load() != nil else {
+            guard store.load() != nil, store.boundAccount() != nil else {
                 completionHandler([])
                 return
             }
@@ -88,24 +89,36 @@ final class RoutineNotificationDelegate: NSObject, UNUserNotificationCenterDeleg
 
 /// Capacitor bridge view controller subclass that attaches the origin-pinned `FocusLockBridge`
 /// and presents the native `RoutineView` sheet from notifications, quick actions, or `focusbro://routine`.
-class FocusBroBridgeViewController: CAPBridgeViewController {
+class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreObserver {
 
     let routineStore = RoutineStore()
     private var focusLockBridge: FocusLockBridge?
     private var notificationDelegate: RoutineNotificationDelegate?
+    private weak var observedCookieStore: WKHTTPCookieStore?
+    private var cachedAccountId: String?
     private var pendingRoutinePresentation = false
+
+    deinit {
+        observedCookieStore?.remove(self)
+    }
 
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
 
         if let webView = self.webView {
+            let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+            observedCookieStore = cookieStore
+            cookieStore.add(self)
+
             focusLockBridge = FocusLockBridge.install(
                 on: webView,
                 store: routineStore,
                 clock: { RoutineStore.todayString() },
                 onChange: { [weak self] in
-                    guard let self = self else { return }
-                    RoutineNotificationScheduler.sync(store: self.routineStore)
+                    self?.reconcileSessionFromCookieStore(andPresentRoutine: false)
+                },
+                activeAccountId: { [weak self] in
+                    self?.cachedAccountId
                 }
             )
         }
@@ -124,22 +137,22 @@ class FocusBroBridgeViewController: CAPBridgeViewController {
             center.delegate = wrapper
         }
 
-        if routineStore.load() != nil {
-            RoutineNotificationScheduler.sync(store: routineStore)
-        }
+        reconcileSessionFromCookieStore(andPresentRoutine: false)
+    }
+
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        reconcileSessionFromCookieStore(andPresentRoutine: false)
     }
 
     func syncRoutineNotificationsIfEnabled() {
-        if routineStore.load() != nil {
-            RoutineNotificationScheduler.sync(store: routineStore)
-        }
+        reconcileSessionFromCookieStore(andPresentRoutine: false)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if pendingRoutinePresentation {
             pendingRoutinePresentation = false
-            presentRoutineSheetIfNeeded()
+            reconcileSessionFromCookieStore(andPresentRoutine: true)
         }
     }
 
@@ -154,7 +167,51 @@ class FocusBroBridgeViewController: CAPBridgeViewController {
             pendingRoutinePresentation = true
             return
         }
-        presentRoutineSheetIfNeeded()
+        reconcileSessionFromCookieStore(andPresentRoutine: true)
+    }
+
+    private func reconcileSessionFromCookieStore(andPresentRoutine shouldPresent: Bool) {
+        guard let cookieStore = webView?.configuration.websiteDataStore.httpCookieStore else {
+            cachedAccountId = nil
+            _ = routineStore.reconcileSession(activeAccountId: nil)
+            RoutineNotificationScheduler.cancel()
+            if presentedViewController is RoutineHostingController {
+                dismiss(animated: true)
+            }
+            return
+        }
+        cookieStore.getAllCookies { [weak self] cookies in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let descriptors = cookies.map {
+                    SessionCookieDescriptor(
+                        domain: $0.domain,
+                        name: $0.name,
+                        value: $0.value,
+                        expiresDate: $0.expiresDate
+                    )
+                }
+                let accountId = RoutineSessionPolicy.activeAccountId(from: descriptors)
+                self.cachedAccountId = accountId
+                let wiped = self.routineStore.reconcileSession(activeAccountId: accountId)
+                if wiped || accountId == nil {
+                    RoutineNotificationScheduler.cancel()
+                    if self.presentedViewController is RoutineHostingController {
+                        self.dismiss(animated: true)
+                    }
+                    if shouldPresent {
+                        self.openTodayListFromRoutine()
+                    }
+                    return
+                }
+                if self.routineStore.load() != nil {
+                    RoutineNotificationScheduler.sync(store: self.routineStore)
+                }
+                if shouldPresent {
+                    self.presentRoutineSheetIfNeeded()
+                }
+            }
+        }
     }
 
     private func presentRoutineSheetIfNeeded() {

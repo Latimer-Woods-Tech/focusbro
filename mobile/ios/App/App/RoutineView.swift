@@ -14,6 +14,7 @@ import UserNotifications
 public enum RoutineNotificationScheduler {
 
     public static let notificationIdentifier = RoutineNotificationPlan.identifierPrefix
+    public private(set) static var lastSchedulingFailed: Bool = false
 
     /// Synchronize rolling non-repeating local notifications with `RoutineStore`.
     /// Synchronously removes pending requests in the rolling window first so skipping or completing
@@ -22,7 +23,8 @@ public enum RoutineNotificationScheduler {
         store: RoutineStore,
         now: Date = Date(),
         calendar: Calendar = .current,
-        hasTimeSensitiveEntitlement: Bool = true
+        hasTimeSensitiveEntitlement: Bool = true,
+        onCompletion: ((Bool) -> Void)? = nil
     ) {
         let center = UNUserNotificationCenter.current()
         let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
@@ -38,19 +40,28 @@ public enum RoutineNotificationScheduler {
         sweepStaleRoutineIdentifiers(center: center, keeping: initialIds)
 
         guard !initialPlan.isEmpty else {
+            lastSchedulingFailed = false
+            onCompletion?(true)
             return
         }
 
         center.getNotificationSettings { settings in
             switch settings.authorizationStatus {
             case .notDetermined:
-                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-                    guard granted else { return }
+                center.requestAuthorization(options: [.alert, .sound]) { granted, authError in
+                    if let authError = authError {
+                        NSLog("[RoutineNotificationScheduler] authorization error: %@", authError.localizedDescription)
+                    }
+                    guard granted else {
+                        DispatchQueue.main.async { onCompletion?(true) }
+                        return
+                    }
                     rescheduleCurrentPlan(
                         center: center,
                         store: store,
                         calendar: calendar,
-                        useTimeSensitive: hasTimeSensitiveEntitlement
+                        useTimeSensitive: hasTimeSensitiveEntitlement,
+                        onCompletion: onCompletion
                     )
                 }
             case .authorized, .provisional, .ephemeral:
@@ -58,13 +69,14 @@ public enum RoutineNotificationScheduler {
                     center: center,
                     store: store,
                     calendar: calendar,
-                    useTimeSensitive: hasTimeSensitiveEntitlement
+                    useTimeSensitive: hasTimeSensitiveEntitlement,
+                    onCompletion: onCompletion
                 )
             case .denied:
                 // Notifications are optional: the Home Screen quick action and Shortcuts wake-up flow still open RoutineView.
-                break
+                DispatchQueue.main.async { onCompletion?(true) }
             @unknown default:
-                break
+                DispatchQueue.main.async { onCompletion?(true) }
             }
         }
     }
@@ -75,13 +87,15 @@ public enum RoutineNotificationScheduler {
         center.removePendingNotificationRequests(withIdentifiers: windowIds)
         center.removeDeliveredNotifications(withIdentifiers: windowIds)
         sweepStaleRoutineIdentifiers(center: center, keeping: [])
+        lastSchedulingFailed = false
     }
 
     private static func rescheduleCurrentPlan(
         center: UNUserNotificationCenter,
         store: RoutineStore,
         calendar: Calendar,
-        useTimeSensitive: Bool
+        useTimeSensitive: Bool,
+        onCompletion: ((Bool) -> Void)?
     ) {
         let freshNow = Date()
         let freshWindowIds = RoutineNotificationPlan.windowIdentifiers(now: freshNow, calendar: calendar)
@@ -91,27 +105,74 @@ public enum RoutineNotificationScheduler {
             now: freshNow,
             calendar: calendar
         )
-        guard !freshPlan.isEmpty else { return }
-
-        for item in freshPlan {
-            let content = UNMutableNotificationContent()
-            content.title = "Your morning routine"
-            content.body = "Open your morning steps when you are ready, or skip this morning."
-            content.sound = .default
-            content.userInfo = ["focusbroRoute": "routine"]
-            if #available(iOS 15.0, *) {
-                content.interruptionLevel = useTimeSensitive ? .timeSensitive : .active
+        guard !freshPlan.isEmpty else {
+            DispatchQueue.main.async {
+                lastSchedulingFailed = false
+                onCompletion?(true)
             }
-            let trigger = UNCalendarNotificationTrigger(
-                dateMatching: item.dateComponents,
-                repeats: false
-            )
-            let request = UNNotificationRequest(
-                identifier: item.identifier,
-                content: content,
-                trigger: trigger
-            )
-            center.add(request) { _ in }
+            return
+        }
+
+        center.getPendingNotificationRequests { pending in
+            let staleRoutine = pending
+                .map { $0.identifier }
+                .filter { RoutineNotificationPlan.isRoutineIdentifier($0) }
+            if !staleRoutine.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: staleRoutine)
+            }
+            let nonRoutineCount = pending.filter { !RoutineNotificationPlan.isRoutineIdentifier($0.identifier) }.count
+            let availableSlots = max(0, RoutineNotificationPlan.iosPendingLimit - nonRoutineCount)
+            let budgetedPlan = Array(freshPlan.prefix(availableSlots))
+
+            let lock = NSLock()
+            var anyFailed = budgetedPlan.count < freshPlan.count
+            if anyFailed {
+                NSLog(
+                    "[RoutineNotificationScheduler] iOS 64-notification ceiling left %d/%d routine slots (%d check-ins pending)",
+                    availableSlots,
+                    freshPlan.count,
+                    nonRoutineCount
+                )
+            }
+
+            let group = DispatchGroup()
+            for item in budgetedPlan {
+                let content = UNMutableNotificationContent()
+                content.title = "Your morning routine"
+                content.body = "Open your morning steps when you are ready, or skip this morning."
+                content.sound = .default
+                content.userInfo = ["focusbroRoute": "routine"]
+                if #available(iOS 15.0, *) {
+                    content.interruptionLevel = useTimeSensitive ? .timeSensitive : .active
+                }
+                let trigger = UNCalendarNotificationTrigger(
+                    dateMatching: item.dateComponents,
+                    repeats: false
+                )
+                let request = UNNotificationRequest(
+                    identifier: item.identifier,
+                    content: content,
+                    trigger: trigger
+                )
+                group.enter()
+                center.add(request) { error in
+                    if let error = error {
+                        NSLog("[RoutineNotificationScheduler] failed to add %@: %@", item.identifier, error.localizedDescription)
+                        lock.lock()
+                        anyFailed = true
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+
+            group.notify(queue: .main) {
+                lock.lock()
+                let failed = anyFailed
+                lock.unlock()
+                lastSchedulingFailed = failed
+                onCompletion?(!failed)
+            }
         }
     }
 
@@ -144,16 +205,21 @@ extension RoutineViewModel {
         store: RoutineStore = RoutineStore(),
         clock: @escaping () -> String = { RoutineStore.todayString() }
     ) {
+        weak var weakSelf: RoutineViewModel?
         self.init(
             store: store,
             clock: clock,
             syncNotifications: { liveStore in
-                RoutineNotificationScheduler.sync(store: liveStore)
+                RoutineNotificationScheduler.sync(store: liveStore) { ok in
+                    weakSelf?.recordSchedulingResult(failed: !ok)
+                }
             },
             cancelNotifications: {
                 RoutineNotificationScheduler.cancel()
             }
         )
+        weakSelf = self
+        recordSchedulingResult(failed: RoutineNotificationScheduler.lastSchedulingFailed)
     }
 }
 
@@ -239,6 +305,13 @@ public struct RoutineView: View {
                 Text("Daily nudge at \(viewModel.formattedWakeTime)")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
+            }
+
+            if viewModel.schedulingFailed {
+                statusBanner(
+                    icon: "exclamationmark.triangle",
+                    text: "Some reminders could not be scheduled on this device."
+                )
             }
 
             if viewModel.isSkippedToday {

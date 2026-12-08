@@ -183,13 +183,18 @@ runSuite("Early skip at 06:00 cancels today's 07:00 pending background notificat
     store.save(routine)
 
     let at0600 = utcDate(2026, 12, 8, 6, 0)
+    check(
+        RoutineNotificationPlan.rollingWindowDays == 4
+            && RoutineNotificationPlan.checkinReservedBudget + RoutineNotificationPlan.rollingWindowDays <= RoutineNotificationPlan.iosPendingLimit,
+        "rollingWindowDays (4) + 60 check-ins stays strictly within iOS 64-notification ceiling"
+    )
     var scheduled = RoutineNotificationPlan.plannedNotifications(
         store: store,
         now: at0600,
         calendar: utcCalendar,
-        daysAhead: 14
+        daysAhead: 30
     )
-    check(scheduled.count == 14, "before skip at 06:00, all 14 upcoming mornings including today are scheduled")
+    check(scheduled.count == 4, "before skip at 06:00, daysAhead:30 is clamped to 4 upcoming mornings (<= 64 total pending cap)")
     check(
         scheduled.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-08",
         "before skip at 06:00, today's 07:00 notification is armed"
@@ -206,7 +211,7 @@ runSuite("Early skip at 06:00 cancels today's 07:00 pending background notificat
                 store: updatedStore,
                 now: at0600,
                 calendar: utcCalendar,
-                daysAhead: 14
+                daysAhead: 30
             )
         },
         cancelNotifications: {
@@ -221,7 +226,7 @@ runSuite("Early skip at 06:00 cancels today's 07:00 pending background notificat
     check(viewModel.isSkippedToday == true, "viewModel reflects skipped state")
     check(syncCalls == 1, "skipThisMorning triggers immediate notification resync")
     check(cancelCalls == 0, "skipThisMorning resyncs future days rather than disabling routine")
-    check(scheduled.count == 13, "today is removed while tomorrow..day+13 remain armed")
+    check(scheduled.count == 3, "today is removed while tomorrow..day+3 remain armed (3 slots)")
     check(
         !scheduled.contains(where: { $0.identifier == "net.focusbro.app.focuslock.morning.2026-12-08" }),
         "today's 2026-12-08 07:00 notification is omitted so iOS will not deliver it in background"
@@ -318,9 +323,103 @@ runSuite("Completing all steps before 07:00 cancels today's pending notification
         "at 08:30 after 07:00 wake time, today is omitted and tomorrow 2026-12-10 is first"
     )
 
-    // Turning routine off clears store and cancels all notifications
+    // Turning routine off clears store, resets schedulingFailed, and cancels all notifications
+    viewModel.recordSchedulingResult(failed: true)
+    check(viewModel.schedulingFailed == true, "RoutineViewModel surfaces scheduling errors")
     viewModel.turnRoutineOff()
+    check(viewModel.schedulingFailed == false, "turnRoutineOff clears schedulingFailed banner")
     check(store.load() == nil && scheduled.isEmpty, "turnRoutineOff wipes store and clears scheduled notifications")
+}
+
+// 4b. Session cookie ownership & sign-out wipe (prevents cross-user leakage of manual labels via Quick Action)
+runSuite("RoutineSessionPolicy & reconcileSession wipe manual labels on sign-out or account switch") {
+    func fakeJwt(sub: String, expEpoch: Int) -> String {
+        let header = Data("{\"alg\":\"HS256\"}".utf8).base64EncodedString()
+        let payload = Data("{\"sub\":\"\(sub)\",\"exp\":\(expEpoch)}".utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(header).\(payload).sig"
+    }
+
+    let now = utcDate(2026, 12, 8, 8, 0)
+    let futureExp = Int(now.timeIntervalSince1970) + 3600
+    let pastExp = Int(now.timeIntervalSince1970) - 60
+
+    let aliceCookies = [
+        SessionCookieDescriptor(
+            domain: "focusbro.net",
+            name: "__Host-focusbro_session",
+            value: fakeJwt(sub: "user-alice", expEpoch: futureExp)
+        )
+    ]
+    let bobCookies = [
+        SessionCookieDescriptor(
+            domain: "focusbro.net",
+            name: "__Host-focusbro_session",
+            value: fakeJwt(sub: "user-bob", expEpoch: futureExp)
+        )
+    ]
+    let expiredCookies = [
+        SessionCookieDescriptor(
+            domain: "focusbro.net",
+            name: "__Host-focusbro_session",
+            value: fakeJwt(sub: "user-alice", expEpoch: pastExp)
+        )
+    ]
+
+    check(RoutineSessionPolicy.activeAccountId(from: aliceCookies, now: now) == "user-alice", "extracts Alice sub from valid __Host-focusbro_session")
+    check(RoutineSessionPolicy.activeAccountId(from: [], now: now) == nil, "returns nil when cookie is cleared on sign-out")
+    check(RoutineSessionPolicy.activeAccountId(from: expiredCookies, now: now) == nil, "returns nil when JWT exp has passed")
+
+    let tempBase = FileManager.default.temporaryDirectory
+        .appendingPathComponent("focuslock-session-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempBase) }
+    let fileKv = FileBackedRoutineKv(baseDirectory: tempBase, purgeLegacyUserDefaultsSuite: false)
+    let store = RoutineStore(kv: fileKv)
+
+    var activeAccount: String? = "user-alice"
+    let setReply = FocusLockBridge.handle(
+        "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"today-list\"},{\"kind\":\"manual\",\"label\":\"Take morning medication\"}]}",
+        store: store,
+        clock: { "2026-12-08" },
+        activeAccountId: { activeAccount }
+    )
+    check(setReply.contains("\"on\":true"), "Alice saves routine while signed in")
+    check(store.boundAccount() == "user-alice", "routine bound to user-alice")
+    check(store.reconcileSession(activeAccountId: "user-alice") == false && store.load() != nil, "same user preserves routine")
+
+    // Alice signs out -> cookie cleared -> reconcileSession wipes routine.plist from disk
+    activeAccount = nil
+    check(store.reconcileSession(activeAccountId: nil) == true, "sign-out triggers wipe")
+    check(store.load() == nil && !FileManager.default.fileExists(atPath: fileKv.fileURL.path), "Alice's manual labels deleted from disk on sign-out")
+    let signedOutStatus = FocusLockBridge.handle(
+        "{\"op\":\"status\"}",
+        store: store,
+        clock: { "2026-12-08" },
+        activeAccountId: { activeAccount }
+    )
+    check(signedOutStatus == "{\"available\":true,\"on\":false}", "signed-out status reports off")
+    let signedOutSet = FocusLockBridge.handle(
+        "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"today-list\"}]}",
+        store: store,
+        clock: { "2026-12-08" },
+        activeAccountId: { activeAccount }
+    )
+    check(signedOutSet == "{\"available\":true,\"error\":\"signed-out\"}", "signed-out setRoutine refused")
+
+    // Alice saves again, then Bob's session replaces Alice's without an intermediate empty state -> wiped
+    activeAccount = "user-alice"
+    _ = FocusLockBridge.handle(
+        "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"manual\",\"label\":\"Alice private step\"}]}",
+        store: store,
+        clock: { "2026-12-08" },
+        activeAccountId: { activeAccount }
+    )
+    check(store.load()?.steps.first?.label == "Alice private step", "Alice routine saved")
+    let bobId = RoutineSessionPolicy.activeAccountId(from: bobCookies, now: now)
+    check(store.reconcileSession(activeAccountId: bobId) == true && store.load() == nil, "account switch to user-bob wipes Alice's routine")
 }
 
 // 5. FocusLockBridge security: origin/main-frame pinning, 4096 UTF-8 byte cap (including multibyte CJK), strict ints, and blocked native ops

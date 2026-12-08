@@ -227,6 +227,7 @@ public final class RoutineStore {
 
     /// Save a new routine and reset any prior completion so old ticks never carry over.
     public func save(_ routine: Routine) {
+        let existingUid = boundAccount()
         kv.clear()
         var values: [String: String] = [
             "v": Self.version,
@@ -234,11 +235,47 @@ public final class RoutineStore {
             "mm": String(routine.minute),
             "n": String(routine.steps.count)
         ]
+        if let uid = existingUid {
+            values["uid"] = uid
+        }
         for (index, step) in routine.steps.enumerated() {
             values["k\(index)"] = step.kind.rawValue
             values["l\(index)"] = step.label
         }
         kv.putAll(values)
+    }
+
+    public func boundAccount() -> String? {
+        guard let uid = kv.get("uid"), !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    public func bindAccount(_ accountId: String) {
+        let trimmed = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, kv.get("v") == Self.version else { return }
+        kv.putAll(["uid": trimmed])
+    }
+
+    /// Reconcile device-local routine storage against the authenticated `__Host-focusbro_session` account subject.
+    /// Wipes stored manual labels and routine state on sign-out (`nil`) or account switch (`existing != active`).
+    @discardableResult
+    public func reconcileSession(activeAccountId: String?) -> Bool {
+        let trimmed = activeAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let active = trimmed, !active.isEmpty else {
+            let hadData = kv.get("v") != nil || kv.get("uid") != nil
+            if hadData {
+                disable()
+            }
+            return hadData
+        }
+        if let existing = boundAccount(), existing != active {
+            disable()
+            return true
+        }
+        if kv.get("v") == Self.version && boundAccount() == nil {
+            kv.putAll(["uid": active])
+        }
+        return false
     }
 
     /// Load the active routine, or `nil` when off. Unknown version or corrupt fields clear the store and read as off.
@@ -366,14 +403,81 @@ public struct PlannedRoutineNotification: Equatable {
     }
 }
 
-/// Pure, deterministic 30-day rolling notification planner.
+/// Cookie snapshot bridged from `WKHTTPCookieStore` so session ownership rules stay pure and unit-testable.
+public struct SessionCookieDescriptor: Equatable {
+    public let domain: String
+    public let name: String
+    public let value: String
+    public let expiresDate: Date?
+
+    public init(domain: String, name: String, value: String, expiresDate: Date? = nil) {
+        self.domain = domain
+        self.name = name
+        self.value = value
+        self.expiresDate = expiresDate
+    }
+}
+
+/// Validates FocusBro's `HttpOnly` `__Host-focusbro_session` cookie and extracts its JWT `sub` account identifier.
+public enum RoutineSessionPolicy {
+
+    public static let sessionCookieName = "__Host-focusbro_session"
+    public static let allowedHost = "focusbro.net"
+
+    public static func activeAccountId(
+        from cookies: [SessionCookieDescriptor],
+        now: Date = Date()
+    ) -> String? {
+        for cookie in cookies {
+            let host = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard host == allowedHost, cookie.name == sessionCookieName else { continue }
+            if let expDate = cookie.expiresDate, expDate <= now { continue }
+            let raw = (cookie.value.removingPercentEncoding ?? cookie.value)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            if let subject = decodeJwtSubject(raw, now: now) {
+                return subject
+            }
+        }
+        return nil
+    }
+
+    public static func decodeJwtSubject(_ token: String, now: Date = Date()) -> String? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty, !parts[2].isEmpty else {
+            return nil
+        }
+        var b64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64.append(String(repeating: "=", count: 4 - rem))
+        }
+        guard let data = Data(base64Encoded: b64),
+              let raw = try? JSONSerialization.jsonObject(with: data, options: []),
+              let obj = raw as? [String: Any],
+              let sub = (obj["sub"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sub.isEmpty else {
+            return nil
+        }
+        if let expNum = obj["exp"] as? NSNumber, expNum.doubleValue <= now.timeIntervalSince1970 {
+            return nil
+        }
+        return sub
+    }
+}
+
+/// Pure, deterministic 4-day rolling notification planner (`60` check-ins + `4` routine slots <= iOS `64` limit).
 /// Schedules individual non-repeating calendar dates instead of a single `repeats: true` trigger
 /// so tapping "Skip this morning" or finishing all steps before wake time cancels today's pending
-/// notification even when FocusBro is backgrounded, while keeping future mornings armed.
+/// notification even when FocusBro is backgrounded, while staying strictly within iOS's 64-request cap.
 public enum RoutineNotificationPlan {
 
     public static let identifierPrefix = "net.focusbro.app.focuslock.morning"
-    public static let rollingWindowDays = 30
+    public static let iosPendingLimit = 64
+    public static let checkinReservedBudget = 60
+    public static let rollingWindowDays = 4
 
     public static func isRoutineIdentifier(_ identifier: String) -> Bool {
         return identifier == identifierPrefix || identifier.hasPrefix("\(identifierPrefix).")
@@ -410,7 +514,8 @@ public enum RoutineNotificationPlan {
         calendar: Calendar = .current,
         daysAhead: Int = rollingWindowDays
     ) -> [PlannedRoutineNotification] {
-        guard let routine = store.load(), daysAhead > 0 else { return [] }
+        let boundedDays = min(daysAhead, rollingWindowDays)
+        guard let routine = store.load(), boundedDays > 0 else { return [] }
         let startOfToday = calendar.startOfDay(for: now)
         let todayKey = RoutineStore.todayString(now: now, calendar: calendar)
         let done = store.doneToday(today: todayKey)
@@ -418,9 +523,9 @@ public enum RoutineNotificationPlan {
         let suppressToday = store.skippedToday(today: todayKey) || allDoneToday
 
         var planned: [PlannedRoutineNotification] = []
-        planned.reserveCapacity(daysAhead)
+        planned.reserveCapacity(boundedDays)
 
-        for offset in 0..<daysAhead {
+        for offset in 0..<boundedDays {
             guard let dayStart = calendar.date(byAdding: .day, value: offset, to: startOfToday) else {
                 continue
             }
@@ -466,6 +571,7 @@ public final class RoutineViewModel: ObservableObject {
     @Published public private(set) var routine: Routine?
     @Published public private(set) var doneSteps: [Bool] = []
     @Published public private(set) var isSkippedToday: Bool = false
+    @Published public private(set) var schedulingFailed: Bool = false
     @Published public var showingShortcutsGuide: Bool = false
 
     private let store: RoutineStore
@@ -520,8 +626,13 @@ public final class RoutineViewModel: ObservableObject {
         reload()
     }
 
+    public func recordSchedulingResult(failed: Bool) {
+        schedulingFailed = failed
+    }
+
     public func turnRoutineOff() {
         store.disable()
+        schedulingFailed = false
         cancelNotifications()
         reload()
     }
