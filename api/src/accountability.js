@@ -1327,17 +1327,14 @@ export function computeStreakAfter(prev, outcome, today) {
 // no clinical claim. Persona shifts the energy (calm vs. hype), never the care.
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
-  /\bcan'?t go on\b/,
-  /\bcannot go on\b/,
-  /\bwant to die\b/,
-  /\bwanna die\b/,
-  /\bdon'?t want to (?:live|be alive|be here)\b/,
-  /\bdo not want to (?:live|be alive|be here)\b/,
+  /(?:^|\bi\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
+  /(?<!\bdon'?t\s)(?<!\bdo not\s)(?<!\bnever\s)\b(?:want to|wanna) die(?=$|\s+(?:tonight|today|now|right now|anymore|any more|soon|already))/,
+  /(?:^|\bi\s+)(?:don'?t|do not) want to (?:live|be alive)(?: anymore| any more| like this)?$/,
+  /(?:^|\bi\s+)(?:don'?t|do not) want to be here(?: anymore| any more)$/,
   /\bend my life\b/,
-  /\bend it all\b/,
+  /\bend it all(?=$|\s+(?:tonight|today|now|right now|anymore|any more))/,
   /\bkill myself\b/,
-  /\bhurt myself\b/,
-  /\bharm myself\b/,
+  /\b(?:hurt|harm) myself(?=$|\s+(?:tonight|today|now|right now|anymore|any more|again))/,
   /\bself\s?harm(?:ing)?\b/,
   /\bsuicid(?:e|al)\b/,
   /\bno reason to live\b/,
@@ -1349,21 +1346,30 @@ const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
 
 /**
  * High-precision, pure detector for commitment titles that signal acute
- * hopelessness or self-harm (#461). Normalizes casing, curly/straight
- * apostrophes, hyphens, and whitespace; never matches ordinary tasks or
- * benign idioms ("call the dentist", "kill two birds", "dead tired", "deadline").
+ * hopelessness or self-harm (#461). Splits on sentence/clause punctuation,
+ * normalizes casing, curly/straight apostrophes, hyphens, and whitespace, and
+ * anchors open-ended idioms so benign continuations ("I can't go on vacation
+ * until Friday", "can't go on social media", "stretch so I don't hurt myself
+ * lifting") and ordinary tasks return false.
  * @param {unknown} title
  * @returns {boolean}
  */
 export function isDistressSignalingWord(title) {
   if (typeof title !== 'string') return false;
-  const norm = title
+  const clauses = title
     .toLowerCase()
     .replace(/[\u2018\u2019\u02bc`]/g, "'")
-    .replace(/[^a-z0-9']+/g, ' ')
-    .trim();
-  if (!norm) return false;
-  return DISTRESS_SIGNAL_PATTERNS.some((pat) => pat.test(norm));
+    .split(/[.!?;,\n\r\u2014\u2013]+/);
+  for (const rawClause of clauses) {
+    const norm = rawClause
+      .replace(/[^a-z0-9']+/g, ' ')
+      .trim();
+    if (!norm) continue;
+    if (DISTRESS_SIGNAL_PATTERNS.some((pat) => pat.test(norm))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
