@@ -28,7 +28,310 @@
  * global is reached through `window` so the tests can run it against a stub.
  */
 
-import { checkinActionLabels } from './me.js';
+import {
+  checkinActionLabels,
+  morningRoutineSavedCopy,
+  formatWakeTime,
+  formatMorningRoutineStatus,
+} from './me.js';
+
+export { formatWakeTime, formatMorningRoutineStatus };
+
+/** Maximum JSON payload size FocusLockChannel.java accepts on focusLockNative. */
+export const FOCUS_LOCK_MAX_BYTES = 4096;
+
+/** Maximum routine steps allowed by Routine.java (1..3). */
+export const FOCUS_LOCK_MAX_STEPS = 3;
+
+/** Maximum trimmed printable ASCII label length for a manual step in Routine.java. */
+export const FOCUS_LOCK_MAX_LABEL = 60;
+
+/** Exhaustive allowlist of operations the web page may send to FocusLockChannel.java. */
+export const FOCUS_LOCK_ALLOWED_OPS = Object.freeze(['status', 'setRoutine', 'ticked']);
+
+/** Native-only actions that MUST NEVER be sent from the web page. */
+export const FOCUS_LOCK_FORBIDDEN_OPS = Object.freeze(['completeManual', 'skipToday', 'disable']);
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8Length(str) {
+  return Math.max(str.length, UTF8_ENCODER.encode(str).length);
+}
+
+/** True only when window.focusLockNative is injected with a callable postMessage. */
+export function hasFocusLockBridge(win) {
+  return Boolean(win && win.focusLockNative && typeof win.focusLockNative.postMessage === 'function');
+}
+
+/**
+ * Match Routine.java manual label rules + 0x20..0x7E printable ASCII bound:
+ * every character in raw must be 0x20..0x7E, and trimmed length must be 1..60.
+ */
+export function isPrintableManualLabel(raw) {
+  if (typeof raw !== 'string') return false;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length >= 1 && trimmed.length <= FOCUS_LOCK_MAX_LABEL;
+}
+
+/** Parse "HH:MM" (or "H:MM") into { hour: 0..23, minute: 0..59 }, or null. */
+export function parseWakeTime(value) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(value == null ? '' : value));
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return null;
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/**
+ * Validate and normalize an outbound FocusLockChannel message before serialization.
+ * Refuses native-only ops (completeManual, skipToday, disable), oversized JSON (>4096 bytes),
+ * and any setRoutine shape Routine.of(...) would reject.
+ */
+export function validateFocusLockPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, error: 'invalid-payload' };
+  }
+  let rawJson;
+  try {
+    rawJson = JSON.stringify(payload);
+  } catch {
+    return { ok: false, error: 'invalid-json' };
+  }
+  if (typeof rawJson !== 'string' || utf8Length(rawJson) > FOCUS_LOCK_MAX_BYTES) {
+    return { ok: false, error: 'too-large' };
+  }
+  const op = payload.op;
+  if (typeof op !== 'string' || !FOCUS_LOCK_ALLOWED_OPS.includes(op)) {
+    return { ok: false, error: 'forbidden-op' };
+  }
+  if (op === 'status') {
+    const normalized = { op: 'status' };
+    return { ok: true, payload: normalized, json: JSON.stringify(normalized) };
+  }
+  if (op === 'ticked') {
+    const normalized = { op: 'ticked' };
+    return { ok: true, payload: normalized, json: JSON.stringify(normalized) };
+  }
+  // op === 'setRoutine'
+  const { hour, minute, steps } = payload;
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    return { ok: false, error: 'hour' };
+  }
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return { ok: false, error: 'minute' };
+  }
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > FOCUS_LOCK_MAX_STEPS) {
+    return { ok: false, error: 'steps' };
+  }
+  const normalizedSteps = [];
+  let hasTodayList = false;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== 'object') {
+      return { ok: false, error: 'step' };
+    }
+    if (step.kind === 'today-list') {
+      if (hasTodayList) return { ok: false, error: 'today-list-twice' };
+      if (step.label !== undefined && step.label !== '') {
+        return { ok: false, error: 'today-list-label' };
+      }
+      hasTodayList = true;
+      normalizedSteps.push({ kind: 'today-list', label: '' });
+    } else if (step.kind === 'manual') {
+      if (!isPrintableManualLabel(step.label)) {
+        return { ok: false, error: 'manual-label' };
+      }
+      normalizedSteps.push({ kind: 'manual', label: step.label.trim() });
+    } else {
+      return { ok: false, error: 'step-kind' };
+    }
+  }
+  const normalized = { op: 'setRoutine', hour, minute, steps: normalizedSteps };
+  const json = JSON.stringify(normalized);
+  if (utf8Length(json) > FOCUS_LOCK_MAX_BYTES) {
+    return { ok: false, error: 'too-large' };
+  }
+  return { ok: true, payload: normalized, json };
+}
+
+/** Validate and send one JSON message over window.focusLockNative.postMessage. */
+export function postFocusLockMessage(win, payload) {
+  if (!hasFocusLockBridge(win)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  const checked = validateFocusLockPayload(payload);
+  if (!checked.ok) return checked;
+  win.focusLockNative.postMessage(checked.json);
+  return checked;
+}
+
+/**
+ * Emit dateless { op: "ticked" } when >= 1 non-empty commitment title was saved (HTTP ok)
+ * while window.focusLockNative is available.
+ */
+export function emitTodayListTickIfSaved(win, titles, responseOk) {
+  const list = Array.isArray(titles) ? titles : [titles];
+  const nonEmpty = list
+    .map((s) => (typeof s === 'string' ? s.trim() : ''))
+    .filter(Boolean);
+  if (!responseOk || nonEmpty.length < 1 || !hasFocusLockBridge(win)) {
+    return { ticked: false, count: nonEmpty.length };
+  }
+  const res = postFocusLockMessage(win, { op: 'ticked' });
+  return { ticked: res.ok, count: nonEmpty.length };
+}
+
+/**
+ * Mount the native-only Morning routine card on /me/.
+ * When window.focusLockNative is absent, keeps the card hidden and makes zero bridge calls.
+ */
+export function mountMorningRoutineCard(win) {
+  const doc = win && win.document;
+  const byId = (id) => (doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null);
+  const card = byId('morningRoutineCard');
+  const show = (node) => { if (node && node.classList) node.classList.remove('hidden'); };
+  const hide = (node) => { if (node && node.classList) node.classList.add('hidden'); };
+
+  if (!hasFocusLockBridge(win) || !card) {
+    if (card) {
+      card.hidden = true;
+      if (typeof card.setAttribute === 'function') card.setAttribute('hidden', '');
+      hide(card);
+    }
+    return { active: false };
+  }
+
+  card.hidden = false;
+  if (typeof card.removeAttribute === 'function') card.removeAttribute('hidden');
+  show(card);
+
+  const statusEl = byId('mrStatus');
+  const timeEl = byId('mrTime');
+  const todayEl = byId('mrTodayList');
+  const m1El = byId('mrManual1');
+  const m2El = byId('mrManual2');
+  const formEl = byId('mrForm');
+  const msgEl = byId('mrMsg');
+  const errEl = byId('mrErr');
+
+  let awaitingSave = false;
+  let lastEvent = null;
+
+  const onMessage = (ev) => {
+    if (ev && typeof ev === 'object') {
+      if (lastEvent === ev) return;
+      lastEvent = ev;
+    }
+    const raw = ev && ev.data;
+    let msg;
+    try {
+      msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.error) {
+      awaitingSave = false;
+      hide(msgEl);
+      if (errEl) {
+        errEl.textContent = 'Could not update your morning routine right now — try again.';
+        show(errEl);
+      }
+      return;
+    }
+    if (statusEl) statusEl.textContent = formatMorningRoutineStatus(msg);
+    if (
+      timeEl &&
+      Number.isInteger(msg.hour) &&
+      Number.isInteger(msg.minute) &&
+      msg.hour >= 0 &&
+      msg.hour <= 23 &&
+      msg.minute >= 0 &&
+      msg.minute <= 59
+    ) {
+      timeEl.value = formatWakeTime(msg.hour, msg.minute);
+    }
+    if (todayEl && Array.isArray(msg.steps)) {
+      todayEl.checked = msg.steps.some((s) => s && s.kind === 'today-list');
+    }
+    if (awaitingSave) {
+      awaitingSave = false;
+      hide(errEl);
+      if (msgEl) {
+        msgEl.textContent = morningRoutineSavedCopy();
+        show(msgEl);
+      }
+    }
+  };
+
+  const bridge = win.focusLockNative;
+  if (typeof bridge.addEventListener === 'function') {
+    bridge.addEventListener('message', onMessage);
+  }
+  bridge.onmessage = onMessage;
+
+  if (formEl && typeof formEl.addEventListener === 'function') {
+    formEl.addEventListener('submit', (ev) => {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      hide(msgEl);
+      hide(errEl);
+      const parsed = parseWakeTime(timeEl ? timeEl.value : '');
+      if (!parsed) {
+        if (errEl) {
+          errEl.textContent = 'Pick a wake-up time between 00:00 and 23:59.';
+          show(errEl);
+        }
+        return;
+      }
+      const steps = [];
+      if (todayEl && todayEl.checked) {
+        steps.push({ kind: 'today-list', label: '' });
+      }
+      for (const input of [m1El, m2El]) {
+        const raw = input && typeof input.value === 'string' ? input.value : '';
+        if (/^ *$/.test(raw)) continue;
+        if (!isPrintableManualLabel(raw)) {
+          if (errEl) {
+            errEl.textContent = 'Keep each custom step between 1 and 60 printable characters.';
+            show(errEl);
+          }
+          return;
+        }
+        steps.push({ kind: 'manual', label: raw.trim() });
+      }
+      if (steps.length < 1 || steps.length > FOCUS_LOCK_MAX_STEPS) {
+        if (errEl) {
+          errEl.textContent = 'Pick 1 to 3 steps for your morning routine.';
+          show(errEl);
+        }
+        return;
+      }
+      awaitingSave = true;
+      const res = postFocusLockMessage(win, {
+        op: 'setRoutine',
+        hour: parsed.hour,
+        minute: parsed.minute,
+        steps,
+      });
+      if (!res.ok) {
+        awaitingSave = false;
+        if (errEl) {
+          errEl.textContent = 'Could not update your morning routine right now — try again.';
+          show(errEl);
+        }
+      }
+    });
+  }
+
+  postFocusLockMessage(win, { op: 'status' });
+  return { active: true };
+}
 
 /** Notification id of the soundscape foreground service (outside the check-in id range). */
 export const SOUNDSCAPE_NOTIFICATION_ID = 7001;

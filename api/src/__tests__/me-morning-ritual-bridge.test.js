@@ -1,0 +1,538 @@
+/**
+ * Slice TB-2a (FB-MR-08): /me/ native-only Morning routine card & today-list >=1 unlock bridge.
+ *
+ * Wire protocol parity with Android FocusLockChannel.java + Routine.java:
+ *  - Transport: window.focusLockNative.postMessage(JSON.stringify(payload)) <= 4096 bytes,
+ *    replies on window.focusLockNative.onmessage or addEventListener('message', ...).
+ *  - Allowed web ops ONLY: 'status', 'setRoutine', 'ticked'.
+ *  - Native-only ops ('completeManual', 'skipToday', 'disable') MUST NEVER be sent by web.
+ */
+import { describe, it, expect, vi } from 'vitest';
+import { scanDesignLaw } from '../design-law.js';
+import {
+  renderMePage,
+  meCopySurface,
+  morningRoutineHeadingCopy,
+  morningRoutineSubcopy,
+  morningRoutineTodayListHintCopy,
+  morningRoutineSavedCopy,
+} from '../me.js';
+import {
+  FOCUS_LOCK_MAX_BYTES,
+  FOCUS_LOCK_MAX_STEPS,
+  FOCUS_LOCK_MAX_LABEL,
+  FOCUS_LOCK_ALLOWED_OPS,
+  FOCUS_LOCK_FORBIDDEN_OPS,
+  hasFocusLockBridge,
+  isPrintableManualLabel,
+  parseWakeTime,
+  validateFocusLockPayload,
+  postFocusLockMessage,
+  emitTodayListTickIfSaved,
+  mountMorningRoutineCard,
+  NATIVE_BRIDGE_SCRIPT,
+} from '../native-bridge.js';
+
+function makeElement(id, tag = 'div', initial = {}) {
+  const listeners = {};
+  const classSet = new Set(initial.classes || []);
+  const attrs = { ...(initial.attrs || {}) };
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    value: initial.value ?? '',
+    checked: initial.checked ?? false,
+    hidden: Boolean(initial.hidden),
+    textContent: initial.textContent ?? '',
+    innerHTML: '',
+    disabled: false,
+    attrs,
+    classList: {
+      add(...cs) { cs.forEach((c) => classSet.add(c)); },
+      remove(...cs) { cs.forEach((c) => classSet.delete(c)); },
+      contains(c) { return classSet.has(c); },
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+      if (k === 'hidden') this.hidden = true;
+    },
+    removeAttribute(k) {
+      delete attrs[k];
+      if (k === 'hidden') this.hidden = false;
+    },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, extra = {}) {
+      const ev = { type, preventDefault: vi.fn(), target: this, ...extra };
+      (listeners[type] || []).forEach((fn) => fn(ev));
+      return ev;
+    },
+  };
+}
+
+function makeRitualDom({ withBridge = true, useAddEventListener = false } = {}) {
+  const els = {
+    morningRoutineCard: makeElement('morningRoutineCard', 'div', {
+      classes: ['card', 'hidden'],
+      hidden: true,
+      attrs: { hidden: '' },
+    }),
+    mrStatus: makeElement('mrStatus', 'span'),
+    mrTime: makeElement('mrTime', 'input', { value: '07:30' }),
+    mrTodayList: makeElement('mrTodayList', 'input', { checked: true }),
+    mrTodayHint: makeElement('mrTodayHint', 'p', {
+      textContent: 'Add one thing to today\u2019s list to finish this step.',
+    }),
+    mrManual1: makeElement('mrManual1', 'input', { value: '' }),
+    mrManual2: makeElement('mrManual2', 'input', { value: '' }),
+    mrForm: makeElement('mrForm', 'form'),
+    mrSave: makeElement('mrSave', 'button'),
+    mrMsg: makeElement('mrMsg', 'p', { classes: ['ok', 'hidden'] }),
+    mrErr: makeElement('mrErr', 'p', { classes: ['err', 'hidden'] }),
+  };
+
+  const sent = [];
+  const msgListeners = [];
+  let focusLockNative;
+  if (withBridge === true) {
+    focusLockNative = {
+      postMessage: vi.fn((raw) => { sent.push(raw); }),
+      onmessage: null,
+    };
+    if (useAddEventListener) {
+      focusLockNative.addEventListener = vi.fn((type, fn) => {
+        if (type === 'message') msgListeners.push(fn);
+      });
+    }
+  } else if (withBridge === 'broken') {
+    focusLockNative = {}; // present object without postMessage
+  }
+
+  const win = {
+    document: {
+      getElementById(id) { return els[id] || null; },
+    },
+    focusLockNative,
+  };
+
+  function reply(obj) {
+    const data = typeof obj === 'string' ? obj : JSON.stringify(obj);
+    const ev = { data };
+    if (useAddEventListener && msgListeners.length) {
+      msgListeners.forEach((fn) => fn(ev));
+    }
+    if (focusLockNative && typeof focusLockNative.onmessage === 'function') {
+      focusLockNative.onmessage(ev);
+    }
+  }
+
+  return { win, els, sent, reply, focusLockNative };
+}
+
+function extractFunction(source, name) {
+  const sig = 'function ' + name + '(';
+  const start = source.indexOf(sig);
+  if (start === -1) throw new Error('function ' + name + ' not found in page');
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === '{') depth++;
+    else if (source[i] === '}') {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error('unbalanced braces extracting ' + name);
+}
+
+describe('FB-MR1 §5.5 Block 2 signed copy & Design Law compliance', () => {
+  it('matches the exact signed Block 2 heading, subcopy, and today-list unlock hint', () => {
+    expect(morningRoutineHeadingCopy()).toBe('Morning routine');
+    expect(morningRoutineSubcopy()).toBe(
+      'Pick your wake-up time and 1 to 3 quick steps to start your day on your terms. Nothing is locked — you can skip any morning or turn it off anytime.',
+    );
+    expect(morningRoutineTodayListHintCopy()).toBe(
+      'Add one thing to today\u2019s list to finish this step.',
+    );
+  });
+
+  it('enrolls all Morning routine copy in meCopySurface() and passes scanDesignLaw cleanly', () => {
+    const surface = meCopySurface();
+    expect(surface).toContain(morningRoutineHeadingCopy());
+    expect(surface).toContain(morningRoutineSubcopy());
+    expect(surface).toContain(morningRoutineTodayListHintCopy());
+    expect(surface).toContain(morningRoutineSavedCopy());
+    for (const s of [
+      morningRoutineHeadingCopy(),
+      morningRoutineSubcopy(),
+      morningRoutineTodayListHintCopy(),
+      morningRoutineSavedCopy(),
+    ]) {
+      expect(scanDesignLaw(s, { allowAdhd: false })).toEqual([]);
+    }
+  });
+
+  it('renders the Morning routine card hidden by default on /me/ with exact Block 2 copy and optional 2nd/3rd word slots', () => {
+    const html = renderMePage();
+    expect(html).toContain('id="morningRoutineCard"');
+    expect(html).toMatch(/id="morningRoutineCard"[^>]*hidden|hidden[^>]*id="morningRoutineCard"/);
+    expect(html).toContain(morningRoutineHeadingCopy());
+    expect(html).toContain(morningRoutineSubcopy());
+    expect(html).toContain(morningRoutineTodayListHintCopy());
+    expect(html).toContain('id="title2"');
+    expect(html).toContain('id="title3"');
+  });
+});
+
+describe('1. Desktop / regular web isolation (window.focusLockNative absent)', () => {
+  it('keeps the Morning routine card completely hidden and makes zero bridge calls when absent', () => {
+    const { win, els } = makeRitualDom({ withBridge: false });
+    expect(hasFocusLockBridge(win)).toBe(false);
+    const ctrl = mountMorningRoutineCard(win);
+    expect(ctrl.active).toBe(false);
+    expect(els.morningRoutineCard.hidden).toBe(true);
+    expect(els.morningRoutineCard.classList.contains('hidden')).toBe(true);
+  });
+
+  it('keeps the card hidden and makes zero calls when focusLockNative lacks postMessage', () => {
+    const { win, els } = makeRitualDom({ withBridge: 'broken' });
+    expect(hasFocusLockBridge(win)).toBe(false);
+    const ctrl = mountMorningRoutineCard(win);
+    expect(ctrl.active).toBe(false);
+    expect(els.morningRoutineCard.hidden).toBe(true);
+    expect(els.morningRoutineCard.classList.contains('hidden')).toBe(true);
+    expect(postFocusLockMessage(win, { op: 'status' })).toEqual({ ok: false, error: 'unavailable' });
+  });
+});
+
+describe('2. Native /me/ Morning routine card status hydration & setRoutine', () => {
+  it('reveals the card, requests { op: "status" } on load, and hydrates wake-up time and steps via onmessage', () => {
+    const { win, els, sent, reply } = makeRitualDom({ withBridge: true });
+    const ctrl = mountMorningRoutineCard(win);
+    expect(ctrl.active).toBe(true);
+    expect(els.morningRoutineCard.hidden).toBe(false);
+    expect(els.morningRoutineCard.classList.contains('hidden')).toBe(false);
+    expect(sent.map((s) => JSON.parse(s))).toEqual([{ op: 'status' }]);
+
+    // Draft a custom manual label locally; status() from FocusLockChannel omits manual labels for privacy.
+    els.mrManual1.value = 'Drink water';
+    reply({
+      available: true,
+      on: true,
+      hour: 6,
+      minute: 45,
+      steps: [
+        { kind: 'today-list', done: false },
+        { kind: 'manual', done: true },
+      ],
+      skipped: false,
+    });
+
+    expect(els.mrTime.value).toBe('06:45');
+    expect(els.mrTodayList.checked).toBe(true);
+    expect(els.mrManual1.value).toBe('Drink water'); // preserved despite status omitting label!
+    expect(els.mrStatus.textContent).toContain('06:45');
+    expect(els.mrStatus.textContent).toContain('1 of 2');
+  });
+
+  it('supports replies delivered via addEventListener("message", ...) without duplicate side effects', () => {
+    const { win, els, reply } = makeRitualDom({ withBridge: true, useAddEventListener: true });
+    mountMorningRoutineCard(win);
+    reply({
+      available: true,
+      on: true,
+      hour: 8,
+      minute: 5,
+      steps: [{ kind: 'manual', done: false }],
+      skipped: true,
+    });
+    expect(els.mrTime.value).toBe('08:05');
+    expect(els.mrTodayList.checked).toBe(false);
+    expect(els.mrStatus.textContent.toLowerCase()).toContain('skipped');
+  });
+
+  it('submits a valid setRoutine payload and displays a calm saved state when native replies', () => {
+    const { win, els, sent, reply } = makeRitualDom({ withBridge: true });
+    mountMorningRoutineCard(win);
+    sent.length = 0;
+
+    els.mrTime.value = '07:15';
+    els.mrTodayList.checked = true;
+    els.mrManual1.value = '  Drink a glass of water  ';
+    els.mrManual2.value = 'Stretch 2 min';
+    els.mrForm.dispatch('submit');
+
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0])).toEqual({
+      op: 'setRoutine',
+      hour: 7,
+      minute: 15,
+      steps: [
+        { kind: 'today-list', label: '' },
+        { kind: 'manual', label: 'Drink a glass of water' },
+        { kind: 'manual', label: 'Stretch 2 min' },
+      ],
+    });
+    // Saved message waits for the status reply from native.
+    expect(els.mrMsg.classList.contains('hidden')).toBe(true);
+
+    reply({
+      available: true,
+      on: true,
+      hour: 7,
+      minute: 15,
+      steps: [
+        { kind: 'today-list', done: false },
+        { kind: 'manual', done: false },
+        { kind: 'manual', done: false },
+      ],
+      skipped: false,
+    });
+    expect(els.mrMsg.classList.contains('hidden')).toBe(false);
+    expect(els.mrMsg.textContent).toBe(morningRoutineSavedCopy());
+  });
+
+  it('rejects invalid form inputs client-side without calling postMessage', () => {
+    const { win, els, sent } = makeRitualDom({ withBridge: true });
+    mountMorningRoutineCard(win);
+    sent.length = 0;
+
+    // 0 steps selected (today-list unchecked, both manual inputs empty)
+    els.mrTodayList.checked = false;
+    els.mrManual1.value = '';
+    els.mrManual2.value = '   ';
+    els.mrForm.dispatch('submit');
+    expect(sent).toEqual([]);
+    expect(els.mrErr.classList.contains('hidden')).toBe(false);
+
+    // >60-char manual step even when today-list is checked
+    els.mrTodayList.checked = true;
+    els.mrManual1.value = 'x'.repeat(61);
+    els.mrForm.dispatch('submit');
+    expect(sent).toEqual([]);
+
+    // Non-printable control character in manual step
+    els.mrManual1.value = 'Drink\x07water';
+    els.mrForm.dispatch('submit');
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('3. Wire validation parity with Routine.java + FocusLockChannel.java', () => {
+  it('enforces exact protocol constants', () => {
+    expect(FOCUS_LOCK_MAX_BYTES).toBe(4096);
+    expect(FOCUS_LOCK_MAX_STEPS).toBe(3);
+    expect(FOCUS_LOCK_MAX_LABEL).toBe(60);
+    expect(FOCUS_LOCK_ALLOWED_OPS).toEqual(['status', 'setRoutine', 'ticked']);
+    expect(FOCUS_LOCK_FORBIDDEN_OPS).toEqual(['completeManual', 'skipToday', 'disable']);
+  });
+
+  it('accepts boundary valid values (00:00, 23:59, 1..60 printable ASCII chars, 1..3 steps)', () => {
+    expect(parseWakeTime('00:00')).toEqual({ hour: 0, minute: 0 });
+    expect(parseWakeTime('23:59')).toEqual({ hour: 23, minute: 59 });
+    expect(isPrintableManualLabel('A')).toBe(true);
+    expect(isPrintableManualLabel('~'.repeat(60))).toBe(true);
+
+    const res = validateFocusLockPayload({
+      op: 'setRoutine',
+      hour: 0,
+      minute: 59,
+      steps: [
+        { kind: 'today-list', label: '' },
+        { kind: 'manual', label: 'A' },
+        { kind: 'manual', label: 'B'.repeat(60) },
+      ],
+    });
+    expect(res.ok).toBe(true);
+  });
+
+  it('rejects out-of-range hour/minute, 0 steps, >3 steps, duplicate today-list, and non-empty today-list label', () => {
+    const validStep = [{ kind: 'today-list', label: '' }];
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: -1, minute: 0, steps: validStep }).ok).toBe(false);
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: 24, minute: 0, steps: validStep }).ok).toBe(false);
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: 7.5, minute: 0, steps: validStep }).ok).toBe(false);
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: 7, minute: -1, steps: validStep }).ok).toBe(false);
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: 7, minute: 60, steps: validStep }).ok).toBe(false);
+    expect(validateFocusLockPayload({ op: 'setRoutine', hour: 7, minute: 30, steps: [] }).ok).toBe(false);
+    expect(validateFocusLockPayload({
+      op: 'setRoutine',
+      hour: 7,
+      minute: 30,
+      steps: [
+        { kind: 'today-list', label: '' },
+        { kind: 'manual', label: 'One' },
+        { kind: 'manual', label: 'Two' },
+        { kind: 'manual', label: 'Three' },
+      ],
+    }).ok).toBe(false);
+    expect(validateFocusLockPayload({
+      op: 'setRoutine',
+      hour: 7,
+      minute: 30,
+      steps: [
+        { kind: 'today-list', label: '' },
+        { kind: 'today-list', label: '' },
+      ],
+    }).ok).toBe(false);
+    expect(validateFocusLockPayload({
+      op: 'setRoutine',
+      hour: 7,
+      minute: 30,
+      steps: [{ kind: 'today-list', label: 'not empty' }],
+    }).ok).toBe(false);
+  });
+
+  it('rejects empty, >60-char, control-char, and non-ASCII manual labels', () => {
+    for (const bad of ['', '   ', 'a'.repeat(61), 'hi\n', 'hi\tthere', 'nul\x00byte', 'del\x7fchar', 'emoji 🚀']) {
+      expect(isPrintableManualLabel(bad), `expected false for ${JSON.stringify(bad)}`).toBe(false);
+      expect(validateFocusLockPayload({
+        op: 'setRoutine',
+        hour: 7,
+        minute: 30,
+        steps: [{ kind: 'manual', label: bad }],
+      }).ok).toBe(false);
+    }
+  });
+
+  it('rejects payloads > 4096 bytes before calling postMessage', () => {
+    const { win, sent } = makeRitualDom({ withBridge: true });
+    const huge = {
+      op: 'setRoutine',
+      hour: 7,
+      minute: 30,
+      steps: [{ kind: 'today-list', label: '' }],
+      padding: 'x'.repeat(4200),
+    };
+    const res = postFocusLockMessage(win, huge);
+    expect(res).toEqual({ ok: false, error: 'too-large' });
+    expect(sent).toEqual([]);
+  });
+
+  it('forbids native-only ops (completeManual, skipToday, disable) and never ships them in web code', () => {
+    const { win, sent } = makeRitualDom({ withBridge: true });
+    for (const op of ['completeManual', 'skipToday', 'disable', 'turnOff', '']) {
+      const res = postFocusLockMessage(win, { op });
+      expect(res.ok, `op ${op} must be rejected`).toBe(false);
+    }
+    expect(sent).toEqual([]);
+
+    const meHtml = renderMePage();
+    for (const forbidden of FOCUS_LOCK_FORBIDDEN_OPS) {
+      const opLiteral = new RegExp(`["']${forbidden}["']`);
+      expect(meHtml).not.toMatch(opLiteral);
+      expect(NATIVE_BRIDGE_SCRIPT).not.toMatch(opLiteral);
+    }
+  });
+});
+
+describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', () => {
+  it('emitTodayListTickIfSaved emits dateless { op: "ticked" } only on ok response with >=1 non-empty title', () => {
+    const { win, sent } = makeRitualDom({ withBridge: true });
+
+    // Empty / whitespace-only -> never emits
+    expect(emitTodayListTickIfSaved(win, ['   ', ''], true)).toEqual({ ticked: false, count: 0 });
+    expect(sent).toEqual([]);
+
+    // Failed HTTP save -> never emits
+    expect(emitTodayListTickIfSaved(win, ['Start the taxes'], false)).toEqual({ ticked: false, count: 1 });
+    expect(sent).toEqual([]);
+
+    // >= 1 non-empty commitment saved -> emits dateless { op: 'ticked' }
+    expect(emitTodayListTickIfSaved(win, ['Start the taxes'], true)).toEqual({ ticked: true, count: 1 });
+    expect(sent.map((s) => JSON.parse(s))).toEqual([{ op: 'ticked' }]);
+    expect(Object.keys(JSON.parse(sent[0]))).toEqual(['op']);
+  });
+
+  it('real /me/ giveWord() flow emits { op: "ticked" } on >=1 saved commitment (single or multi-slot) and never on empty/failed saves', async () => {
+    const html = renderMePage();
+    const collectSrc = extractFunction(html, 'collectWordTitles');
+    const notifySrc = extractFunction(html, 'notifyMorningRoutineTicked');
+    const giveWordSrc = extractFunction(html, 'giveWord');
+
+    function harness({ withBridge = true, httpOk = true, titles = ['Start the taxes', '', ''], when = 'in 30 min' } = {}) {
+      const sent = [];
+      const fetches = [];
+      const dom = {
+        title: { value: titles[0] ?? '' },
+        title2: { value: titles[1] ?? '' },
+        title3: { value: titles[2] ?? '' },
+        startAt: { value: when },
+        persona: { value: 'ally' },
+        channel: { value: 'text' },
+        repeat: { value: 'none' },
+        commitMsg: { textContent: '', classList: { add() {}, remove() {} } },
+        commitErr: { textContent: '', classList: { add() {}, remove() {} } },
+        carryNote: { classList: { add() {}, remove() {} } },
+      };
+      const win = withBridge
+        ? { focusLockNative: { postMessage: (s) => sent.push(JSON.parse(s)) } }
+        : {};
+      const fakeFetch = vi.fn((url, init) => {
+        fetches.push({ url, body: JSON.parse(init.body) });
+        return Promise.resolve({
+          ok: httpOk,
+          status: httpOk ? 201 : 500,
+          json: () => Promise.resolve(httpOk ? { message: 'Got it' } : { error: 'Server error' }),
+        });
+      });
+
+      const run = new Function(
+        'window', 'el', 'show', 'hide', 'fetch', 'authHeaders',
+        'ANONYMOUS', 'startGuest', 'ATTRIBUTION',
+        'loadStreak', 'loadList', 'loadKept', 'loadConsent', 'ensurePush',
+        `${collectSrc}\n${notifySrc}\n${giveWordSrc}\nreturn giveWord();`,
+      );
+      const promise = run(
+        win,
+        (id) => dom[id] || null,
+        () => {},
+        () => {},
+        fakeFetch,
+        () => ({ 'Content-Type': 'application/json' }),
+        false,
+        () => Promise.resolve(),
+        {},
+        () => {},
+        () => {},
+        () => {},
+        () => {},
+        () => {},
+      );
+      return { promise, sent, fetches, dom };
+    }
+
+    // 1. Single commitment save -> 1 POST + 1 dateless { op: 'ticked' }
+    const one = harness({ titles: ['Start the taxes', '', ''] });
+    await one.promise;
+    expect(one.fetches).toHaveLength(1);
+    expect(one.fetches[0].body.title).toBe('Start the taxes');
+    expect(one.sent).toEqual([{ op: 'ticked' }]);
+    expect(one.dom.title.value).toBe('');
+
+    // 2. Quick 2nd/3rd commitment slots -> 2 POSTs + 1 { op: 'ticked' }
+    const two = harness({ titles: ['Drink water', 'Open tax folder', '   '] });
+    await two.promise;
+    expect(two.fetches.map((f) => f.body.title)).toEqual(['Drink water', 'Open tax folder']);
+    expect(two.sent).toEqual([{ op: 'ticked' }]);
+    expect(two.dom.title2.value).toBe('');
+
+    // 3. Whitespace-only input -> 0 POSTs + 0 bridge calls
+    const blank = harness({ titles: ['   ', '\t', ''] });
+    await blank.promise;
+    expect(blank.fetches).toEqual([]);
+    expect(blank.sent).toEqual([]);
+    expect(blank.dom.commitErr.textContent.length).toBeGreaterThan(0);
+
+    // 4. Failed POST /api/commitments -> 0 bridge calls
+    const failed = harness({ titles: ['Start the taxes', '', ''], httpOk: false });
+    await failed.promise;
+    expect(failed.fetches).toHaveLength(1);
+    expect(failed.sent).toEqual([]);
+
+    // 5. Desktop / regular web (no focusLockNative) -> saves commitment, 0 bridge calls
+    const desktop = harness({ withBridge: false, titles: ['Start the taxes', '', ''] });
+    await desktop.promise;
+    expect(desktop.fetches).toHaveLength(1);
+    expect(desktop.sent).toEqual([]);
+  });
+});
