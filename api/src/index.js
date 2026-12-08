@@ -1092,7 +1092,7 @@ async function verifyToken(token, jwtSecret, env = null) {
 
   try {
     const session = await findActiveSession(env, token, payload);
-    return session ? payload : null;
+    return session ? (payload.sid ? payload : { ...payload, sid: session.session_id }) : null;
   } catch (error) {
     console.error('[AUTH] Session validation failed:', safeErrorCategory(error));
     return null;
@@ -1479,6 +1479,35 @@ router.post('/auth/refresh', async (request, env) => {
 });
 
 // ── SESSION REVOCATION ──
+function isMissingMobilePushTableError(err) {
+  return String((err && err.message) || '').includes('no such table: mobile_push_tokens');
+}
+
+const LOGOUT_PUSH_PURGE_TIMEOUT_MS = 2000;
+
+async function purgeMobilePushTokensOnLogout(env, sql, binds) {
+  const customMs = Number(env && env.LOGOUT_PUSH_PURGE_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(customMs) && customMs > 0 ? customMs : LOGOUT_PUSH_PURGE_TIMEOUT_MS;
+  let timer;
+  try {
+    const delRes = await Promise.race([
+      env.DB.prepare(sql).bind(...binds).run(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('logout_push_purge_timeout')), timeoutMs);
+      }),
+    ]);
+    if (!delRes || delRes.success === false) {
+      throw new Error('mobile_push_tokens_purge_failed');
+    }
+  } catch (purgeErr) {
+    if (!isMissingMobilePushTableError(purgeErr)) {
+      console.error('[push] logout token purge failed:', safeErrorCategory(purgeErr));
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function authenticatedSession(request, env) {
   const token = getAuthToken(request);
   if (!token) {
@@ -1518,6 +1547,11 @@ router.post('/auth/logout', async (request, env) => {
         expiredSessionCookie()
       );
     }
+    await purgeMobilePushTokensOnLogout(
+      env,
+      'DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_id = ?',
+      [auth.payload.sub, auth.session.session_id]
+    );
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
     console.error('[AUTH] Logout error:', safeErrorCategory(error));
@@ -1550,6 +1584,11 @@ router.post('/auth/logout-all', async (request, env) => {
         expiredSessionCookie()
       );
     }
+    await purgeMobilePushTokensOnLogout(
+      env,
+      'DELETE FROM mobile_push_tokens WHERE user_id = ?',
+      [auth.payload.sub]
+    );
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
     console.error('[AUTH] Logout-all error:', safeErrorCategory(error));

@@ -357,6 +357,443 @@ describe('background soundscape + keep-awake', () => {
   });
 });
 
+describe('cross-device mobile push registration consumer (/api/push/device)', () => {
+  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true, initialStorage = {}, initialDeleteStatus = 200, initialPostStatus = 200 } = {}) {
+    const base = boot({ native: false });
+    const doc = makeDoc();
+    const listeners = {};
+    const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() {} }); };
+    const LN = {
+      pending: [],
+      createChannel: vi.fn(() => Promise.resolve()),
+      checkPermissions: vi.fn(() => Promise.resolve({ display: 'granted' })),
+      requestPermissions: vi.fn(() => Promise.resolve({ display: 'granted' })),
+      checkExactNotificationSetting: vi.fn(() => Promise.resolve({ exact_alarm: 'granted' })),
+      getPending: () => Promise.resolve({ notifications: [] }),
+      cancel: vi.fn(() => Promise.resolve()),
+      schedule: vi.fn(() => Promise.resolve({ notifications: [] })),
+      addListener: on('LN'),
+      registerActionTypes: vi.fn(() => Promise.resolve()),
+    };
+    let currentReceive = receive;
+    const PN = {
+      setReceive(next) { currentReceive = next; },
+      checkPermissions: vi.fn(() => Promise.resolve({ receive: currentReceive })),
+      requestPermissions: vi.fn(() => Promise.resolve({ receive: currentReceive })),
+      register: vi.fn(() => Promise.resolve()),
+      addListener: on('PN'),
+    };
+    const App = { addListener: on('App') };
+    const calls = [];
+    const signals = [];
+    const pendingPosts = [];
+    let holdPostPush = false;
+    let stallDeletePush = false;
+    let failPostPush = false;
+    let postPushStatus = initialPostStatus;
+    let deletePushStatus = initialDeleteStatus;
+    let commitmentsStatus = 200;
+    const fetch = vi.fn((input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init && init.method) || 'GET';
+      calls.push({
+        url,
+        method,
+        body: init && init.body ? JSON.parse(init.body) : null,
+      });
+      signals.push({ url, method, signal: (init && init.signal) || null });
+      if (method === 'POST' && url === '/api/push/device') {
+        if (holdPostPush) {
+          return new Promise((resolve, reject) => {
+            pendingPosts.push({ resolve, reject, signal: (init && init.signal) || null });
+          });
+        }
+        if (failPostPush) return Promise.reject(new Error('network_drop_after_commit'));
+        return Promise.resolve({ ok: postPushStatus >= 200 && postPushStatus < 300, status: postPushStatus, json: () => Promise.resolve({}) });
+      }
+      if (method === 'DELETE' && url === '/api/push/device') {
+        if (stallDeletePush) return new Promise(() => { /* never resolves */ });
+        if (deletePushStatus === 0) return Promise.reject(new Error('offline'));
+        return Promise.resolve({ ok: deletePushStatus >= 200 && deletePushStatus < 300, status: deletePushStatus, json: () => Promise.resolve({}) });
+      }
+      if (url === '/api/commitments') {
+        return Promise.resolve({ ok: commitmentsStatus >= 200 && commitmentsStatus < 300, status: commitmentsStatus, json: () => Promise.resolve({ commitments: [] }) });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ commitments: [] }) });
+    });
+    const winListeners = {};
+    const localStorage = {
+      s: { ...initialStorage },
+      getItem(k) { return this.s[k] ?? null; },
+      setItem(k, v) { this.s[k] = String(v); },
+      removeItem(k) { delete this.s[k]; },
+    };
+    const win = {
+      ...base.win,
+      document: doc,
+      localStorage,
+      fetch,
+      addEventListener(t, fn) { (winListeners[t] = winListeners[t] || []).push(fn); },
+      dispatchWin(t, detail) { (winListeners[t] || []).forEach((fn) => fn({ type: t, detail })); },
+      Capacitor: {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+        Plugins: withPlugin ? { LocalNotifications: LN, PushNotifications: PN, App } : { LocalNotifications: LN, App },
+      },
+    };
+    new Function('window', NATIVE_BRIDGE_SCRIPT)(win);
+    return {
+      win,
+      doc,
+      LN,
+      PN,
+      App,
+      fetch,
+      calls,
+      signals,
+      pendingPosts,
+      listeners,
+      setHoldPostPush(v) { holdPostPush = v; },
+      setStallDeletePush(v) { stallDeletePush = v; },
+      setFailPostPush(v) { failPostPush = v; },
+      setPostPushStatus(v) { postPushStatus = v; },
+      setDeletePushStatus(s) { deletePushStatus = s; },
+      setCommitmentsStatus(s) { commitmentsStatus = s; },
+    };
+  }
+
+  it('gracefully no-ops without requesting permissions when PushNotifications is absent or ungranted (Mechanism A safety)', async () => {
+    const noPlugin = bootWithPush({ withPlugin: false });
+    await noPlugin.win.FocusBroNative.clear();
+    expect(noPlugin.calls).toEqual([]);
+
+    const ungranted = bootWithPush({ receive: 'prompt' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ungranted.PN.requestPermissions).not.toHaveBeenCalled();
+    expect(ungranted.PN.register).not.toHaveBeenCalled();
+    expect(ungranted.calls).toEqual([]);
+  });
+
+  it('registers token via POST /api/push/device on PushNotifications registration or focusbro:push-token and unregisters via DELETE /api/push/device on sign-out', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'ios' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.PN.checkPermissions).toHaveBeenCalledTimes(1);
+    expect(b.PN.requestPermissions).not.toHaveBeenCalled();
+    expect(b.PN.register).toHaveBeenCalledTimes(1);
+
+    const iosTok = 'fcm_native_bridge_ios_token_1234567890abcdef';
+    b.listeners['PN:registration']({ value: iosTok });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'ios', token: iosTok },
+    });
+
+    // Custom event also updates device token
+    const rotatedTok = 'fcm_native_bridge_ios_rotated_0987654321fedcba';
+    b.win.dispatchWin('focusbro:push-token', { token: rotatedTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'ios', token: rotatedTok },
+    });
+
+    // Explicit clear() (FocusBroSW.forget) fires DELETE /api/push/device without blocking
+    b.calls.length = 0;
+    await b.win.FocusBroNative.clear();
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'DELETE',
+      body: { token: rotatedTok },
+    });
+  });
+
+  it('P1: checks OS permission on resume / visibilitychange before cached-token short-circuit and fires DELETE /api/push/device if permission was revoked', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const androidTok = 'fcm_resume_revoke_android_token_1234567890';
+    b.listeners['PN:registration']({ value: androidTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'android', token: androidTok },
+    });
+
+    // User revokes notification permission in OS Settings while app was backgrounded, then resumes app
+    b.calls.length = 0;
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'DELETE',
+      body: { token: androidTok },
+    });
+
+    // Repeat via visibilitychange after re-granting and revoking again
+    b.PN.setReceive('granted');
+    b.listeners['PN:registration']({ value: androidTok });
+    await new Promise((r) => setTimeout(r, 0));
+    b.calls.length = 0;
+    b.PN.setReceive('denied');
+    b.doc.visibilityState = 'visible';
+    b.doc.dispatch('visibilitychange');
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'DELETE',
+      body: { token: androidTok },
+    });
+  });
+
+  it('P1: never awaits or blocks POST /auth/logout or /auth/logout-all on a stalled DELETE /api/push/device', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'ios' });
+    await new Promise((r) => setTimeout(r, 0));
+    b.listeners['PN:registration']({ value: 'fcm_stalled_delete_logout_token_1234567890' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    b.calls.length = 0;
+    b.setStallDeletePush(true);
+
+    // Even when FocusBroNative.clear() is called alongside logout and DELETE /api/push/device hangs forever, both resolve immediately!
+    const start = Date.now();
+    await b.win.FocusBroNative.clear();
+    const logoutRes = await b.win.fetch('/auth/logout', { method: 'POST' });
+    const logoutAllRes = await b.win.fetch('/auth/logout-all', { method: 'POST' });
+    expect(Date.now() - start).toBeLessThan(150);
+    expect(logoutRes.ok).toBe(true);
+    expect(logoutAllRes.ok).toBe(true);
+    expect(b.calls.some((c) => c.method === 'POST' && c.url === '/auth/logout')).toBe(true);
+    expect(b.calls.some((c) => c.method === 'POST' && c.url === '/auth/logout-all')).toBe(true);
+  });
+
+  it('P1: retains lastRegisteredToken when DELETE /api/push/device fails (500/offline) and retries on next resume/sync() even when /api/commitments returns 500', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tok = 'fcm_retry_revoke_android_token_1234567890';
+    b.listeners['PN:registration']({ value: tok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'android', token: tok },
+    });
+
+    // OS permission flips to denied while both /api/commitments (500) and DELETE /api/push/device (500) fail on first sync()/resume
+    b.calls.length = 0;
+    b.PN.setReceive('denied');
+    b.setCommitmentsStatus(500);
+    b.setDeletePushStatus(500);
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const firstDeletes = b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(firstDeletes).toHaveLength(1);
+    expect(firstDeletes[0].body).toEqual({ token: tok });
+
+    // Second resume while /api/commitments STILL returns 500, but DELETE /api/push/device now succeeds (200) -> MUST retry and succeed!
+    b.calls.length = 0;
+    b.setDeletePushStatus(200);
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const secondDeletes = b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(secondDeletes).toHaveLength(1);
+    expect(secondDeletes[0].body).toEqual({ token: tok });
+
+    // Third resume after 200 success -> token cleared, zero further DELETE retries
+    b.calls.length = 0;
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
+  });
+
+  it('P1: cold WebView reopen (in-memory lastRegisteredToken === null) with fb_push_reg==="1" and denied OS permission fires DELETE /api/push/device, retains flag on 500, and clears on 200 without ever storing raw token', async () => {
+    // 1. Verify successful registration writes ONLY boolean marker '1', never raw token
+    const reg = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+    const secretTok = 'fcm_cold_reopen_secret_token_1234567890abcdef';
+    reg.listeners['PN:registration']({ value: secretTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reg.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(JSON.stringify(reg.win.localStorage.s)).not.toContain(secretTok);
+
+    // 2. Cold WebView reopen with fresh JS memory (lastRegisteredToken is null), fb_push_reg='1', and OS permission now 'denied'
+    // First boot attempt fails DELETE with 500 -> fb_push_reg MUST stay '1' for retry, then succeeds on next sync()!
+    const coldFail = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+      initialDeleteStatus: 500,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldFail.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldFail.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    coldFail.calls.length = 0;
+    coldFail.setDeletePushStatus(200);
+    await coldFail.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldFail.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldFail.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // 3. Fresh cold WebView reopen where DELETE succeeds (200) -> fires DELETE /api/push/device with {} on boot and clears fb_push_reg!
+    const coldOk = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const bootDeletes = coldOk.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(bootDeletes).toHaveLength(1);
+    expect(bootDeletes[0].body).toEqual({});
+    expect(coldOk.win.localStorage.getItem('fb_push_reg')).toBeNull();
+  });
+
+  it('P1: bounds hung DELETE /api/push/device with AbortController timeout so subsequent resume retries and clears fb_push_reg', async () => {
+    const b = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+    });
+    // Re-boot a fresh window with __FOCUSBRO_PUSH_TIMEOUT_MS = 25 and stalled DELETE on boot
+    const doc = b.doc;
+    b.win.__FOCUSBRO_PUSH_TIMEOUT_MS = 25;
+    b.win.localStorage.setItem('fb_push_reg', '1');
+    b.calls.length = 0;
+    b.setStallDeletePush(true);
+
+    // Trigger first resume: DELETE hangs forever -> times out after ~25ms, aborts signal, keeps fb_push_reg='1', and clears in-flight lock
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+    const hungDeletes = b.signals.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    const hungSig = hungDeletes[hungDeletes.length - 1].signal;
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(hungSig).toBeTruthy();
+    expect(hungSig.aborted).toBe(false);
+    await new Promise((r) => setTimeout(r, 45));
+    expect(hungSig.aborted).toBe(true);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    // Also test pre-POST fb_push_reg persistence when POST response is lost mid-flight:
+    const lostPost = bootWithPush({ receive: 'granted', platform: 'android' });
+    lostPost.setFailPostPush(true);
+    const lostTok = 'fcm_lost_response_after_d1_commit_1234567890';
+    lostPost.listeners['PN:registration']({ value: lostTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lostPost.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(lostPost.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(JSON.stringify(lostPost.win.localStorage.s)).not.toContain(lostTok);
+
+    const reopenAfterLostPost = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { ...lostPost.win.localStorage.s },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reopenAfterLostPost.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(reopenAfterLostPost.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // Deterministic 400 / 401 on fresh registration clears pre-POST fb_push_reg marker:
+    for (const status of [400, 401]) {
+      const rejected = bootWithPush({ receive: 'granted', platform: 'android', initialPostStatus: status });
+      rejected.listeners['PN:registration']({ value: 'fcm_rejected_fresh_post_token_1234567890123' });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(rejected.win.localStorage.getItem('fb_push_reg')).toBeNull();
+    }
+
+    // Network recovers on second resume -> retries DELETE /api/push/device and clears fb_push_reg!
+    b.calls.length = 0;
+    b.setStallDeletePush(false);
+    void doc;
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBeNull();
+  });
+
+  it('refuses POST /api/push/device on delayed registration or focusbro:push-token when checkPermissions is denied or PushNotifications is missing', async () => {
+    const denied = bootWithPush({ receive: 'denied', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+    denied.calls.length = 0;
+
+    // Fire both a delayed PushNotifications registration event and a focusbro:push-token event on an authenticated session
+    denied.listeners['PN:registration']({ value: 'fcm_denied_delayed_reg_token_111111111111' });
+    denied.win.dispatchWin('focusbro:push-token', { token: 'fcm_denied_custom_evt_token_222222222222' });
+    await denied.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(denied.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device')).toEqual([]);
+
+    // Without PushNotifications plugin present, focusbro:push-token also makes zero POST /api/push/device calls
+    const noPlugin = bootWithPush({ withPlugin: false, platform: 'android' });
+    noPlugin.win.dispatchWin('focusbro:push-token', { token: 'fcm_no_plugin_custom_token_3333333333333' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(noPlugin.calls.filter((c) => c.url === '/api/push/device')).toEqual([]);
+  });
+
+  it('P1: serializes overlapping POST /api/push/device and DELETE /api/push/device on permission revocation', async () => {
+    // Scenario A: POST is in-flight when OS permission flips to denied -> DELETE waits until POST settles!
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    b.setHoldPostPush(true);
+    const tok = 'fcm_overlap_inflight_post_token_1234567890';
+    b.listeners['PN:registration']({ value: tok });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    // User revokes OS push permission while POST is still committing on the server
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // In-flight POST signal is aborted, fb_push_reg stays '1', and DELETE has NOT fired before POST settles!
+    expect(b.pendingPosts[0].signal).toBeTruthy();
+    expect(b.pendingPosts[0].signal.aborted).toBe(true);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
+
+    // Server finishes D1 commit and returns 200 for the in-flight POST -> ONLY NOW does DELETE execute and clear fb_push_reg!
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const pushCalls = b.calls.filter((c) => c.url === '/api/push/device').map((c) => c.method);
+    expect(pushCalls).toEqual(['POST', 'DELETE']);
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // Scenario B: In-flight POST ignores AbortSignal and WebView closes after timeout -> fb_push_reg stays '1' for cold reopen!
+    const hungPost = bootWithPush({ receive: 'granted', platform: 'android' });
+    hungPost.win.__FOCUSBRO_PUSH_TIMEOUT_MS = 25;
+    hungPost.setHoldPostPush(true);
+    hungPost.listeners['PN:registration']({ value: 'fcm_hung_post_before_close_token_1234567890' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hungPost.pendingPosts).toHaveLength(1);
+
+    hungPost.PN.setReceive('denied');
+    hungPost.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 45));
+    expect(hungPost.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    const coldReopen = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { ...hungPost.win.localStorage.s },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldReopen.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldReopen.win.localStorage.getItem('fb_push_reg')).toBeNull();
+  });
+});
+
 describe('Android App Links', () => {
   it('serves assetlinks.json for net.focusbro.app with the upload-key fingerprint', async () => {
     const res = await get('/.well-known/assetlinks.json');
