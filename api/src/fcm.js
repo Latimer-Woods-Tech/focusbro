@@ -310,6 +310,54 @@ async function mintFcmAccessToken(serviceAccount, cacheKey, opts) {
  * @param {object} [opts]
  * @returns {Promise<{ok: boolean, status: number, gone?: boolean, skipped?: boolean, name?: string, error?: string}>}
  */
+export const DEFAULT_FCM_TTL_SECONDS = 3600;
+
+/**
+ * Build an FCM HTTP v1 message envelope with bounded Android TTL and APNs expiration.
+ *
+ * @param {string} deviceToken
+ * @param {{title?: string, body?: string, tag?: string, data?: Record<string, unknown>}} payload
+ * @param {{ttlSeconds?: number, nowMs?: number, now?: () => number}} [opts]
+ */
+export function buildFcmV1Message(deviceToken, payload, opts = {}) {
+  const stringData = {};
+  if (payload && payload.data && typeof payload.data === 'object') {
+    for (const [k, v] of Object.entries(payload.data)) {
+      if (k === 'reply') continue;
+      if (v !== undefined && v !== null) stringData[k] = String(v);
+    }
+  }
+  if (payload && payload.tag && stringData.tag === undefined) {
+    stringData.tag = String(payload.tag);
+  }
+
+  const rawTtl = opts.ttlSeconds !== undefined ? Number(opts.ttlSeconds) : DEFAULT_FCM_TTL_SECONDS;
+  const ttlSeconds = Number.isFinite(rawTtl) && rawTtl >= 0 ? Math.floor(rawTtl) : DEFAULT_FCM_TTL_SECONDS;
+  const rawNowMs = opts.nowMs !== undefined
+    ? Number(opts.nowMs)
+    : (typeof opts.now === 'function' ? Number(opts.now()) : Date.now());
+  const nowMs = Number.isFinite(rawNowMs) ? rawNowMs : Date.now();
+
+  return {
+    token: deviceToken,
+    notification: {
+      title: String((payload && payload.title) || 'FocusBro'),
+      body: String((payload && payload.body) || ''),
+    },
+    data: stringData,
+    android: {
+      priority: 'high',
+      ttl: `${ttlSeconds}s`,
+    },
+    apns: {
+      headers: {
+        'apns-priority': '10',
+        'apns-expiration': String(Math.floor(nowMs / 1000) + ttlSeconds),
+      },
+    },
+  };
+}
+
 export async function sendFcmPush(env, device, payload, opts = {}) {
   const account = resolveFcmServiceAccount(env);
   if (!account) {
@@ -328,25 +376,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
     const accessToken = (typeof opts.accessToken === 'string' && opts.accessToken)
       ? opts.accessToken
       : await getFcmAccessToken(account, opts);
-    const stringData = {};
-    if (payload && payload.data && typeof payload.data === 'object') {
-      for (const [k, v] of Object.entries(payload.data)) {
-        if (k === 'reply') continue;
-        if (v !== undefined && v !== null) stringData[k] = String(v);
-      }
-    }
-    if (payload && payload.tag && stringData.tag === undefined) {
-      stringData.tag = String(payload.tag);
-    }
-
-    const message = {
-      token: deviceToken,
-      notification: {
-        title: String((payload && payload.title) || 'FocusBro'),
-        body: String((payload && payload.body) || ''),
-      },
-      data: stringData,
-    };
+    const message = buildFcmV1Message(deviceToken, payload, opts);
 
     if (typeof opts.onSubrequest === 'function') opts.onSubrequest();
     const url = `https://fcm.googleapis.com/v1/projects/${account.projectId}/messages:send`;
