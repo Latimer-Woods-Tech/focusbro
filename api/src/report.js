@@ -659,7 +659,15 @@ ${pageNav([{ href: '/me/', label: 'Your words' }, { href: '/', label: 'Home' }, 
   function show(id) { el(id).classList.remove('hidden'); }
   function hide(id) { el(id).classList.add('hidden'); }
 
-  fetch('/api/me/report', { cache: 'no-store' })
+  fetch('/auth/session?probe=1', { cache: 'no-store' })
+    .then(function (s) {
+      if (!s || !s.ok) throw new Error('load');
+      return s.json();
+    })
+    .then(function (sess) {
+      if (!sess || !sess.authenticated) { show('signin'); throw new Error('signin'); }
+      return fetch('/api/me/report', { cache: 'no-store' });
+    })
     .then(function (r) {
       if (r.status === 401) { show('signin'); throw new Error('signin'); }
       if (!r.ok) throw new Error('load');

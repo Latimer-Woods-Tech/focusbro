@@ -123,9 +123,9 @@ suite('CORS and cross-site cookie mutation (real D1)', () => {
     expect(res.headers.get('Access-Control-Allow-Methods')).toContain('POST');
   });
 
-  it('gives an untrusted origin the literal "null" and no methods or headers', async () => {
+  it('omits Access-Control-Allow-Origin (never literal "null") and grants no methods or headers to an untrusted origin', async () => {
     const res = await preflight(makeEnv(), 'https://malicious.example');
-    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('null');
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
     expect(res.headers.get('Access-Control-Allow-Methods') || '').toBe('');
     expect(res.headers.get('Access-Control-Allow-Headers') || '').toBe('');
   });

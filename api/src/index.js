@@ -14,7 +14,7 @@ import { NATIVE_BRIDGE_SCRIPT } from './native-bridge.js';
 import { assetLinksResponse } from './assetlinks.js';
 import { FOLLOW_THROUGH, followThroughFigures, renderFollowThroughPage } from './guides/follow-through.js';
 import { registerAccountabilityRoutes, nextOccurrenceISO } from './accountability.js';
-import { registerCoachRoutes } from './coach.js';
+import { registerCoachRoutes, renderCoachPage } from './coach.js';
 import { registerCoachOnboardingRoutes } from './coach-onboarding.js';
 import { registerCoachOperatorRosterRoutes } from './coach-operator-roster.js';
 import { registerConsentRoutes } from './consent.js';
@@ -33,7 +33,6 @@ import {
   registerAccountRecoveryRoutes
 } from './account-recovery.js';
 import { spendLimits, refundLimit, clearLimits, retryAfterSeconds } from './rate-limit.js';
-import { pageHead, pageNav } from './page-shell.js';
 import { runRetentionPurge } from './retention-purge.js';
 import { runDueCheckins, runEscalations, runReturnNudges, recordCronHealth, readCronHealth, makeTickBudget } from './checkins-cron.js';
 import { computeLoopMetrics, clampSinceDays, recordAcquisitionVisit, recordWordOffered, recordGuideView, recordEvent, EVENTS } from './events.js';
@@ -45,7 +44,9 @@ import { brandAssetResponse, BRAND } from './brand-assets.js';
 import {
   errorResponse,
   successResponse,
-  generateUUID
+  generateUUID,
+  getCorsHeaders,
+  withCorsHeaders
 } from './middleware.js';
 
 const router = Router();
@@ -129,8 +130,9 @@ export function cspModeFor(url) {
 // One response boundary keeps pages, APIs, redirects, and fallbacks on the same
 // browser-security baseline. The CSP is the SAME string on every response; only
 // whether the browser enforces it or reports it depends on the surface.
-export function withSecurityHeaders(response, request) {
-  const headers = new Headers(response.headers);
+export function withSecurityHeaders(response, request, env = null) {
+  const corsWrapped = withCorsHeaders(response, request, env);
+  const headers = new Headers(corsWrapped.headers);
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
@@ -140,9 +142,9 @@ export function withSecurityHeaders(response, request) {
   headers.delete('Content-Security-Policy-Report-Only');
   const mode = cspModeFor(request && request.url);
   headers.set(mode === 'enforce' ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only', CONTENT_SECURITY_POLICY);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
+  return new Response(corsWrapped.body, {
+    status: corsWrapped.status,
+    statusText: corsWrapped.statusText,
     headers,
   });
 }
@@ -636,29 +638,8 @@ async function initializeDatabase(env) {
   }
 }
 
-// ── CORS HEADERS ──
-// Restrict to specific origins to prevent CSRF and unauthorized API access
-function getCorsHeaders(request) {
-  const origin = request.headers.get('Origin');
-  const allowedOrigins = [
-    'https://focusbro.net',
-    'https://www.focusbro.net',
-    'http://localhost:3000',
-    'http://localhost:8787',
-  ];
-  
-  // ⚠️  SECURITY: Return 'null' for untrusted origins (not a default safe origin)
-  const corsOrigin = allowedOrigins.includes(origin) ? origin : 'null';
-  
-  return {
-    'Access-Control-Allow-Origin': corsOrigin,
-    'Access-Control-Allow-Methods': corsOrigin === 'null' ? '' : 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': corsOrigin === 'null' ? '' : 'Content-Type, Authorization',
-    'Access-Control-Max-Age': corsOrigin === 'null' ? '' : '86400',
-  };
-}
-
-const corsHeaders = getCorsHeaders({ headers: new Headers() });
+// ── CORS HEADERS (#471b: computed per-request via middleware.js in withSecurityHeaders) ──
+const corsHeaders = {};
 
 // ── JSON RESPONSES ARE NEVER CACHED ──
 // jsonResponse answers per-person API calls (words, streak, kept log, consent,
@@ -742,7 +723,7 @@ function rejectCrossSiteCookieMutation(request) {
 }
 
 // ── UTILITY: Handle CORS ──
-router.options('*', (request) => new Response(null, { headers: getCorsHeaders(request) }));
+router.options('*', (request, env) => new Response(null, { status: 204, headers: getCorsHeaders(request, env) }));
 
 // ── UTILITY: Secure Password Hashing (Web Crypto API) ──
 const PASSWORD_HASH_SCHEME = 'pbkdf2-sha256';
@@ -1571,19 +1552,27 @@ router.post('/auth/logout-all', async (request, env) => {
 
 // One-time bridge from a JavaScript-readable legacy bearer to a rotated
 // HttpOnly cookie. Cookie credentials cannot call this endpoint.
+// `?probe=1` mirrors GET /auth/session?probe=1: answers a stale/expired legacy
+// token with 200 {success:false, authenticated:false} so signed-out visitors
+// carrying an old localStorage token never trigger a browser 401 console error.
 router.post('/auth/exchange', async (request, env) => {
+  const probe = new URL(request.url).searchParams.get('probe') === '1';
+  const invalid = () => jsonResponse(
+    probe ? { success: false, authenticated: false } : { error: 'Invalid token' },
+    probe ? 200 : 401
+  );
   try {
     const token = getBearerToken(request);
     if (!token) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const payload = await verifySignedToken(token, env.JWT_SECRET);
     if (!payload) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
     const session = await findActiveSession(env, token, payload);
     if (!session) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     const oldTokenHash = await hashSessionCredential(token);
@@ -1608,7 +1597,7 @@ router.post('/auth/exchange', async (request, env) => {
       token
     ).run();
     if (!rotation.success || rotation.meta?.changes !== 1) {
-      return jsonResponse({ error: 'Invalid token' }, 401);
+      return invalid();
     }
 
     return responseWithCookie(
@@ -1656,7 +1645,7 @@ router.get('/auth/session', async (request, env) => {
     }, 200);
   } catch (error) {
     console.error('[AUTH] Session status error:', error.message);
-    return anonymous();
+    return jsonResponse({ error: 'Session check temporarily unavailable' }, 503);
   }
 });
 
@@ -2979,425 +2968,7 @@ router.get('/me/report/', async () => slashRedirect('/me/report'));
 
 router.get('/coach/', async (request) => {
   if (new URL(request.url).pathname !== '/coach/') return slashRedirect('/coach/');
-  const page = `${pageHead({ title: "Coach dashboard — FocusBro", description: "A read-only view of the people you support and the words they're keeping.", maxWidth: 880 })}
-<body>
-${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, { href: '/about.html', label: 'About' }])}
-<main>
-<h1>Coach dashboard</h1>
-<p class="intro" id="intro">The people you show up for, and the words they&rsquo;re keeping.</p>
-<style>
-  .between-note { margin: 12px 0; padding: 12px 14px; background: var(--bg-card-hover); border: 1px solid var(--border); border-radius: 10px; }
-  .between-note .note-title { margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
-  .between-note .note-body { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 14px; line-height: 1.5; margin: 0 0 10px; }
-  .between-note .note-copy { padding: 6px 12px; font-size: 14px; }
-  .between-note .note-share { padding: 6px 12px; font-size: 14px; }
-  .between-note .note-status { margin-left: 8px; }
-  .digest-voice { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--border); background: var(--bg-card-hover); border-radius: 0 8px 8px 0; }
-  .digest-voice .digest-voice-who { display: block; font-weight: 600; font-size: 13px; }
-  .digest-voice .digest-voice-words { display: block; font-size: 14px; line-height: 1.5; word-break: break-word; }
-</style>
-
-<div id="signin" class="card hidden">
-  <p class="muted">Sign in to see your roster.</p>
-  <form id="signinForm">
-    <input id="email" type="email" placeholder="you@example.com" autocomplete="username" required />
-    <input id="password" type="password" placeholder="password" autocomplete="current-password" required />
-    <button type="submit">Sign in</button>
-  </form>
-  <p class="err hidden" id="signinErr"></p>
-</div>
-
-<div id="app" class="hidden">
-  <div class="card">
-    <strong>Invite someone you support</strong>
-    <p class="muted">They accept before you see anything &mdash; consent comes first.</p>
-    <form id="inviteForm">
-      <input id="inviteEmail" type="email" placeholder="their@email.com" required />
-      <input id="inviteLabel" type="text" placeholder="a name for you (optional)" />
-      <button type="submit">Send invitation</button>
-    </form>
-    <p class="err hidden" id="inviteMsg"></p>
-  </div>
-  <div id="digest"></div>
-  <div id="roster"></div>
-  <p class="muted"><a href="#" id="signout">Sign out</a></p>
-</div>
-
-<p class="footnote">
-  This is the early skeleton of the coach view. Voice check-ins and the full
-  white-label workspace (cadence, scripts, billing) are on the way. What you see
-  here is kept-word momentum only &mdash; we count the words people keep, never
-  the ones they don&rsquo;t, for you or for them.
-</p>
-
-</main>
-<script>
-(function () {
-  var TOKEN_KEY = 'focusbro_token';
-  var el = function (id) { return document.getElementById(id); };
-  var show = function (n) { n.classList.remove('hidden'); };
-  var hide = function (n) { n.classList.add('hidden'); };
-  var esc = function (s) {
-    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
-    });
-  };
-  var token = function () { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } };
-  var authHeaders = function () {
-    var headers = { 'Content-Type': 'application/json' };
-    var legacyToken = token();
-    if (legacyToken) headers.Authorization = 'Bearer ' + legacyToken;
-    return headers;
-  };
-
-  // The weekly homecoming digest — the batched, between-session twin of the
-  // per-client reach-out / back-and-moving cues. It celebrates who came HOME this
-  // week and, on a quiet week, reads as a clean page. Shown whenever the app is
-  // loaded so a coach always knows where to look; it never names an absence.
-  function renderDigest(dg) {
-    var host = el('digest');
-    if (!host) { return; }
-    if (!dg || !dg.summary) { host.innerHTML = ''; return; }
-    // A returning client's OWN WORDS, carried into the digest ONLY when that
-    // client chose to share them (R-267 consent; the server sets own_words_line
-    // only once the opt-in is on). Strictly additive: a returner without shared
-    // words simply has no voice line — never an empty quote, never framed as
-    // withholding. The words are escaped and read back verbatim (they own them).
-    var voices = '';
-    var clients = (dg && dg.clients) || [];
-    for (var i = 0; i < clients.length; i++) {
-      var c = clients[i];
-      if (c && c.own_words_line) {
-        voices += '<blockquote class="digest-voice">'
-          + '<span class="digest-voice-who">' + esc(c.label || 'Someone you support') + '</span>'
-          + '<span class="digest-voice-words">' + esc(c.own_words_line) + '</span>'
-          + '</blockquote>';
-      }
-    }
-    host.innerHTML = '<div class="card digest">'
-      + '<strong>' + esc(dg.intro || 'Homecomings this week') + '</strong>'
-      + '<p class="digest-summary">' + esc(dg.summary) + '</p>'
-      + voices
-      + '</div>';
-  }
-
-  function render(data) {
-    if (data && data.intro) { el('intro').textContent = data.intro; }
-    renderDigest(data && data.homecoming_digest);
-    var roster = (data && data.roster) || [];
-    var host = el('roster');
-    if (!roster.length) {
-      host.innerHTML = '<div class="card muted">' + esc((data && data.empty_message) || 'No one on your roster yet.') + '</div>';
-      return;
-    }
-    var html = '';
-    for (var i = 0; i < roster.length; i++) {
-      var c = roster[i];
-      var name = c.label || c.email || 'A client';
-      if (c.status === 'active' && c.streak) {
-        // The soonest concrete moment the bro next shows up for this client,
-        // right on the roster card (not only inside "View rhythm"). A moment
-        // that's passed but still open reads amber + warm, never as "late".
-        var nextLine = '';
-        if (c.next_checkin_line) {
-          var nt = c.next_checkin ? new Date(c.next_checkin).getTime() : NaN;
-          var waitCls = (!isNaN(nt) && nt <= Date.now()) ? ' waiting' : '';
-          nextLine = '<div class="roster-next' + waitCls + '">' + esc(c.next_checkin_line) + '</div>';
-        }
-        // The re-engagement cue: shown only when the server marks this client as
-        // having gone quiet across the app — the coach-side twin of the return
-        // nudge. A warm invitation to reach out, never a delinquency flag.
-        var reachLine = c.reach_out_line
-          ? '<div class="roster-reach">' + esc(c.reach_out_line) + '</div>'
-          : '';
-        // The positive twin of the reach-out cue: shown only when the server
-        // marks this client as back-and-moving after the bro reached out during a
-        // quiet stretch — the coach-side mirror of the nudged-back welcome. A
-        // celebration, never a flag; it and the reach-out cue are complements and
-        // never appear together.
-        var backLine = c.back_line
-          ? '<div class="roster-back">' + esc(c.back_line) + '</div>'
-          : '';
-        // The coach twin of the person-side kept-word milestone badge (R-255):
-        // shown only when the server marks this client's current run as exactly
-        // at a milestone count — a celebration and an invitation to send a word,
-        // never a flag. Independent of the reach-out / back cues; may sit beside
-        // them.
-        var milestoneLine = c.milestone_line
-          ? '<div class="roster-milestone">' + esc(c.milestone_line) + '</div>'
-          : '';
-        // The client's OWN CHOICE to share their words with the coach (R-267
-        // consent, default OFF): shown only when the server marks this client as
-        // having opted in — a warm cue that they've opened their voice, so the
-        // coach knows to look for it in this week's note. Absent for a client who
-        // has not shared (the neutral default, never framed as withholding).
-        var sharesLine = c.shares_reflections_line
-          ? '<div class="roster-shares">' + esc(c.shares_reflections_line) + '</div>'
-          : '';
-        // The at-a-glance "leaning in" cue: shown only when the server marks this
-        // client as having answered "I'm on it" (a snooze / lean-in) inside the
-        // trailing week — the roster twin of the detail view's exact lean-in count
-        // (R-279). It lets a coach tell an engaged-but-unresolved client from a
-        // truly-quiet one before deciding who to reach out to. A celebration of
-        // staying with the word, never a flag; absent for a client who hasn't
-        // leaned in (a clean card, never framed as a shortfall).
-        var engagedLine = c.engaged_line
-          ? '<div class="roster-engaged">' + esc(c.engaged_line) + '</div>'
-          : '';
-        html += '<div class="card">'
-          + '<div class="client">'
-          +   '<div><div class="name">' + esc(name) + '</div>'
-          +     '<div class="line">' + esc(c.status_line || '') + '</div>'
-          +     '<div class="muted">' + esc(c.active_commitments || 0) + ' active commitment' + ((c.active_commitments === 1) ? '' : 's')
-          +       ' &middot; <a href="#" class="rhythm-toggle" data-id="' + esc(c.client_id) + '">View rhythm</a></div>'
-          +     nextLine + reachLine + backLine + milestoneLine + sharesLine + engagedLine + '</div>'
-          +   '<div class="streak">' + esc(c.streak.total_kept || 0) + '<small>words kept</small></div>'
-          + '</div>'
-          + '<div class="rhythm hidden" id="rhythm-' + esc(c.client_id) + '"></div>'
-          + '</div>';
-      } else {
-        html += '<div class="card client pending">'
-          + '<div><div class="name">' + esc(name) + '</div>'
-          + '<div class="line">' + esc(c.status_line || 'Invited.') + '</div></div>'
-          + '<div class="muted">pending</div></div>';
-      }
-    }
-    host.innerHTML = html;
-  }
-
-  // Kept-word momentum sparkline — bars scaled to the busiest day. A quiet day
-  // is a short grey bar (the absence of a win), never a surfaced miss.
-  function momentumHtml(m) {
-    if (!m || !m.buckets || !m.buckets.length) return '';
-    var max = 0, i;
-    for (i = 0; i < m.buckets.length; i++) { if (m.buckets[i].count > max) max = m.buckets[i].count; }
-    var label = (m.sparkline ? m.sparkline + ' — ' : '') + (m.summary || '');
-    var bars = '';
-    for (i = 0; i < m.buckets.length; i++) {
-      var b = m.buckets[i];
-      var pct = max > 0 ? Math.max(7, Math.round((b.count / max) * 100)) : 7;
-      var cls = b.count > 0 ? 'spark-bar' : 'spark-bar zero';
-      var title = esc(b.date) + ': ' + esc(b.count) + ' kept';
-      bars += '<div class="' + cls + '" style="height:' + pct + '%" title="' + title + '"></div>';
-    }
-    return '<div class="momentum">'
-      + '<div class="muted momentum-intro">' + esc(m.intro || '') + '</div>'
-      + '<div class="spark" role="img" aria-label="' + esc(label) + '">' + bars + '</div>'
-      + '<div class="momentum-summary">' + esc(m.summary || '') + '</div>'
-      + '</div>';
-  }
-
-  // The coach-visible weekly snapshot — the seven-day kept-word summary the
-  // person sees on their own /me/report, re-voiced for the coach. Kept-word only,
-  // never a miss; the "showed up" line is present only when the bro rang at least
-  // once this week. Always shown (even with no active rhythms) so a coach opening
-  // a client always sees where their week stands.
-  function weekHtml(w) {
-    if (!w) return '';
-    var html = '<div class="week-snapshot"><div class="muted week-title">This week</div>'
-      + '<div class="week-summary">' + esc(w.summary_line || '') + '</div>';
-    if (w.showed_up_line) {
-      html += '<div class="muted week-showed-up">' + esc(w.showed_up_line) + '</div>';
-    }
-    return html + '</div>';
-  }
-
-  // The ready-to-send between-session note the coach can copy into a text or
-  // email. The body is set as textContent (never innerHTML) so its newlines
-  // survive and nothing in it can inject markup.
-  function noteHtml(noteText) {
-    if (!noteText) return '';
-    return '<div class="between-note">'
-      + '<div class="muted note-title">Between-session note</div>'
-      + '<pre class="note-body"></pre>'
-      + '<button type="button" class="note-copy">Copy this note</button> '
-      + '<button type="button" class="note-share">Share note</button> '
-      + '<span class="muted note-status" aria-live="polite"></span>'
-      + '</div>';
-  }
-
-  function wireNote(panel, noteText) {
-    if (!noteText) return;
-    var body = panel.querySelector('.note-body');
-    if (body) body.textContent = noteText;
-    var btn = panel.querySelector('.note-copy');
-    var status = panel.querySelector('.note-status');
-    if (btn) {
-      btn.addEventListener('click', function () {
-        var done = function () { if (status) status.textContent = 'Copied — paste it into a text or email.'; };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(noteText).then(done, function () {
-            if (status) status.textContent = 'Select the note above and copy it manually.';
-          });
-        } else if (status) {
-          status.textContent = 'Select the note above and copy it manually.';
-        }
-      });
-    }
-    // Sending the note. On a phone the native share sheet (navigator.share) is
-    // the right home for this — it reaches text, WhatsApp, or email, which is
-    // exactly how a coach does a between-session touch. Where Web Share isn't
-    // available (most desktop browsers) it degrades to a pre-filled mailto: with
-    // the note as the body — the coach twin of /me/report's "Share with coach".
-    // No recipient is set either way (the coach fills in their client), so the
-    // client's contact never enters the payload.
-    var share = panel.querySelector('.note-share');
-    if (share) {
-      var subjectText = 'A quick note between our sessions';
-      var sendByEmail = function () {
-        var subject = encodeURIComponent(subjectText);
-        var body = encodeURIComponent(noteText);
-        window.location.href = 'mailto:?subject=' + subject + '&body=' + body;
-        if (status) status.textContent = 'Opening your email — the note is ready to send.';
-      };
-      share.addEventListener('click', function () {
-        var data = { title: subjectText, text: noteText };
-        if (navigator.share && (!navigator.canShare || navigator.canShare(data))) {
-          navigator.share(data).then(function () {
-            if (status) status.textContent = 'Shared — the note is on its way.';
-          }, function (err) {
-            // A cancelled share sheet is not a failure — say nothing and leave the
-            // note in place. Only a genuine Web Share error degrades to email.
-            if (err && err.name === 'AbortError') { if (status) status.textContent = ''; return; }
-            sendByEmail();
-          });
-        } else {
-          sendByEmail();
-        }
-      });
-    }
-  }
-
-  function renderRhythm(panel, d) {
-    var week = weekHtml(d && d.week);
-    var note = noteHtml(d && d.note_text);
-    var momentum = momentumHtml(d && d.momentum);
-    var items = (d && d.active_commitments) || [];
-    if (!items.length) {
-      panel.innerHTML = week + note + momentum + '<div class="muted">' + esc((d && d.rhythm_empty) || 'Nothing on the books right now.') + '</div>';
-      wireNote(panel, d && d.note_text);
-      return;
-    }
-    var out = week + note + momentum + '<div class="muted rhythm-intro">' + esc((d && d.rhythm_intro) || '') + '</div>';
-    for (var i = 0; i < items.length; i++) {
-      var it = items[i];
-      var tzRaw = (it.timezone && it.timezone !== 'UTC') ? ' (' + it.timezone + ')' : '';
-      out += '<div class="rhythm-row"><span class="rhythm-title">' + esc(it.title) + '</span>'
-        + '<span class="rhythm-cadence">' + esc((it.cadence || 'One-time') + tzRaw) + '</span></div>';
-      if (it.next_checkin_label) {
-        out += '<div class="rhythm-next">' + esc(it.next_checkin_label) + '</div>';
-      }
-    }
-    panel.innerHTML = out;
-    wireNote(panel, d && d.note_text);
-  }
-
-  // The roster host is a stable node; delegate rhythm toggles so it survives
-  // re-renders. A toggle fetches the client's read-only cadence on demand.
-  el('roster').addEventListener('click', function (ev) {
-    var a = ev.target && ev.target.closest ? ev.target.closest('.rhythm-toggle') : null;
-    if (!a) return;
-    ev.preventDefault();
-    var id = a.getAttribute('data-id');
-    var panel = document.getElementById('rhythm-' + id);
-    if (!panel) return;
-    if (!panel.classList.contains('hidden')) { hide(panel); a.textContent = 'View rhythm'; return; }
-    a.textContent = 'Loading…';
-    fetch('/api/coach/clients/' + encodeURIComponent(id), { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { return r.json(); })
-      .then(function (data) { renderRhythm(panel, data); show(panel); a.textContent = 'Hide rhythm'; })
-      .catch(function () { panel.innerHTML = '<div class="muted">Could not load their rhythm just now.</div>'; show(panel); a.textContent = 'View rhythm'; });
-  });
-
-  function loadRoster() {
-    fetch('/api/coach/clients', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) {
-        if (r.status === 401) { throw new Error('unauthorized'); }
-        return r.json();
-      })
-      .then(function (data) { hide(el('signin')); show(el('app')); render(data); })
-      .catch(function () { try { localStorage.removeItem(TOKEN_KEY); } catch (e) {} show(el('signin')); hide(el('app')); });
-  }
-
-  el('signinForm').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    hide(el('signinErr'));
-    fetch('/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: el('email').value.trim(), password: el('password').value })
-    })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
-      .then(function (res) {
-        if (!res.ok) { throw new Error(res.b.error || 'Sign in failed'); }
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        loadRoster();
-      })
-      .catch(function (e) { var n = el('signinErr'); n.textContent = e.message || 'Sign in failed'; show(n); });
-  });
-
-  el('inviteForm').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var n = el('inviteMsg');
-    hide(n);
-    fetch('/api/coach/clients', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ email: el('inviteEmail').value.trim(), label: el('inviteLabel').value.trim() })
-    })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
-      .then(function (res) {
-        n.textContent = res.b.message || res.b.error || 'Invitation sent.';
-        n.className = res.ok ? 'muted' : 'err';
-        show(n);
-        el('inviteEmail').value = ''; el('inviteLabel').value = '';
-        if (res.ok) { loadRoster(); }
-      })
-      .catch(function () { n.textContent = 'Could not send that invitation.'; n.className = 'err'; show(n); });
-  });
-
-  el('signout').addEventListener('click', function (ev) {
-    ev.preventDefault();
-    var legacyToken = token();
-    var headers = {};
-    if (legacyToken) headers.Authorization = 'Bearer ' + legacyToken;
-    (window.FocusBroSW ? window.FocusBroSW.forget(headers) : Promise.resolve()).then(function () {
-      return fetch('/auth/logout', { method: 'POST', headers: headers });
-    }).catch(function () {
-      // Local sign-out remains available if the network is temporarily down.
-    }).then(function () {
-      try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-      show(el('signin')); hide(el('app'));
-    });
-  });
-
-  function restoreCoachSession() {
-    var legacyToken = token();
-    if (legacyToken) {
-      fetch('/auth/exchange', {
-        method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + legacyToken }
-      }).then(function (response) {
-        if (!response.ok) throw new Error('Legacy exchange rejected');
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        loadRoster();
-      }).catch(function () {
-        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
-        show(el('signin'));
-      });
-      return;
-    }
-    fetch('/auth/session', { cache: 'no-store' }).then(function (response) {
-      if (response.ok) loadRoster(); else show(el('signin'));
-    }).catch(function () { show(el('signin')); });
-  }
-
-  restoreCoachSession();
-})();
-</script>
-<script src="/sw-client.js" data-forget-only defer></script>
-</body></html>`;
-  return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(renderCoachPage(), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
 });
 router.get('/coach', async () => slashRedirect('/coach/'));
 
@@ -3715,10 +3286,10 @@ export default {
   async fetch(request, env, _ctx) {
     const runtimeEnv = withJwtSecretFallback(env);
     const httpsRedirect = redirectHttpToHttps(request);
-    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request);
+    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
 
     const csrfRejection = rejectCrossSiteCookieMutation(request);
-    if (csrfRejection) return withSecurityHeaders(csrfRejection, request);
+    if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
 
     // ✅ BEST PRACTICE: Single unified router with all endpoints
     // Call the router's fetch method which handles request routing
@@ -3726,7 +3297,7 @@ export default {
     const response = await router.fetch(routeRequest, runtimeEnv);
     const stamped = await stampNativeApp(response, request);
     const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
-    return withSecurityHeaders(finalResponse, request);
+    return withSecurityHeaders(finalResponse, request, runtimeEnv);
   },
 
   // ── SCHEDULED: accountability check-in delivery (Contender #10 · R-205) ──
