@@ -246,7 +246,7 @@ describe('Worker routing', () => {
     const html = await page.text();
     expect(html).toContain('<h1>Coach dashboard</h1>');
     expect(html).toContain("fetch('/auth/exchange'");
-    expect(html).toContain("fetch('/auth/session', { cache: 'no-store' })");
+    expect(html).toContain("fetch('/auth/session?probe=1', { cache: 'no-store' })");
     expect(html).not.toContain('localStorage.setItem(TOKEN_KEY');
 
     const redirect = await call('GET', '/coach');

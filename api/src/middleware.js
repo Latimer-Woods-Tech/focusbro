@@ -88,6 +88,9 @@ export function handleCORS(request = null, env = null) {
 
 export function withCorsHeaders(response, request = null, env = null) {
   const headers = new Headers(response.headers);
+  if (headers.get("Access-Control-Allow-Origin") === "*") {
+    return response;
+  }
   const dynamicCors = getCorsHeaders(request, env);
   if (dynamicCors["Access-Control-Allow-Origin"]) {
     headers.set("Access-Control-Allow-Origin", dynamicCors["Access-Control-Allow-Origin"]);

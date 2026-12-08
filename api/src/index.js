@@ -45,7 +45,9 @@ import { brandAssetResponse, BRAND } from './brand-assets.js';
 import {
   errorResponse,
   successResponse,
-  generateUUID
+  generateUUID,
+  getCorsHeaders,
+  withCorsHeaders
 } from './middleware.js';
 
 const router = Router();
@@ -130,7 +132,8 @@ export function cspModeFor(url) {
 // browser-security baseline. The CSP is the SAME string on every response; only
 // whether the browser enforces it or reports it depends on the surface.
 export function withSecurityHeaders(response, request) {
-  const headers = new Headers(response.headers);
+  const corsWrapped = withCorsHeaders(response, request);
+  const headers = new Headers(corsWrapped.headers);
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
@@ -140,9 +143,9 @@ export function withSecurityHeaders(response, request) {
   headers.delete('Content-Security-Policy-Report-Only');
   const mode = cspModeFor(request && request.url);
   headers.set(mode === 'enforce' ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only', CONTENT_SECURITY_POLICY);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
+  return new Response(corsWrapped.body, {
+    status: corsWrapped.status,
+    statusText: corsWrapped.statusText,
     headers,
   });
 }
@@ -636,29 +639,8 @@ async function initializeDatabase(env) {
   }
 }
 
-// ── CORS HEADERS ──
-// Restrict to specific origins to prevent CSRF and unauthorized API access
-function getCorsHeaders(request) {
-  const origin = request.headers.get('Origin');
-  const allowedOrigins = [
-    'https://focusbro.net',
-    'https://www.focusbro.net',
-    'http://localhost:3000',
-    'http://localhost:8787',
-  ];
-  
-  // ⚠️  SECURITY: Return 'null' for untrusted origins (not a default safe origin)
-  const corsOrigin = allowedOrigins.includes(origin) ? origin : 'null';
-  
-  return {
-    'Access-Control-Allow-Origin': corsOrigin,
-    'Access-Control-Allow-Methods': corsOrigin === 'null' ? '' : 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': corsOrigin === 'null' ? '' : 'Content-Type, Authorization',
-    'Access-Control-Max-Age': corsOrigin === 'null' ? '' : '86400',
-  };
-}
-
-const corsHeaders = getCorsHeaders({ headers: new Headers() });
+// ── CORS HEADERS (#471b: computed per-request via middleware.js in withSecurityHeaders) ──
+const corsHeaders = {};
 
 // ── JSON RESPONSES ARE NEVER CACHED ──
 // jsonResponse answers per-person API calls (words, streak, kept log, consent,
@@ -3387,8 +3369,10 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/', label: 'Your word' }, {
       });
       return;
     }
-    fetch('/auth/session', { cache: 'no-store' }).then(function (response) {
-      if (response.ok) loadRoster(); else show(el('signin'));
+    fetch('/auth/session?probe=1', { cache: 'no-store' }).then(function (response) {
+      return response.ok ? response.json() : null;
+    }).then(function (data) {
+      if (data && data.authenticated) loadRoster(); else show(el('signin'));
     }).catch(function () { show(el('signin')); });
   }
 

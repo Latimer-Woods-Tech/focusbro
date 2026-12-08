@@ -387,4 +387,34 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     expect(elements.get('signin').classList.contains('hidden')).toBe(false);
     expect(elements.get('app').classList.contains('hidden')).toBe(true);
   });
+
+  it('live Worker routes (/health, /api/commitments, and /coach/) enforce per-request CORS without null and use ?probe=1', async () => {
+    const { default: worker } = await import('../index.js');
+    const env = {
+      BUILD_SHA: 'test',
+      KV_CACHE: { get: async () => null, put: async () => {} },
+      DB: { prepare() { return { bind() { return this; }, first: async () => null, all: async () => ({ results: [] }), run: async () => ({ success: true }) }; } },
+    };
+
+    const hostileRes = await worker.fetch(
+      new Request('https://focusbro.net/health', { headers: { Origin: 'https://evil.example' } }),
+      env,
+      {},
+    );
+    expect(hostileRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    const allowedRes = await worker.fetch(
+      new Request('https://focusbro.net/health', { headers: { Origin: 'https://www.focusbro.net' } }),
+      env,
+      {},
+    );
+    expect(allowedRes.headers.get('Access-Control-Allow-Origin')).toBe('https://www.focusbro.net');
+    expect(allowedRes.headers.get('Vary') || '').toContain('Origin');
+
+    const coachRes = await worker.fetch(new Request('https://focusbro.net/coach/'), env, {});
+    expect(coachRes.status).toBe(200);
+    const coachHtml = await coachRes.text();
+    expect(coachHtml).toContain("fetch('/auth/session?probe=1'");
+    expect(coachHtml).not.toContain("fetch('/auth/session',");
+  });
 });
