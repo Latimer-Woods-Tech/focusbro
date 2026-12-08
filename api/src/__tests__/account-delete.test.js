@@ -334,7 +334,7 @@ describe('account deletion — pages and copy', () => {
     for (const [heading] of privacySections()) expect(html, heading).toContain(`<h2>${heading}</h2>`);
     for (const fact of [
       'Phone number and text messages', 'Telnyx', 'Reply STOP',
-      'Notifications', 'push address', 'local notifications', 'not sent through any third-party push service',
+      'Notifications', 'push address', 'local notifications', 'Firebase Cloud Messaging', 'never includes your commitment text',
       'Stripe', 'never see or store card numbers',
       'Resend', 'Cloudflare Web Analytics, which does not use cookies',
       'How long we keep data', 'with the link to you removed',

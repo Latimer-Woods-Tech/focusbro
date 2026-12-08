@@ -77,8 +77,21 @@ export function sanitizeStageErrors(stageErrors) {
 /** Subrequests one tick may spend: well under the 1,000 cap, leaving room for the heartbeat + summary writes. */
 export const TICK_BUDGET = 800;
 const STAGE_RESERVE = 0.15;
-/** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 pushes, writes). */
-const ROW_MARGIN = 12;
+/** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 Web Push, OAuth + <=3 FCM, prune, writes). */
+export const ROW_MARGIN = 16;
+const MAX_FCM_DEVICES_PER_USER = 3;
+
+/** Privacy-safe generic FCM payloads: zero commitment text and zero bearer reply ticket traverse Google's FCM relay. */
+export const FCM_GENERIC_CHECKIN_PAYLOAD = Object.freeze({
+  title: 'FocusBro',
+  body: 'Time for your check-in.',
+  data: Object.freeze({ type: 'checkin', url: '/me/' }),
+});
+export const FCM_GENERIC_RETURN_PAYLOAD = Object.freeze({
+  title: 'FocusBro',
+  body: 'Your page is open whenever you are ready.',
+  data: Object.freeze({ type: 'return_nudge', url: '/me/' }),
+});
 const BUDGET = Symbol('tickBudget');
 const REFUND_CHECKED = Symbol('tickRefundChecked');
 
@@ -367,25 +380,46 @@ async function checkinVoice(env, userId, fallbackPersona) {
   return coach ? mapCoachPersona(coach.voice_persona) : fallbackPersona;
 }
 
-/** Query registered mobile FCM tokens when FCM is configured; fail-open on mock DBs. */
-async function queryMobilePushTokens(env, userId) {
+/** Query up to 3 active-session-bound mobile FCM tokens when FCM is configured; fail-open on mock DBs. */
+async function queryMobilePushTokens(env, userId, nowISO) {
   if (!fcmConfigured(env)) return [];
+  const refNow = nowISO || new Date().toISOString();
   try {
     const res = await env.DB.prepare(
-      `SELECT token, platform FROM mobile_push_tokens WHERE user_id = ?`
-    ).bind(userId).all();
+      `SELECT m.token, m.platform
+         FROM mobile_push_tokens m
+         INNER JOIN sessions s
+           ON s.user_id = m.user_id
+          AND s.token_hash = m.session_hash
+        WHERE m.user_id = ?
+          AND s.is_active = 1
+          AND s.revoked_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+        ORDER BY m.updated_at DESC, m.id DESC
+        LIMIT ${MAX_FCM_DEVICES_PER_USER}`
+    ).bind(userId, refNow).all();
     return (res && res.results) || [];
   } catch {
     return [];
   }
 }
 
-async function hasMobilePushToken(env, userId) {
+async function hasMobilePushToken(env, userId, nowISO) {
   if (!fcmConfigured(env)) return false;
+  const refNow = nowISO || new Date().toISOString();
   try {
     const row = await env.DB.prepare(
-      `SELECT 1 FROM mobile_push_tokens WHERE user_id = ? LIMIT 1`
-    ).bind(userId).first();
+      `SELECT 1
+         FROM mobile_push_tokens m
+         INNER JOIN sessions s
+           ON s.user_id = m.user_id
+          AND s.token_hash = m.session_hash
+        WHERE m.user_id = ?
+          AND s.is_active = 1
+          AND s.revoked_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+        LIMIT 1`
+    ).bind(userId, refNow).first();
     return Boolean(row);
   } catch {
     return false;
@@ -393,16 +427,16 @@ async function hasMobilePushToken(env, userId) {
 }
 
 async function pruneMobilePushTokens(env, staleTokens) {
-  for (const token of staleTokens) {
-    try {
-      await env.DB.prepare(
-        `DELETE FROM mobile_push_tokens WHERE token = ?`
-      ).bind(token).run();
-    } catch { /* non-fatal */ }
-  }
+  if (!staleTokens.length) return;
+  try {
+    const placeholders = staleTokens.map(() => '?').join(', ');
+    await env.DB.prepare(
+      `DELETE FROM mobile_push_tokens WHERE token IN (${placeholders})`
+    ).bind(...staleTokens).run();
+  } catch { /* non-fatal */ }
 }
 
-/** Deliver over Web Push and/or FCM HTTP v1 to every active device the user has. */
+/** Deliver over Web Push (aes128gcm E2EE) and/or generic privacy-safe FCM HTTP v1. */
 async function deliverPush(env, row, message) {
   const hasVapid = vapidConfigured(env);
   const hasFcm = fcmConfigured(env);
@@ -416,29 +450,10 @@ async function deliverPush(env, row, message) {
     ).bind(row.user_id).all();
     list = (subs && subs.results) || [];
   }
-  const mobileList = hasFcm ? await queryMobilePushTokens(env, row.user_id) : [];
+  const mobileList = hasFcm ? await queryMobilePushTokens(env, row.user_id, row._nowISO) : [];
   if (list.length === 0 && mobileList.length === 0) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
-
-  // The notification IS the check-in. Two buttons answer it in place — the two
-  // the /me/ card leads with — so keeping a word never requires opening an app.
-  // "I did it" resolves through a one-tap ticket (a service worker has no
-  // session); "Not yet" lands on the word with the warm reschedule open. And a
-  // plain tap lands on the word itself — never the toolkit home.
-  const labels = checkinActionLabels();
-  const reply = await signReplyTicket(env.JWT_SECRET, row.checkin_id);
-  const wordUrl = `/me/?word=${encodeURIComponent(row.commitment_id)}`;
-  const payload = {
-    title: 'FocusBro',
-    body: message,
-    tag: `checkin-${row.commitment_id}`,
-    actions: [
-      { action: 'kept', title: labels.kept },
-      { action: 'not-yet', title: labels.missed },
-    ],
-    data: { type: 'checkin', commitment_id: row.commitment_id, checkin_id: row.checkin_id, url: wordUrl, reply },
-  };
 
   let webAnySent = false;
   let fcmAnySent = false;
@@ -446,10 +461,21 @@ async function deliverPush(env, row, message) {
   const deactivate = [];
   const suspect = [];
 
-  // FBQ-08 R3: bounded concurrent fan-out; each send carries its own timeout, so
-  // one hung endpoint costs at most PUSH_TIMEOUT_MS, not the whole tick.
   if (list.length > 0) {
-    const results = await sendAll(env, list, payload);
+    const labels = checkinActionLabels();
+    const reply = await signReplyTicket(env.JWT_SECRET, row.checkin_id);
+    const wordUrl = `/me/?word=${encodeURIComponent(row.commitment_id)}`;
+    const webPayload = {
+      title: 'FocusBro',
+      body: message,
+      tag: `checkin-${row.commitment_id}`,
+      actions: [
+        { action: 'kept', title: labels.kept },
+        { action: 'not-yet', title: labels.missed },
+      ],
+      data: { type: 'checkin', commitment_id: row.commitment_id, checkin_id: row.checkin_id, url: wordUrl, reply },
+    };
+    const results = await sendAll(env, list, webPayload);
     results.forEach((r, i) => {
       if (r.ok) webAnySent = true;
       else {
@@ -462,7 +488,7 @@ async function deliverPush(env, row, message) {
 
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, payload);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD);
     fcmResults.forEach((r, i) => {
       if (r.ok) fcmAnySent = true;
       else {
@@ -1386,8 +1412,8 @@ async function holdReturnNudge(env, userId, until) {
   } catch { /* best-effort */ }
 }
 
-/** Deliver the return nudge over Web Push and/or FCM HTTP v1 to every active device. */
-async function deliverReturnPush(env, userId, message) {
+/** Deliver the return nudge over Web Push and/or generic privacy-safe FCM HTTP v1. */
+async function deliverReturnPush(env, userId, message, nowISO) {
   const hasVapid = vapidConfigured(env);
   const hasFcm = fcmConfigured(env);
   if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
@@ -1399,7 +1425,7 @@ async function deliverReturnPush(env, userId, message) {
     ).bind(userId).all();
     list = (subs && subs.results) || [];
   }
-  const mobileList = hasFcm ? await queryMobilePushTokens(env, userId) : [];
+  const mobileList = hasFcm ? await queryMobilePushTokens(env, userId, nowISO) : [];
   if (list.length === 0 && mobileList.length === 0) {
     return { status: 'skipped', detail: 'no_subscription' };
   }
@@ -1435,7 +1461,7 @@ async function deliverReturnPush(env, userId, message) {
 
   if (mobileList.length > 0) {
     const fcmGone = [];
-    const fcmResults = await sendAllFcm(env, mobileList, payload);
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD);
     for (let i = 0; i < fcmResults.length; i++) {
       const r = fcmResults[i];
       if (r.ok) fcmAnySent = true;
@@ -1536,7 +1562,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub || await hasMobilePushToken(env, userId)) channel = 'push';
+    if (sub || await hasMobilePushToken(env, userId, now)) channel = 'push';
     // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
     // no push subscription is simply not reached (latched below, no SMS).
     else if (await isProUser(env, userId)) {
@@ -1589,7 +1615,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     }
     if (channel === 'push') {
       try {
-        outcome = await deliverReturnPush(env, userId, message);
+        outcome = await deliverReturnPush(env, userId, message, now);
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
       }
