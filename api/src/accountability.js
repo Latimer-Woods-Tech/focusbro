@@ -4712,8 +4712,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       // delivery cron (it only reads status='pending'). The streak is NEVER read
       // or written here — releasing protects the chain by construction.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
 
       // Instrument "a word set down" — a blameless exit, counted as its own
@@ -4907,8 +4907,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       // to send (pending or held-for-quiet-hours). The streak is NEVER touched —
       // pausing protects the chain by construction.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
       await drainInFlightSmsDispatches(env, auth.userId);
 
@@ -4974,8 +4974,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       // construction: `cancelled` is inert, the streak is never read or written
       // by a resume, and no miss is recorded.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'sent', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'sent', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
 
       // Schedule the next occurrence so the rhythm actually starts ringing again.
@@ -5075,9 +5075,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       // written by an edit, and no miss is recorded.
       if (built.scheduleChanged) {
         await env.DB.prepare(
-          `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-            WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'sent', 'deferred', 'awaiting_time')`
-        ).bind(id, auth.userId).run();
+          `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+            WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'sent', 'deferred', 'awaiting_time') OR (status = 'sending' AND (scheduled_for <> ? OR channel <> ?)))`
+        ).bind(id, auth.userId, v.checkinAt, v.channel).run();
 
         if (commitment.status === 'active') {
           await env.DB.prepare(
@@ -5085,6 +5085,11 @@ export function registerAccountabilityRoutes(router, ctx) {
              VALUES (?, ?, ?, ?, ?, 'pending') ${ON_OPEN_OCCURRENCE_CONFLICT}`
           ).bind(generateUUID(), id, auth.userId, v.checkinAt, v.channel).run();
         }
+      } else if (v.channel !== commitment.channel) {
+        await env.DB.prepare(
+          `UPDATE commitment_checkins SET channel = ?
+            WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
+        ).bind(v.channel, id, auth.userId).run();
       }
       if (built.scheduleChanged || v.channel !== commitment.channel) {
         await drainInFlightSmsDispatches(env, auth.userId);

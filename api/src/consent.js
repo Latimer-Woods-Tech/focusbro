@@ -94,7 +94,16 @@ export const CONSENT_CHANNELS = ['text', 'voice'];
  * Version stamp for the consent language. Bump when the disclosure wording
  * changes so a consent record always tells us exactly what the person agreed to.
  */
-export const CONSENT_VERSION = '2026-07-06.1';
+export const CONSENT_VERSION = '2026-12-08.1';
+export const FOLLOWUP_CONSENT_MIN_VERSION = '2026-12-08.1';
+
+export function hasFollowupTextConsent(row) {
+  if (!row) return false;
+  const ver = typeof row.consent_version === 'string' ? row.consent_version.trim() : '';
+  if (ver >= FOLLOWUP_CONSENT_MIN_VERSION) return true;
+  const txt = typeof row.consent_text === 'string' ? row.consent_text.toLowerCase() : '';
+  return txt.includes('follow-up');
+}
 
 /**
  * The escalation ceiling: the hardest rung the ladder is EVER allowed to climb,
@@ -154,7 +163,7 @@ export function consentLanguage(channel) {
     return 'FocusBro will call you at the check-in times you choose. Call frequency depends on the check-ins you set. '
       + 'Say stop on any call, or text STOP, to end calls anytime. Message and data rates may apply.';
   }
-  return 'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. '
+  return 'FocusBro will text you at the check-in times you choose, and up to one follow-up text if a check-in goes unanswered (unless follow-ups are turned off). Message frequency depends on the check-ins you set. '
     + 'Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.';
 }
 
@@ -374,11 +383,11 @@ export function consentCopySurface() {
  *   - consent revoked (opted out) → {skip:'opted_out'}
  *   - inside recipient quiet hours → {defer:'quiet_hours'} (hold, retry later)
  */
-export async function evaluateContactGate(env, { userId, channel, nowISO } = {}) {
+export async function evaluateContactGate(env, { userId, channel, nowISO, requireFollowupDisclosure = false } = {}) {
   if (!CONSENT_CHANNELS.includes(channel)) return { allow: true };
 
   const row = await env.DB.prepare(
-    `SELECT status, phone, revoke_source, quiet_start, quiet_end, timezone
+    `SELECT status, phone, revoke_source, quiet_start, quiet_end, timezone, consent_version, consent_text
        FROM contact_consent WHERE user_id = ? AND channel = ?`
   ).bind(userId, channel).first();
 
@@ -389,6 +398,9 @@ export async function evaluateContactGate(env, { userId, channel, nowISO } = {})
       : { skip: 'opted_out' };
   }
   if (row.status !== 'granted') return { skip: 'no_consent' };
+  if (requireFollowupDisclosure && !hasFollowupTextConsent(row)) {
+    return { skip: 'no_followup_consent' };
+  }
 
   // FBQ-12: consent alone is not enough — the number must be VERIFIED (a code
   // sent to it was confirmed). Unverified = no text channel; callers fall back
@@ -646,19 +658,31 @@ export function registerConsentRoutes(router, ctx) {
       if (auth.error) return auth.error;
 
       const rows = await env.DB.prepare(
-        `SELECT channel, status, consent_version, quiet_start, quiet_end, timezone, granted_at, revoked_at
+        `SELECT channel, status, consent_version, consent_text, quiet_start, quiet_end, timezone, granted_at, revoked_at
            FROM contact_consent WHERE user_id = ?`
       ).bind(auth.userId).all();
 
       const user = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(auth.userId).first();
       const channels = {};
-      for (const r of (rows && rows.results) || []) channels[r.channel] = r;
+      let textFollowupOk = false;
+      let textNeedsFollowupReconsent = false;
+      for (const r of (rows && rows.results) || []) {
+        if (r.channel === 'text' && r.status === 'granted') {
+          textFollowupOk = hasFollowupTextConsent(r);
+          textNeedsFollowupReconsent = !textFollowupOk;
+        }
+        const { consent_text: _omitConsentText, ...publicChannel } = r;
+        void _omitConsentText;
+        channels[r.channel] = publicChannel;
+      }
 
       return jsonResponse({
         channels,
         phone_present: !!(user && user.phone),
         phone_verified: hasVerifiedTextChannel(user),
         consent_version: CONSENT_VERSION,
+        followup_consent_granted: textFollowupOk,
+        needs_followup_reconsent: textNeedsFollowupReconsent,
         disclosure: { text: consentLanguage('text') },
       }, 200);
     } catch (err) {

@@ -38,7 +38,7 @@ vi.mock('../webpush.js', async (importOriginal) => {
 });
 
 const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM_NUMBER: '+15550001111', VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv' };
-const GRANTED = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' };
+const GRANTED = { status: 'granted', consent_version: '2026-12-08.1', quiet_start: null, quiet_end: null, timezone: 'UTC' };
 
 // Copy markers (from accountability.js escalationCopy / returnNudgeCopy).
 // escalationCopy rotates across warm, tone-identical variants per persona
@@ -97,7 +97,7 @@ function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach 
           return { results: [] };
         },
         async first() {
-          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_version: (consent && consent.consent_version) || '2026-12-08.1', consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', commitment_channel: 'push', checkin_last_error: null, occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
           if (/FROM coach_clients cc/.test(sql)) return resolveCoach(params[0]);
           if (/FROM contact_consent/.test(sql)) return (consent && !('phone' in consent)) ? { phone, ...consent } : consent;

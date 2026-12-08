@@ -61,7 +61,7 @@ async function inbound(env, text, from) {
 const user = (env, id) => env.DB.sqlite.prepare('SELECT phone, phone_verified_at FROM users WHERE id = ?').get(id);
 const consentOf = (env, id) => (env.DB.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = ? AND channel = 'text'`).get(id) || {}).status;
 function giveConsent(env, id, phone) {
-  env.DB.sqlite.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone) VALUES (?, ?, 'text', 'granted', ?)`).run(`cc-${id}`, id, phone);
+  env.DB.sqlite.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', ?)`).run(`cc-${id}`, id, phone);
 }
 function setPhone(env, id, phone, verified) {
   env.DB.sqlite.prepare(`UPDATE users SET phone = ?, phone_verified_at = ${verified ? "datetime('now')" : 'NULL'} WHERE id = ?`).run(phone, id);

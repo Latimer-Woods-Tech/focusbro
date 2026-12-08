@@ -229,7 +229,7 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
       Object.assign(stripe.state.sessions[`cs_test_${i}`], { status: 'complete', payment_status: 'paid' });
       expect((await status(env, g.cookie)).pro).toBe(true);
       env.DB.sqlite.prepare("UPDATE users SET phone = ?, phone_verified_at = datetime('now') WHERE id = ?").run(`+1555765000${i}`, g.userId);
-      env.DB.sqlite.prepare("INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')").run('cc' + i, g.userId, `+1555765000${i}`);
+      env.DB.sqlite.prepare("INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', ?, 'UTC', '2026-07-01T00:00:00Z')").run('cc' + i, g.userId, `+1555765000${i}`);
       env.DB.sqlite.prepare("INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'start taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')").run('cm' + i, g.userId);
       env.DB.sqlite.prepare("INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')").run('ci' + i, 'cm' + i, g.userId);
       env.DB.sqlite.prepare('UPDATE pro_purchases SET refund_checked_at = ? WHERE user_id = ?').run('2026-07-04T00:00:00.000Z', g.userId);

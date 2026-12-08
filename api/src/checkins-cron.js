@@ -25,7 +25,7 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, makeFetchTimeoutController, nextInstantWhere, revokeCarrierOptOutConsent, resolveSmsDispatchClock, SMS_DISPATCH_WINDOW_MS, SMS_DISPATCH_SAFETY_MARGIN_MS, SMS_MIN_FETCH_BUDGET_MS } from './consent.js';
+import { evaluateContactGate, FOLLOWUP_CONSENT_MIN_VERSION, hasFollowupTextConsent, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, makeFetchTimeoutController, nextInstantWhere, revokeCarrierOptOutConsent, resolveSmsDispatchClock, SMS_DISPATCH_WINDOW_MS, SMS_DISPATCH_SAFETY_MARGIN_MS, SMS_MIN_FETCH_BUDGET_MS } from './consent.js';
 import { hasVerifiedTextChannel } from './phone-verify.js';
 import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
@@ -555,19 +555,29 @@ async function deliverText(env, row, message, opts = {}) {
     : (!opts.isEscalation && opts.claimLeaseUntil && checkinId ? 'scheduled' : null);
   const claimLeaseUntil = (opts && typeof opts.claimLeaseUntil === 'string' && opts.claimLeaseUntil) || null;
   const escalationClaimUntil = (opts && typeof opts.escalationClaimUntil === 'string' && opts.escalationClaimUntil) || null;
+  const claimedScheduledFor = (row && typeof row.scheduled_for === 'string' && row.scheduled_for) ? row.scheduled_for : null;
 
   const readPostMeterState = () => env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
             c.status AS consent_status, c.phone AS consent_phone,
+            c.consent_version AS consent_version, c.consent_text AS consent_text,
             c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
             CASE WHEN ? IS NULL THEN 'active'
                  ELSE (SELECT m.status FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
             END AS commitment_status,
+            CASE WHEN ? IS NULL THEN 'text'
+                 ELSE (SELECT m.channel FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
+            END AS commitment_channel,
+            CASE WHEN ? IS NULL THEN NULL
+                 ELSE (SELECT ck.last_error FROM commitment_checkins ck WHERE ck.id = ? AND ck.user_id = u.id)
+            END AS checkin_last_error,
             CASE
               WHEN ? = 'scheduled' THEN EXISTS (
                 SELECT 1 FROM commitment_checkins ck
                  WHERE ck.id = ? AND ck.user_id = u.id
                    AND ck.status = 'sending' AND ck.lease_until = ? AND ck.responded_at IS NULL
+                   AND ck.channel = 'text'
+                   AND (? IS NULL OR ck.scheduled_for = ?)
               )
               WHEN ? = 'escalation' THEN EXISTS (
                 SELECT 1 FROM commitment_checkins ck
@@ -590,7 +600,9 @@ async function deliverText(env, row, message, opts = {}) {
       WHERE u.id = ?`
   ).bind(
     commitmentId, commitmentId,
-    latchMode, checkinId, claimLeaseUntil,
+    commitmentId, commitmentId,
+    checkinId, checkinId,
+    latchMode, checkinId, claimLeaseUntil, claimedScheduledFor, claimedScheduledFor,
     latchMode, checkinId, escalationClaimUntil,
     latchMode,
     latchMode,
@@ -636,10 +648,18 @@ async function deliverText(env, row, message, opts = {}) {
     if (commitmentId && state.commitment_status !== 'active') {
       return { blocked: { status: 'skipped', detail: 'commitment_inactive' } };
     }
-    if (latchMode === 'scheduled' && Number(state.pro_ok) !== 1) {
-      return { blocked: { status: 'skipped', detail: 'text_is_pro', fallbackToPush: true } };
+    if (latchMode === 'scheduled') {
+      if (state.commitment_channel && state.commitment_channel !== 'text') {
+        return { blocked: { status: 'superseded', detail: 'channel_changed' } };
+      }
+      if (Number(state.pro_ok) !== 1) {
+        return { blocked: { status: 'skipped', detail: 'text_is_pro', fallbackToPush: true } };
+      }
     }
     if (latchMode === 'escalation') {
+      if (!hasFollowupTextConsent(state)) {
+        return { blocked: { status: 'skipped', detail: 'no_followup_consent' } };
+      }
       if (state.escalation_ceiling === 'none') {
         return { blocked: { status: 'skipped', detail: 'ceiling_none' } };
       }
@@ -697,7 +717,12 @@ async function deliverText(env, row, message, opts = {}) {
   let idempotencyKey = null;
   let priorAttemptMarker = null;
   let priorAttemptTries = 0;
-  const rawLastError = row && typeof row.last_error === 'string' ? row.last_error : '';
+  // Always use the post-claim `checkin_last_error` read from D1 (`fresh`) so an overlapping tick
+  // that scanned `row.last_error = null` before an earlier tick timed out cannot ignore or
+  // overwrite the earlier tick's frozen `__sms_attempt__:` payload!
+  const rawLastError = (checkinId && fresh && 'checkin_last_error' in fresh)
+    ? String(fresh.checkin_last_error || '')
+    : String((row && row.last_error) || '');
   if (rawLastError.startsWith('__sms_attempt__:')) {
     try {
       const frozen = JSON.parse(rawLastError.slice('__sms_attempt__:'.length));
@@ -754,6 +779,10 @@ async function deliverText(env, row, message, opts = {}) {
   };
 
   if (latchMode && checkinId) {
+    const followupConsentSql = latchMode === 'escalation'
+      ? `\n            AND (COALESCE(c.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(c.consent_text, '')) LIKE '%follow-up%')`
+      : '';
+    const scheduledChannelSql = latchMode === 'scheduled' ? ` AND m.channel = 'text'` : '';
     const consentAndParentExistsSql =
       `AND EXISTS (
          SELECT 1 FROM users u
@@ -762,12 +791,12 @@ async function deliverText(env, row, message, opts = {}) {
             AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
             AND u.phone_verified_at IS NOT NULL
             AND c.status = 'granted'
-            AND c.phone IS NOT NULL AND TRIM(c.phone) = ?
+            AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
             AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
             AND COALESCE(TRIM(c.timezone), '') = ?
        )
-       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')
+       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active'${scheduledChannelSql})
        AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`;
     const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz];
     dispatchUntilMs = dispatchClockMs() + SMS_DISPATCH_WINDOW_MS;
@@ -780,36 +809,41 @@ async function deliverText(env, row, message, opts = {}) {
       let updStmt;
       if (latchMode === 'scheduled') {
         const whereSql = `WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL
+              AND channel = 'text' AND (? IS NULL OR scheduled_for = ?)
+              AND COALESCE(commitment_checkins.last_error, '') = ?
               ${consentAndParentExistsSql}`;
+        const whereBinds = [checkinId, claimLeaseUntil, claimedScheduledFor, claimedScheduledFor, rawLastError, ...consentBinds];
         insStmt = env.DB.prepare(
           `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
            SELECT 'inflight_user', commitment_checkins.user_id, ?, 1, ?
              FROM commitment_checkins
             ${whereSql}
             LIMIT 1`
-        ).bind(dispatchNonce, dispatchUntilISO, checkinId, claimLeaseUntil, ...consentBinds);
+        ).bind(dispatchNonce, dispatchUntilISO, ...whereBinds);
         updStmt = env.DB.prepare(
           `UPDATE commitment_checkins
               SET last_error = ?
             ${whereSql}`
-        ).bind(attemptMarker, checkinId, claimLeaseUntil, ...consentBinds);
+        ).bind(attemptMarker, ...whereBinds);
       } else {
         const whereSql = `WHERE id = ? AND status = 'sent' AND responded_at IS NULL
               AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?
+              AND COALESCE(commitment_checkins.last_error, '') = ?
               ${consentAndParentExistsSql}
               AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'`;
+        const whereBinds = [checkinId, escalationClaimUntil, rawLastError, ...consentBinds];
         insStmt = env.DB.prepare(
           `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
            SELECT 'inflight_user', commitment_checkins.user_id, ?, 1, ?
              FROM commitment_checkins
             ${whereSql}
             LIMIT 1`
-        ).bind(dispatchNonce, dispatchUntilISO, checkinId, escalationClaimUntil, ...consentBinds);
+        ).bind(dispatchNonce, dispatchUntilISO, ...whereBinds);
         updStmt = env.DB.prepare(
           `UPDATE commitment_checkins
               SET last_error = ?
             ${whereSql}`
-        ).bind(attemptMarker, checkinId, escalationClaimUntil, ...consentBinds);
+        ).bind(attemptMarker, ...whereBinds);
       }
 
       if (typeof env.DB.batch === 'function') {
@@ -1607,7 +1641,7 @@ export async function runEscalations(rawEnv, opts = {}) {
       let gate = outcome ? { skip: outcome.detail } : null;
       if (!gate) {
         try {
-          gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now });
+          gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now, requireFollowupDisclosure: true });
         } catch (err) {
           gate = { skip: (err && err.message) || 'consent_gate_error' };
         }
@@ -1625,7 +1659,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         let claim = null;
         try {
           claim = await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
+            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AND EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = commitment_checkins.user_id AND cc.channel = 'text' AND cc.status = 'granted' AND (COALESCE(cc.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(cc.consent_text, '')) LIKE '%follow-up%'))`
           ).bind(escClaimUntil, row.checkin_id, now).run();
         } catch (err) {
           console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
@@ -1673,7 +1707,6 @@ export async function runEscalations(rawEnv, opts = {}) {
           && (
             outcome.detail === 'pre_send_latch_failed'
             || outcome.detail === 'dispatch_lease_expired'
-            || outcome.detail === 'telnyx_idempotency_in_progress'
             || outcome.uncertainEscalationRetry === true
           )
         ) {
@@ -1684,7 +1717,7 @@ export async function runEscalations(rawEnv, opts = {}) {
             || outcome.preserveAttemptMarker
             || rowPriorEscAttempt
             || outcome.detail;
-          const nextEscRetryISO = (outcome.uncertainEscalationRetry || outcome.detail === 'telnyx_idempotency_in_progress')
+          const nextEscRetryISO = outcome.uncertainEscalationRetry
             ? new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + 60_000).toISOString()
             : null;
           try {

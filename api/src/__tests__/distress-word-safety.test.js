@@ -542,8 +542,8 @@ describe('checkins-cron real SMS & escalation delivery — fully neutral without
               (?, 'c@example.com', 'x', 1, NULL, NULL)`,
     ).bind(userId, coachUserId).run();
     await db.prepare(
-      `INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone)
-       VALUES ('cc-1', ?, 'text', 'granted', '+15551234567', 'UTC')`,
+      `INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone)
+       VALUES ('cc-1', ?, 'text', 'granted', '2026-12-08.1', '+15551234567', 'UTC')`,
     ).bind(userId).run();
     // Pro status + active hype_bro coach opener to prove both commitment hype AND coach hype are neutralized
     await db.prepare(

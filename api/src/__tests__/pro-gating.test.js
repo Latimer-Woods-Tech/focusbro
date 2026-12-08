@@ -44,7 +44,7 @@ realSuite('text follow-ups are Pro — the escalation cron on the real schema', 
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'start the taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`).run('ci-' + u, 'cm-' + u, u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', ?, 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
       // Both chose the text rung — the stored choice is identical; only Pro differs.
       s.prepare(`INSERT INTO escalation_prefs (user_id, ceiling) VALUES (?, 'text')`).run(u);
     }

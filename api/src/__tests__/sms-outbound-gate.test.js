@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { runDueCheckins, runEscalations, runReturnNudges, SEND_LEASE_MIN } from '../checkins-cron.js';
+import { runDueCheckins, runEscalations, runReturnNudges, SEND_LEASE_MIN, MAX_ATTEMPTS } from '../checkins-cron.js';
 import { parseWhenReply, rependCheckin, registerAccountabilityRoutes } from '../accountability.js';
-import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms } from '../consent.js';
+import { evaluateContactGate, registerConsentRoutes, sendSms, sendOtpSms, CONSENT_VERSION, consentLanguage } from '../consent.js';
+import { signReplyTicket } from '../checkin-reply.js';
 import { deleteAccount } from '../account-delete.js';
 import { bytesToB64url, b64ToBytes } from '../webpush.js';
 import { hashSmsScopeKey, isSmsOutboundEnabled, measureSmsSegments, fitSingleSegmentSms, reserveSmsSegments, checkAndRecordReplyLoopGuard } from '../sms-gate.js';
@@ -392,8 +393,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
   beforeEach(() => {
     db = makeMigratedD1();
     db.sqlite.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at) VALUES ('u1', 'u1@example.com', 'x', '+15557650001', datetime('now'));
-      INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'u1', 'cs_1', 'paid', '2026-07-01T00:00:00Z');
-      INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES ('cc1', 'u1', 'text', 'granted', '+15557650001', 'UTC', '2026-07-01T00:00:00Z');`);
+      INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'u1', 'cs_1', 'paid', '2026-07-01T00:00:00Z');`);
+    db.sqlite.prepare(
+      `INSERT INTO contact_consent (id, user_id, channel, status, consent_version, consent_text, phone, timezone, granted_at)
+       VALUES ('cc1', 'u1', 'text', 'granted', ?, ?, '+15557650001', 'UTC', '2026-07-01T00:00:00Z')`
+    ).run(CONSENT_VERSION, consentLanguage('text'));
   });
 
   it('cron check-in with SMS_OUTBOUND_ENABLED !== "1" makes ZERO Telnyx calls and falls back to Push', async () => {
@@ -3714,7 +3718,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     // (b) Scheduled check-in: Telnyx accepts reminder -> response times out AND post-fetch D1 status write fails -> user edits commitment.title -> BOTH quiet-hours post-latch rollback AND dispatch_lease_expired ticks intervene -> daytime recovery STILL reuses frozen { key, text } (transmitted advances by ONLY 1, to 2 total) and converges status='sent'!
     db.sqlite.exec(`DELETE FROM sms_send_counters;
       DELETE FROM commitment_checkins;
-      UPDATE commitments SET title = 'Morning stretch' WHERE id = 'cm1';
+      UPDATE commitments SET title = 'Morning stretch', channel = 'text' WHERE id = 'cm1';
       UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
         VALUES ('ci_sched_frozen_title', 'cm1', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'pending');`);
@@ -4026,5 +4030,394 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       escalation_retry_after: null,
       last_error: null,
     });
+  });
+
+  it('P1: discloses follow-up texts in consentLanguage("text"), bumps CONSENT_VERSION, blocks runEscalations for legacy 2026-07-06.1 consent while keeping scheduled texts active, and enables follow-ups upon re-consent', async () => {
+    expect(CONSENT_VERSION >= '2026-12-08.1').toBe(true);
+    expect(consentLanguage('text').toLowerCase()).toContain('follow-up');
+
+    const handlers = {};
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    // Seed legacy 2026-07-06.1 consent wording (which promised ONLY "at the check-in times you choose")
+    db.sqlite.prepare(
+      `UPDATE contact_consent
+          SET consent_version = '2026-07-06.1',
+              consent_text = 'FocusBro will text you at the check-in times you choose. Message frequency depends on the check-ins you set. Reply STOP anytime to stop, HELP for help. Msg & data rates may apply.'
+        WHERE user_id = 'u1' AND channel = 'text'`
+    ).run();
+
+    // (a) Legacy verified Pro user STILL receives their explicitly chosen scheduled text check-in
+    seedCm(db, { id: 'ci_legacy_sched_ok', ch: 'text', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    const spySched = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spySched);
+    const sSched = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sSched.sent).toBe(1);
+    expect(telnyxCalls(spySched)).toHaveLength(1);
+
+    // (b) Same legacy verified Pro user with unanswered Push check-in receives ZERO unconsented follow-up SMS from runEscalations!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_legacy_esc_blocked', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    const spyEscBlocked = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEscBlocked);
+    const sEscBlocked = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sEscBlocked.escalated).toBe(0);
+    expect(telnyxCalls(spyEscBlocked)).toHaveLength(0);
+
+    // (c) User re-consents via POST /api/consent (saving CONSENT_VERSION >= '2026-12-08.1' with follow-up disclosure) -> follow-up escalation now delivers!
+    const grantRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', phone: '+15557650001', agree: true, timezone: 'UTC' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(grantRes.status).toBe(200);
+
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_reconsented_esc_ok', 'cm1', 'u1', '2026-07-06T15:31:00.000Z', 'push', 'sent', '2026-07-06T15:31:00.000Z')`);
+    const spyEscOk = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEscOk);
+    const sEscOk = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(sEscOk.escalated).toBe(1);
+    expect(telnyxCalls(spyEscOk)).toHaveLength(1);
+  });
+
+  it('P1: POST /api/commitments/:id/edit supersedes "sending" rows and preLatch pins scheduled_for + channel so an edit after claim makes ZERO Telnyx calls at the old time', async () => {
+    const accHandlers = {};
+    const accRouter = {
+      get: (p, h) => { accHandlers['GET ' + p] = h; },
+      post: (p, h) => { accHandlers['POST ' + p] = h; },
+    };
+    registerAccountabilityRoutes(accRouter, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+    const callEdit = (body) => {
+      const req = new Request('https://focusbro.net/api/commitments/cm1/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      req.params = { id: 'cm1' };
+      return accHandlers['POST /api/commitments/:id/edit'](req, { DB: db, JWT_SECRET: 's'.repeat(40) });
+    };
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(DAYTIME));
+    try {
+      seedCm(db, { id: 'ci_edit_after_claim', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+      let notifyClaimed;
+      const claimedPromise = new Promise((r) => { notifyClaimed = r; });
+      let releaseAfterEdit;
+      const afterEditBarrier = new Promise((r) => { releaseAfterEdit = r; });
+
+      const pauseAfterClaimDb = {
+        prepare(sql) {
+          const stmt = db.prepare(sql);
+          if (/UPDATE commitment_checkins SET status = 'sending', lease_until = \?/i.test(sql)) {
+            return {
+              bind(...args) {
+                const bound = stmt.bind(...args);
+                return {
+                  ...bound,
+                  async run() {
+                    const res = await bound.run(); // row is now status='sending', BEFORE preLatch!
+                    notifyClaimed();
+                    await afterEditBarrier;
+                    return res;
+                  },
+                };
+              },
+            };
+          }
+          return stmt;
+        },
+        batch: (stmts) => db.batch(stmts),
+      };
+
+      const spyOldTime = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spyOldTime);
+
+      const cronPromise = runDueCheckins({ DB: pauseAfterClaimDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+      await claimedPromise;
+
+      // User edits the check-in time to 19:00Z while the old 15:59Z row is in status='sending' (before preLatch)!
+      const editRes = await callEdit({ start_at: '2026-07-06T19:00:00.000Z', checkin_at: '2026-07-06T19:00:00.000Z' });
+      expect(editRes.status).toBe(200);
+
+      // Resume cron: old claimed row was superseded -> MUST send ZERO SMS at 16:00Z!
+      releaseAfterEdit();
+      const sOld = await cronPromise;
+      expect(sOld.sent).toBe(0);
+      expect(telnyxCalls(spyOldTime)).toHaveLength(0);
+
+      // At 19:01Z, the newly scheduled occurrence delivers once!
+      const spyNewTime = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spyNewTime);
+      const sNew = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T19:01:00.000Z' });
+      expect(sNew.sent).toBe(1);
+      expect(telnyxCalls(spyNewTime)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P1: overlapping Tick B that scanned row.last_error=null before Tick A timed out reads fresh post-claim last_error and pins COALESCE(last_error,"") in preLatch so a title edit between scans transmits ZERO duplicate SMS', async () => {
+    const seenKeys = new Map();
+    let transmitted = 0;
+    let timeoutNext = false;
+    const spyTelnyx = vi.fn(async (url, init = {}) => {
+      if (!String(url).includes('telnyx.com')) return { ok: true, status: 200 };
+      const idemKey = init.headers['Idempotency-Key'];
+      expect(idemKey).toMatch(/^fb-(?:sched|esc)-[0-9a-f]{48}$/);
+      const rawBody = String(init.body || '');
+      if (seenKeys.has(idemKey)) {
+        if (seenKeys.get(idemKey) !== rawBody) {
+          return { ok: false, status: 422, text: async () => '{"errors":[{"code":"idempotency_key_payload_mismatch"}]}' };
+        }
+      } else {
+        seenKeys.set(idemKey, rawBody);
+        transmitted++;
+      }
+      if (timeoutNext) {
+        timeoutNext = false;
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyTelnyx);
+
+    // Scheduled overlapping Tick A & Tick B (exact Law 1 proof-of-rejection):
+    // 1. Tick A scans ('Initial overlap title', last_error=null) and pauses before claim.
+    // 2. User edits commitments.title = 'Edited title between scans'.
+    // 3. Tick B scans ('Edited title between scans', last_error=null!) and pauses before claim.
+    // 4. Tick A resumes, claims, Telnyx accepts 'Initial overlap title' (transmitted=1), response times out, and Tick A restores status='pending' with frozen __sms_attempt__!
+    // 5. Tick B resumes with stale row.last_error=null & row.title='Edited title between scans': MUST read fresh post-claim checkin_last_error and transmit ZERO duplicate SMS (transmitted=1)!
+    seedCm(db, { id: 'ci_overlap_scan_ab', title: 'Initial overlap title', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+
+    let notifyTickAScanned;
+    const tickAScanned = new Promise((r) => { notifyTickAScanned = r; });
+    let releaseTickAClaim;
+    const tickAClaimBarrier = new Promise((r) => { releaseTickAClaim = r; });
+
+    let notifyTickBScanned;
+    const tickBScanned = new Promise((r) => { notifyTickBScanned = r; });
+    let releaseTickBClaim;
+    const tickBClaimBarrier = new Promise((r) => { releaseTickBClaim = r; });
+
+    const makePauseAfterScanDb = (onScanned, barrier) => ({
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM commitment_checkins c[\s\S]*WHERE c\.status = 'pending'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const res = await bound.all();
+                  onScanned();
+                  await barrier;
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    });
+
+    const tickAPromise = runDueCheckins({ DB: makePauseAfterScanDb(notifyTickAScanned, tickAClaimBarrier), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    await tickAScanned;
+
+    db.sqlite.exec(`UPDATE commitments SET title = 'Edited title between scans' WHERE id = 'cm1'`);
+
+    const tickBPromise = runDueCheckins({ DB: makePauseAfterScanDb(notifyTickBScanned, tickBClaimBarrier), ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:00:05.000Z' });
+    await tickBScanned;
+
+    timeoutNext = true;
+    releaseTickAClaim();
+    const sA = await tickAPromise;
+    expect(sA.retry).toBe(1);
+    expect(transmitted).toBe(1);
+    expect(String(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_overlap_scan_ab'`).get().last_error || '')).toMatch(/^__sms_attempt__:/);
+
+    releaseTickBClaim();
+    const sB = await tickBPromise;
+    expect(sB.sent).toBe(1);
+    expect(transmitted).toBe(1);
+    expect(db.sqlite.prepare(`SELECT status, last_error FROM commitment_checkins WHERE id = 'ci_overlap_scan_ab'`).get()).toEqual({
+      status: 'sent', last_error: null,
+    });
+  });
+
+  it('P2: counts persistent HTTP 409 responses against escalation MAX_ATTEMPTS cap so tick MAX_ATTEMPTS + 1 consumes ZERO SMS reservations and ZERO Telnyx calls', async () => {
+    seedCm(db, {
+      id: 'ci_esc_409_cap',
+      ch: 'push',
+      status: 'sent',
+      start: '2026-07-06T15:00:00.000Z',
+      sched: '2026-07-06T15:30:00.000Z',
+      delivered: '2026-07-06T15:30:00.000Z',
+    });
+
+    const spy409 = vi.fn(async () => ({ ok: false, status: 409, text: async () => '{"errors":[{"code":"idempotency_in_progress"}]}' }));
+    vi.stubGlobal('fetch', spy409);
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const tickISO = new Date(Date.parse(DAYTIME) + (attempt - 1) * 2 * 60 * 1000).toISOString();
+      await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: tickISO });
+    }
+    expect(telnyxCalls(spy409)).toHaveLength(MAX_ATTEMPTS);
+    const afterCap = db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at FROM commitment_checkins WHERE id = 'ci_esc_409_cap'`).get();
+    expect(afterCap.escalated_at).toBeTruthy();
+    expect(afterCap.escalation_sent_at).toBeNull();
+
+    // Tick MAX_ATTEMPTS + 1: row is latched, consuming ZERO reserveSmsSegments batches and ZERO Telnyx calls!
+    let extraMeterBatches = 0;
+    const countMeterDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) extraMeterBatches++;
+        return db.batch(stmts);
+      },
+    };
+    const spyExtra = vi.fn(async () => ({ ok: false, status: 409 }));
+    vi.stubGlobal('fetch', spyExtra);
+    const extraISO = new Date(Date.parse(DAYTIME) + (MAX_ATTEMPTS + 2) * 2 * 60 * 1000).toISOString();
+    await runEscalations({ DB: countMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: extraISO });
+    expect(extraMeterBatches).toBe(0);
+    expect(telnyxCalls(spyExtra)).toHaveLength(0);
+  });
+
+  it.each([
+    ['pause'],
+    ['checkin'],
+    ['checkins/reply'],
+    ['snooze'],
+    ['resume'],
+    ['edit'],
+  ])('P2: sibling route %s enforces drainInFlightSmsDispatches (fails closed 503 on marker read error and waits for active inflight_user marker)', async (routeKind) => {
+    const secret = 's'.repeat(40);
+    const accHandlers = {};
+    const accRouter = {
+      get: (p, h) => { accHandlers['GET ' + p] = h; },
+      post: (p, h) => { accHandlers['POST ' + p] = h; },
+    };
+    registerAccountabilityRoutes(accRouter, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    const seedForRoute = async () => {
+      db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments; DELETE FROM sms_send_counters;`);
+      const cmStatus = routeKind === 'resume' ? 'paused' : 'active';
+      const rec = (routeKind === 'pause' || routeKind === 'resume') ? 'daily' : 'none';
+      const localTime = (routeKind === 'pause' || routeKind === 'resume') ? '16:00' : null;
+      db.sqlite.prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, timezone, recurrence, local_time, status)
+         VALUES ('cm_sib', 'u1', 'Sibling drain test', '2026-07-06T16:00:00.000Z', '2026-07-06T16:00:00.000Z', 'text', 'UTC', ?, ?, ?)`
+      ).run(rec, localTime, cmStatus);
+      db.sqlite.prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+         VALUES ('ci_sib_1', 'cm_sib', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'sent', '2026-07-06T16:00:00.000Z')`
+      ).run();
+    };
+
+    const invokeRoute = async (envArg) => {
+      if (routeKind === 'pause') {
+        const req = new Request('https://focusbro.net/api/commitments/cm_sib/pause', { method: 'POST' });
+        req.params = { id: 'cm_sib' };
+        return accHandlers['POST /api/commitments/:id/pause'](req, envArg);
+      }
+      if (routeKind === 'checkin') {
+        const req = new Request('https://focusbro.net/api/commitments/cm_sib/checkin', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ outcome: 'kept' }),
+        });
+        req.params = { id: 'cm_sib' };
+        return accHandlers['POST /api/commitments/:id/checkin'](req, envArg);
+      }
+      if (routeKind === 'checkins/reply') {
+        const ticket = await signReplyTicket(secret, 'ci_sib_1');
+        const req = new Request('https://focusbro.net/api/checkins/reply', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticket, outcome: 'kept' }),
+        });
+        return accHandlers['POST /api/checkins/reply'](req, envArg);
+      }
+      if (routeKind === 'snooze') {
+        const req = new Request('https://focusbro.net/api/commitments/cm_sib/snooze', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ minutes: 15 }),
+        });
+        req.params = { id: 'cm_sib' };
+        return accHandlers['POST /api/commitments/:id/snooze'](req, envArg);
+      }
+      if (routeKind === 'resume') {
+        const req = new Request('https://focusbro.net/api/commitments/cm_sib/resume', { method: 'POST' });
+        req.params = { id: 'cm_sib' };
+        return accHandlers['POST /api/commitments/:id/resume'](req, envArg);
+      }
+      const futureISO = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+      const req = new Request('https://focusbro.net/api/commitments/cm_sib/edit', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ start_at: futureISO, checkin_at: futureISO }),
+      });
+      req.params = { id: 'cm_sib' };
+      return accHandlers['POST /api/commitments/:id/edit'](req, envArg);
+    };
+
+    // 1) Fail-closed 503 when marker read fails within window (immediately fails if drainInFlightSmsDispatches is removed from this route!)
+    await seedForRoute();
+    const simMs = Date.now();
+    db.sqlite.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+      VALUES ('inflight_user', 'u1', 'inflight:sib-503', 1, ?)`).run(new Date(simMs + 10_000).toISOString());
+    const brokenReadDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind() { return { async first() { throw new Error('d1_marker_read_down'); } }; } };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const r503 = await invokeRoute({ DB: brokenReadDb, JWT_SECRET: secret, __smsClockMs: () => simMs });
+    expect(r503.status).toBe(503);
+    expect(await r503.json()).toMatchObject({ ok: false, error: 'opt_out_drain_unavailable' });
+
+    // 2) Blocks while active 'inflight_user' marker exists on healthy D1, returning 200 only once cleared!
+    await seedForRoute();
+    db.sqlite.prepare(`INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+      VALUES ('inflight_user', 'u1', 'inflight:sib-wait', 1, ?)`).run(new Date(Date.now() + 10_000).toISOString());
+    let done = false;
+    const p = invokeRoute({ DB: db, JWT_SECRET: secret }).then((res) => { done = true; return res; });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(done).toBe(false);
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    const r200 = await p;
+    expect(r200.status).toBe(200);
   });
 });

@@ -18,7 +18,7 @@ import { scanDesignLaw } from '../design-law.js';
 // to a granted text consent with no quiet hours so the pre-consent text tests
 // still exercise the delivery path; pass `consent: null` to simulate no consent,
 // or a quiet-hours window to exercise the defer path.
-function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { status: 'granted', quiet_start: null, quiet_end: null, timezone: 'UTC' } }) {
+function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { status: 'granted', consent_version: '2026-12-08.1', quiet_start: null, quiet_end: null, timezone: 'UTC' } }) {
   const runs = [];
   const prepared = [];
   const db = {
@@ -38,9 +38,9 @@ function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { statu
           return { results: [] };
         },
         async first() {
-          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_version: (consent && 'consent_version' in consent) ? consent.consent_version : '2026-12-08.1', consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', commitment_channel: 'text', checkin_last_error: null, occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
-          if (/FROM contact_consent/.test(sql)) return (consent && !('phone' in consent)) ? { phone, ...consent } : consent;
+          if (/FROM contact_consent/.test(sql)) return consent ? { phone, consent_version: '2026-12-08.1', ...consent } : consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;
         },
