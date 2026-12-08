@@ -442,9 +442,20 @@ async function pruneMobilePushTokens(env, staleTokens) {
  * When OAuth is already cached in-isolate, uses 1 D1 query; when cold, mints OAuth
  * first and re-queries D1 after OAuth resolves so mid-mint revocations send zero pushes.
  */
-async function prepareVerifiedMobilePushDelivery(env, userId, nowISO) {
+function resolveLookupNowISO(baseNowISO, startedAtMs, clockMs) {
+  const fn = typeof clockMs === 'function' ? clockMs : Date.now;
+  const nowVal = fn();
+  if (!baseNowISO) return new Date(nowVal).toISOString();
+  const baseMs = Date.parse(baseNowISO);
+  if (Number.isNaN(baseMs)) return new Date(nowVal).toISOString();
+  const elapsedMs = Number.isFinite(startedAtMs) ? Math.max(0, nowVal - startedAtMs) : 0;
+  return new Date(baseMs + elapsedMs).toISOString();
+}
+
+async function prepareVerifiedMobilePushDelivery(env, userId, baseNowISO, startedAtMs, clockMs) {
   if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null };
-  const initial = await queryMobilePushTokens(env, userId, nowISO);
+  const initialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const initial = await queryMobilePushTokens(env, userId, initialNowISO);
   if (initial.length === 0) return { devices: [], accessToken: null, error: null };
 
   const cached = peekFcmAccessToken(env);
@@ -456,7 +467,8 @@ async function prepareVerifiedMobilePushDelivery(env, userId, nowISO) {
   if (!auth.ok) {
     return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error' };
   }
-  const verified = await queryMobilePushTokens(env, userId, nowISO);
+  const postOauthNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const verified = await queryMobilePushTokens(env, userId, postOauthNowISO);
   return { devices: verified, accessToken: auth.accessToken, error: null };
 }
 
@@ -506,7 +518,7 @@ async function deliverPush(env, row, message) {
   }
 
   const mobilePrep = hasFcm
-    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO)
+    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO, row._startedAtMs, row._clockMs)
     : { devices: [], accessToken: null, error: null };
   const mobileList = mobilePrep.devices;
   if (mobilePrep.error) lastErr = mobilePrep.error;
@@ -670,7 +682,9 @@ async function deliverText(env, row, message, opts = {}) {
 export async function runDueCheckins(rawEnv, opts = {}) {
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
-  const now = opts.now || new Date().toISOString();
+  const clockMs = typeof opts.clockMs === 'function' ? opts.clockMs : Date.now;
+  const startedAtMs = clockMs();
+  const now = opts.now || new Date(startedAtMs).toISOString();
   const nowMs = Date.parse(now);
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : DEFAULT_LIMIT;
   const summary = { scanned: 0, sent: 0, skipped: 0, failed: 0, retry: 0, deferred: 0, stale: 0, materialized: 0, reclaimed: 0, contended: 0, superseded: 0, skipped_for_budget: 0 };
@@ -843,7 +857,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now });
+        outcome = await deliverCheckin(env, { ...row, _nowISO: now, _startedAtMs: startedAtMs, _clockMs: clockMs });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
       }
@@ -1441,7 +1455,7 @@ async function holdReturnNudge(env, userId, until) {
 }
 
 /** Deliver the return nudge over Web Push and/or generic privacy-safe FCM HTTP v1. */
-async function deliverReturnPush(env, userId, message, nowISO) {
+async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, clockMs) {
   const hasVapid = vapidConfigured(env);
   const hasFcm = fcmConfigured(env);
   if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
@@ -1483,7 +1497,7 @@ async function deliverReturnPush(env, userId, message, nowISO) {
   }
 
   const mobilePrep = hasFcm
-    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO)
+    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO, startedAtMs, clockMs)
     : { devices: [], accessToken: null, error: null };
   const mobileList = mobilePrep.devices;
   if (mobilePrep.error) lastErr = mobilePrep.error;
@@ -1521,7 +1535,9 @@ async function deliverReturnPush(env, userId, message, nowISO) {
 export async function runReturnNudges(rawEnv, opts = {}) {
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
-  const now = opts.now || new Date().toISOString();
+  const clockMs = typeof opts.clockMs === 'function' ? opts.clockMs : Date.now;
+  const startedAtMs = clockMs();
+  const now = opts.now || new Date(startedAtMs).toISOString();
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : RETURN_NUDGE_LIMIT;
   const quietDays = Number(opts.quietDays) > 0 ? Number(opts.quietDays) : RETURN_NUDGE_QUIET_DAYS;
   const summary = { scanned: 0, nudged: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };
@@ -1594,7 +1610,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub || await hasMobilePushToken(env, userId, now)) channel = 'push';
+    if (sub || await hasMobilePushToken(env, userId, resolveLookupNowISO(now, startedAtMs, clockMs))) channel = 'push';
     // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
     // no push subscription is simply not reached (latched below, no SMS).
     else if (await isProUser(env, userId)) {
@@ -1647,7 +1663,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     }
     if (channel === 'push') {
       try {
-        outcome = await deliverReturnPush(env, userId, message, now);
+        outcome = await deliverReturnPush(env, userId, message, now, startedAtMs, clockMs);
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
       }

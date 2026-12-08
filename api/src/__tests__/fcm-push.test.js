@@ -1299,7 +1299,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(sumB.nudged).toBe(1);
   });
 
-  it('P1: preserves mobile_push_tokens in D1 on bare project-level HTTP 404/410 without FcmError UNREGISTERED', async () => {
+  it('P1 + P3: preserves mobile_push_tokens in D1 on both bare HTTP 404 and bare HTTP 410 without FcmError UNREGISTERED', async () => {
     const { jsonString: fcmJson } = await makeRsaServiceAccount('mistyped-project-id');
     const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
     const { cookie, userId } = await createGuestSession(env);
@@ -1317,38 +1317,199 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     ).toBe(200);
 
     const now = '2026-12-08T22:00:00.000Z';
+    for (const [idx, statusCode, statusText] of [
+      [1, 404, 'NOT_FOUND'],
+      [2, 410, 'GONE'],
+    ]) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitments (id, user_id, title, start_at, status)
+           VALUES (?, ?, 'plan tomorrow', '2026-12-08T21:50:00.000Z', 'active')`
+        )
+        .run(`c-proj-${idx}`, userId);
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+           VALUES (?, ?, ?, '2026-12-08T21:55:00.000Z', 'push', 'pending')`
+        )
+        .run(`ck-proj-${idx}`, `c-proj-${idx}`, userId);
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'ya29.proj404', expires_in: 3600 }), { status: 200 });
+        }
+        if (url.includes('/messages:send')) {
+          return new Response(
+            JSON.stringify({ error: { code: statusCode, message: 'Upstream status without FcmError', status: statusText } }),
+            { status: statusCode, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      await runDueCheckins(env, { now, limit: 1 });
+      vi.restoreAllMocks();
+      const countAfter = env.DB.sqlite
+        .prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ? AND token = ?')
+        .get(userId, liveToken).n;
+      expect(countAfter).toBe(1);
+    }
+  });
+
+  it('P1: advances lookupNowISO by elapsed clockMs so a session expiring mid-flight during Web Push or cold OAuth receives zero FCM sends', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-elapsed-expiry');
+    const wp = await makeWebPushFixtures();
+    const env = makeEnv({
+      FCM_SERVICE_ACCOUNT_JSON: fcmJson,
+      VAPID_PUBLIC_KEY: wp.VAPID_PUBLIC_KEY,
+      VAPID_PRIVATE_KEY: wp.VAPID_PRIVATE_KEY,
+      VAPID_SUBJECT: wp.VAPID_SUBJECT,
+    });
+
+    // 1. Due check-in: session expires at now + 2s; Web Push takes 5s -> expired before FCM lookup!
+    const userA = await registerEmailUser(env, 'elapsed-checkin@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userA.cookie,
+          body: { platform: 'android', token: 'fcm_elapsed_checkin_tok_11111111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    env.DB.sqlite
+      .prepare("UPDATE sessions SET expires_at = '2026-12-08 23:00:02' WHERE user_id = ?")
+      .run(userA.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, is_active)
+         VALUES ('ps-el-a', ?, ?, ?, ?, 1)`
+      )
+      .run(userA.userId, wp.sub.endpoint, wp.sub.p256dh, wp.sub.auth);
+
+    const baseNowA = '2026-12-08T23:00:00.000Z';
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitments (id, user_id, title, start_at, status)
-         VALUES ('c-proj404', ?, 'plan tomorrow', '2026-12-08T21:50:00.000Z', 'active')`
+         VALUES ('c-el-a', ?, 'tidy desk', '2026-12-08T22:55:00.000Z', 'active')`
       )
-      .run(userId);
+      .run(userA.userId);
     env.DB.sqlite
       .prepare(
         `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
-         VALUES ('ck-proj404', 'c-proj404', ?, '2026-12-08T21:55:00.000Z', 'push', 'pending')`
+         VALUES ('ck-el-a', 'c-el-a', ?, '2026-12-08T22:59:00.000Z', 'push', 'pending')`
       )
-      .run(userId);
+      .run(userA.userId);
 
+    let fakeClockA = 1_000_000;
+    let fcmSendsA = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.url;
+      if (url === wp.sub.endpoint) {
+        fakeClockA += 5000; // +5s elapsed while Web Push is in-flight (past +2s session expiry!)
+        return new Response('', { status: 201 });
+      }
       if (url === 'https://oauth2.googleapis.com/token') {
-        return new Response(JSON.stringify({ access_token: 'ya29.proj404', expires_in: 3600 }), { status: 200 });
+        return new Response(JSON.stringify({ access_token: 'ya29.el-a', expires_in: 3600 }), { status: 200 });
       }
       if (url.includes('/messages:send')) {
-        // Project-level 404 (no FcmError UNREGISTERED detail)
-        return new Response(
-          JSON.stringify({ error: { code: 404, message: 'Project not found', status: 'NOT_FOUND' } }),
-          { status: 404, headers: { 'Content-Type': 'application/json' } }
-        );
+        fcmSendsA += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    await runDueCheckins(env, { now });
-    const countAfter = env.DB.sqlite
-      .prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ? AND token = ?')
-      .get(userId, liveToken).n;
-    expect(countAfter).toBe(1);
+    const sumA = await runDueCheckins(env, { now: baseNowA, clockMs: () => fakeClockA });
+    expect(sumA.sent).toBe(1);
+    expect(fcmSendsA).toBe(0);
+
+    // 2. Return nudge: session expires at now + 2s; cold OAuth takes 5s -> expired before post-OAuth FCM lookup!
+    vi.restoreAllMocks();
+    resetFcmTokenCache();
+    const userB = await registerEmailUser(env, 'elapsed-return@example.com');
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: userB.cookie,
+          body: { platform: 'ios', token: 'fcm_elapsed_return_tok_222222222222222' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    env.DB.sqlite
+      .prepare("UPDATE sessions SET expires_at = '2026-12-08 15:00:02' WHERE user_id = ?")
+      .run(userB.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status)
+         VALUES ('c-el-b', ?, 'quiet walk', '2026-10-01T15:00:00.000Z', 'push', 'UTC', 'active')`
+      )
+      .run(userB.userId);
+    env.DB.sqlite.prepare('DELETE FROM analytics_events').run();
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO analytics_events (user_id, event_type, created_at)
+         VALUES (?, 'commitment_created', '2026-10-01 15:00:00')`
+      )
+      .run(userB.userId);
+
+    let fakeClockB = 2_000_000;
+    let fcmSendsB = 0;
+    let oauthSendsB = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        oauthSendsB += 1;
+        fakeClockB += 5000; // +5s elapsed while cold OAuth is in-flight (past +2s session expiry!)
+        return new Response(JSON.stringify({ access_token: 'ya29.el-b', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        fcmSendsB += 1;
+        return new Response(JSON.stringify({ name: 'projects/x/messages/2' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const sumB = await runReturnNudges(env, {
+      now: '2026-12-08T15:00:00.000Z',
+      clockMs: () => fakeClockB,
+    });
+    expect(oauthSendsB).toBe(1);
+    expect(fcmSendsB).toBe(0);
+    expect(sumB.nudged).toBe(0);
+  });
+
+  it('P1: bounds HTTP 200 stalled body streams with timeoutMs (< 200ms) for both Google OAuth and FCM messages:send', async () => {
+    const { serviceAccount, jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-stalled-body');
+
+    // 1. Stalled HTTP 200 body on Google OAuth token endpoint
+    resetFcmTokenCache();
+    const stalledOauthStart = Date.now();
+    await expect(
+      getFcmAccessToken(serviceAccount, {
+        timeoutMs: 25,
+        fetch: async () => new Response(new ReadableStream({ start() { /* never closes */ } }), { status: 200 }),
+      })
+    ).rejects.toThrow(/fcm_timeout/);
+    expect(Date.now() - stalledOauthStart).toBeLessThan(200);
+
+    // 2. Stalled HTTP 200 body on FCM messages:send endpoint
+    resetFcmTokenCache();
+    const stalledSendStart = Date.now();
+    const sendRes = await sendFcmPush(
+      { FCM_SERVICE_ACCOUNT_JSON: fcmJson },
+      { token: 'fcm_stalled_stream_device_token_1111111111', platform: 'android' },
+      { title: 'FocusBro', body: 'Time for your check-in.', data: { url: '/me/' } },
+      {
+        accessToken: 'ya29.pre-minted',
+        timeoutMs: 25,
+        fetch: async () => new Response(new ReadableStream({ start() { /* never closes */ } }), { status: 200 }),
+      }
+    );
+    expect(Date.now() - stalledSendStart).toBeLessThan(200);
+    expect(sendRes).toMatchObject({ ok: false, gone: false, error: 'fcm_timeout' });
   });
 });
