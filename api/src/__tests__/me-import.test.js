@@ -277,26 +277,29 @@ async function bootMePageScript({
   };
 
   let activeCookie = cookie;
+  let inFlight = 0;
   const fetchCalls = [];
   const fetchMock = vi.fn(async (url, init = {}) => {
-    const method = (init.method || 'GET').toUpperCase();
-    fetchCalls.push({ url: String(url), method, body: init.body });
+    inFlight++;
+    try {
+      const method = (init.method || 'GET').toUpperCase();
+      fetchCalls.push({ url: String(url), method, body: init.body });
 
-    if (workerEnv) {
-      const headers = new Headers(init.headers || {});
-      if (activeCookie && !headers.has('Cookie')) headers.set('Cookie', activeCookie);
-      if (method !== 'GET' && !headers.has('Origin')) headers.set('Origin', ORIGIN);
-      if (!headers.has('CF-Connecting-IP')) headers.set('CF-Connecting-IP', '198.51.100.42');
-      const fullUrl = String(url).startsWith('http') ? String(url) : `${ORIGIN}${url}`;
-      const res = await worker.fetch(
-        new Request(fullUrl, { method, headers, body: init.body }),
-        workerEnv,
-        ctx,
-      );
-      const setCookie = res.headers.get('Set-Cookie');
-      if (setCookie) activeCookie = setCookie.split(';')[0];
-      return res;
-    }
+      if (workerEnv) {
+        const headers = new Headers(init.headers || {});
+        if (activeCookie && !headers.has('Cookie')) headers.set('Cookie', activeCookie);
+        if (method !== 'GET' && !headers.has('Origin')) headers.set('Origin', ORIGIN);
+        if (!headers.has('CF-Connecting-IP')) headers.set('CF-Connecting-IP', '198.51.100.42');
+        const fullUrl = String(url).startsWith('http') ? String(url) : `${ORIGIN}${url}`;
+        const res = await worker.fetch(
+          new Request(fullUrl, { method, headers, body: init.body }),
+          workerEnv,
+          ctx,
+        );
+        const setCookie = res.headers.get('Set-Cookie');
+        if (setCookie) activeCookie = setCookie.split(';')[0];
+        return res;
+      }
 
     const path = String(url);
     if (path.startsWith('/auth/session')) {
@@ -330,7 +333,10 @@ async function bootMePageScript({
     if (path.startsWith('/api/coach/')) {
       return { ok: true, status: 200, json: async () => ({ links: [], invitations: [], shared: false }) };
     }
-    return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+    } finally {
+      inFlight--;
+    }
   });
 
   const location = {
@@ -397,7 +403,14 @@ async function bootMePageScript({
   );
   runner(win, doc, location, history, localStorage, sessionStorage, fetchMock, () => 0, zonedIntl);
 
-  await flushAsync();
+  for (let round = 0; round < 80; round++) {
+    await flushAsync();
+    if (inFlight === 0) {
+      await flushAsync();
+      if (inFlight === 0) break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
 
   return { els, fetchCalls, history, location };
 }
@@ -451,7 +464,9 @@ describe('Issue #468 — omit founder "Acquisition scorecard" markup for non-fou
         workerEnv: env,
         cookie: founderUser.cookie,
       });
-      expect(founderDom.els.founderMetrics.hidden).toBe(false);
+      await vi.waitFor(() => {
+        expect(founderDom.els.founderMetrics.hidden).toBe(false);
+      });
       expect(founderDom.els.founderMetrics.classList.contains('hidden')).toBe(false);
       expect(founderDom.els.founderMetrics.innerHTML).toContain('<h2>Acquisition scorecard</h2>');
     });
