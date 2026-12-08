@@ -84,8 +84,12 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
   it('detects acute hopelessness and self-harm phrases across casing, whitespace, and curly apostrophes', () => {
     const distressInputs = [
       "I can't go on",
+      "I just can't go on",
       'I can\u2019t go on anymore',
       'cannot go on',
+      "I don't want to be here",
+      'don\u2019t want to be here',
+      "I don't want to live",
       'I want to die',
       'I want to die tomorrow',
       'wanna die tonight',

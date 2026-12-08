@@ -1338,10 +1338,9 @@ const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
 ]);
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
-  /(?:^|\bi\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
+  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
   /\b(?:want to|wanna) die\b/,
-  /(?:^|\bi\s+)(?:don'?t|do not) want to (?:live|be alive)(?: anymore| any more| like this)?$/,
-  /(?:^|\bi\s+)(?:don'?t|do not) want to be here(?: anymore| any more)$/,
+  /(?:^|\bi(?:\s+(?:just|really|truly|honestly|simply|still))?\s+)(?:don'?t|do not) want to (?:live|be alive|be here)(?: anymore| any more| like this)?$/,
   /\b(?:end my|take my own) life\b/,
   /\bend it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week))/,
   /\bkill myself\b/,
