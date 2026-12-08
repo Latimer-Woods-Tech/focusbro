@@ -23,6 +23,7 @@
 import { checkinPromptCopy, checkinReplyHint, escalationCopy, isDistressSignalingWord, nextOccurrenceISO, pickRecurrence, pickPersona, returnNudgeCopy, ON_OPEN_OCCURRENCE_CONFLICT } from './accountability.js';
 import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
+import { fcmConfigured, sendFcmPush } from './fcm.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
 import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
@@ -366,16 +367,59 @@ async function checkinVoice(env, userId, fallbackPersona) {
   return coach ? mapCoachPersona(coach.voice_persona) : fallbackPersona;
 }
 
-/** Deliver over Web Push to every active subscription the user has. */
-async function deliverPush(env, row, message) {
-  if (!vapidConfigured(env)) return { status: 'skipped', detail: 'push_not_configured' };
+/** Query registered mobile FCM tokens when FCM is configured; fail-open on mock DBs. */
+async function queryMobilePushTokens(env, userId) {
+  if (!fcmConfigured(env)) return [];
+  try {
+    const res = await env.DB.prepare(
+      `SELECT token, platform FROM mobile_push_tokens WHERE user_id = ?`
+    ).bind(userId).all();
+    return (res && res.results) || [];
+  } catch {
+    return [];
+  }
+}
 
-  const subs = await env.DB.prepare(
-    `SELECT endpoint, p256dh, auth FROM push_subscriptions
-      WHERE user_id = ? AND is_active = 1`
-  ).bind(row.user_id).all();
-  const list = (subs && subs.results) || [];
-  if (list.length === 0) return { status: 'skipped', detail: 'no_subscription' };
+async function hasMobilePushToken(env, userId) {
+  if (!fcmConfigured(env)) return false;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT 1 FROM mobile_push_tokens WHERE user_id = ? LIMIT 1`
+    ).bind(userId).first();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+async function pruneMobilePushTokens(env, staleTokens) {
+  for (const token of staleTokens) {
+    try {
+      await env.DB.prepare(
+        `DELETE FROM mobile_push_tokens WHERE token = ?`
+      ).bind(token).run();
+    } catch { /* non-fatal */ }
+  }
+}
+
+/** Deliver over Web Push and/or FCM HTTP v1 to every active device the user has. */
+async function deliverPush(env, row, message) {
+  const hasVapid = vapidConfigured(env);
+  const hasFcm = fcmConfigured(env);
+  if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
+
+  let list = [];
+  if (hasVapid) {
+    const subs = await env.DB.prepare(
+      `SELECT endpoint, p256dh, auth FROM push_subscriptions
+        WHERE user_id = ? AND is_active = 1`
+    ).bind(row.user_id).all();
+    list = (subs && subs.results) || [];
+  }
+  const mobileList = hasFcm ? await queryMobilePushTokens(env, row.user_id) : [];
+  if (list.length === 0 && mobileList.length === 0) {
+    return { status: 'skipped', detail: 'no_subscription' };
+  }
 
   // The notification IS the check-in. Two buttons answer it in place — the two
   // the /me/ card leads with — so keeping a word never requires opening an app.
@@ -396,23 +440,42 @@ async function deliverPush(env, row, message) {
     data: { type: 'checkin', commitment_id: row.commitment_id, checkin_id: row.checkin_id, url: wordUrl, reply },
   };
 
-  let anySent = false;
+  let webAnySent = false;
+  let fcmAnySent = false;
   let lastErr = 'push_failed';
   const deactivate = [];
   const suspect = [];
+
   // FBQ-08 R3: bounded concurrent fan-out; each send carries its own timeout, so
   // one hung endpoint costs at most PUSH_TIMEOUT_MS, not the whole tick.
-  const results = await sendAll(env, list, payload);
-  results.forEach((r, i) => {
-    if (r.ok) anySent = true;
-    else {
-      lastErr = r.error || lastErr;
-      if (r.gone) deactivate.push(list[i].endpoint);
-      else if (r.suspect) suspect.push(list[i].endpoint);
-    }
-  });
+  if (list.length > 0) {
+    const results = await sendAll(env, list, payload);
+    results.forEach((r, i) => {
+      if (r.ok) webAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) deactivate.push(list[i].endpoint);
+        else if (r.suspect) suspect.push(list[i].endpoint);
+      }
+    });
+  }
 
-  if (anySent) return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: true };
+  if (mobileList.length > 0) {
+    const fcmGone = [];
+    const fcmResults = await sendAllFcm(env, mobileList, payload);
+    fcmResults.forEach((r, i) => {
+      if (r.ok) fcmAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) fcmGone.push(mobileList[i].token);
+      }
+    });
+    if (fcmGone.length > 0) await pruneMobilePushTokens(env, fcmGone);
+  }
+
+  if (webAnySent || fcmAnySent) {
+    return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: webAnySent };
+  }
   return { status: 'failed', detail: lastErr, deactivate, suspect };
 }
 
@@ -425,6 +488,16 @@ async function sendAll(env, subs, payload) {
   spendFetch(env, subs.length);
   for (let i = 0; i < subs.length; i += PUSH_CONCURRENCY) {
     out.push(...await Promise.all(subs.slice(i, i + PUSH_CONCURRENCY).map((s) => sendWebPush(env, s, payload))));
+  }
+  return out;
+}
+
+/** sendFcmPush over `devices`, PUSH_CONCURRENCY at a time, results in input order. */
+async function sendAllFcm(env, devices, payload) {
+  const out = [];
+  const opts = { onSubrequest: () => spendFetch(env, 1) };
+  for (let i = 0; i < devices.length; i += PUSH_CONCURRENCY) {
+    out.push(...await Promise.all(devices.slice(i, i + PUSH_CONCURRENCY).map((d) => sendFcmPush(env, d, payload, opts))));
   }
   return out;
 }
@@ -1313,14 +1386,23 @@ async function holdReturnNudge(env, userId, until) {
   } catch { /* best-effort */ }
 }
 
-/** Deliver the return nudge over Web Push to every active subscription. */
+/** Deliver the return nudge over Web Push and/or FCM HTTP v1 to every active device. */
 async function deliverReturnPush(env, userId, message) {
-  if (!vapidConfigured(env)) return { status: 'skipped', detail: 'push_not_configured' };
-  const subs = await env.DB.prepare(
-    `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? AND is_active = 1`
-  ).bind(userId).all();
-  const list = (subs && subs.results) || [];
-  if (list.length === 0) return { status: 'skipped', detail: 'no_subscription' };
+  const hasVapid = vapidConfigured(env);
+  const hasFcm = fcmConfigured(env);
+  if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
+
+  let list = [];
+  if (hasVapid) {
+    const subs = await env.DB.prepare(
+      `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? AND is_active = 1`
+    ).bind(userId).all();
+    list = (subs && subs.results) || [];
+  }
+  const mobileList = hasFcm ? await queryMobilePushTokens(env, userId) : [];
+  if (list.length === 0 && mobileList.length === 0) {
+    return { status: 'skipped', detail: 'no_subscription' };
+  }
 
   const payload = {
     title: 'FocusBro',
@@ -1328,25 +1410,44 @@ async function deliverReturnPush(env, userId, message) {
     tag: 'return-nudge',
     data: { type: 'return_nudge', url: RETURN_NUDGE_DEEPLINK },
   };
-  let anySent = false;
+  let webAnySent = false;
+  let fcmAnySent = false;
   let lastErr = 'push_failed';
   const suspects = [];
-  const results = await sendAll(env, list, payload);
-  for (let i = 0; i < results.length; i++) {
-    const r = results[i];
-    if (r.ok) anySent = true;
-    else {
-      lastErr = r.error || lastErr;
-      if (r.suspect) suspects.push(list[i].endpoint);
-      if (r.gone) {
-        try {
-          await env.DB.prepare(`UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?`).bind(list[i].endpoint).run();
-        } catch { /* non-fatal */ }
+
+  if (list.length > 0) {
+    const results = await sendAll(env, list, payload);
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.ok) webAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.suspect) suspects.push(list[i].endpoint);
+        if (r.gone) {
+          try {
+            await env.DB.prepare(`UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?`).bind(list[i].endpoint).run();
+          } catch { /* non-fatal */ }
+        }
       }
     }
+    await settleSuspects(env, suspects, webAnySent);
   }
-  await settleSuspects(env, suspects, anySent);
-  return anySent ? { status: 'sent', detail: 'push' } : { status: 'failed', detail: lastErr };
+
+  if (mobileList.length > 0) {
+    const fcmGone = [];
+    const fcmResults = await sendAllFcm(env, mobileList, payload);
+    for (let i = 0; i < fcmResults.length; i++) {
+      const r = fcmResults[i];
+      if (r.ok) fcmAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) fcmGone.push(mobileList[i].token);
+      }
+    }
+    if (fcmGone.length > 0) await pruneMobilePushTokens(env, fcmGone);
+  }
+
+  return (webAnySent || fcmAnySent) ? { status: 'sent', detail: 'push' } : { status: 'failed', detail: lastErr };
 }
 
 /**
@@ -1435,7 +1536,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub) channel = 'push';
+    if (sub || await hasMobilePushToken(env, userId)) channel = 'push';
     // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
     // no push subscription is simply not reached (latched below, no SMS).
     else if (await isProUser(env, userId)) {
