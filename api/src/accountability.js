@@ -1326,35 +1326,41 @@ export function computeStreakAfter(prev, outcome, today) {
 // Every string below is an ally. Warm, gender-neutral, no shame, no "AI",
 // no clinical claim. Persona shifts the energy (calm vs. hype), never the care.
 
+const DISTRESS_STUDY_OBJECT_EXCLUSION = /\b(?:articles?|books?|papers?|essays?|chapters?|podcasts?|lectures?|courses?|trainings?|workshops?|seminars?|studies|study|research|literature|documentaries|documentary)\s+(?:about|on|into|regarding)\s+(?:suicide|suicidal(?:\s+ideation|\s+behavior|\s+thoughts?)?|self\s?harm(?:s|ing|ed)?)\b/g;
+
+const DISTRESS_THIRD_PARTY_EXCLUSION = /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|kid|son|daughter|partner|spouse|wife|husband|boyfriend|girlfriend|roommate|coworker|colleague|neighbor|client|patient|student|teen|character|hero|protagonist|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:(?:is|are|was|were|has|have|had|might\s+be|may\s+be)\s+)?(?:(?:now|still|currently|lately|recently|really|very|so|just|been|also|acutely|deeply)\s+)*(?:want(?:s|ed|ing)?\s+to\s+die|wanna\s+die|(?:feeling|feels?|felt)\s+suicidal|suicidal|self\s?harm(?:s|ing|ed)?|(?:having\s+)?thoughts?\s+(?:about|of)\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide|attempt(?:s|ed|ing)?\s+suicide)\b/g;
+
 const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
   /\b(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|never|not|won'?t)\s+(?:want(?:ing)? to|wanna)\s+die\b/g,
   /\b(?:want(?:ing|s|ed)? to|wanna)\s+die\s+(?:laughing|(?:of|from)\s+(?:embarrassment|laughter|boredom|cringe|shame|curiosity))\b/g,
   /\b(?:end(?:ing)? my|tak(?:e|ing) my(?: own)?)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support|back|seriously|into my own hands|one day at a time|forward|in a new direction)\b/g,
   /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
-  /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|recovery|literacy|intervention|training|workshop|course|class|certification|seminar|study|research|literature|article|book|paper|essay|podcast|documentary|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king|rates?|statistics|data|trends?|history)\b/g,
-  /\b(?:article|book|paper|essay|chapter|podcast|lecture|course|training|workshop|seminar|report|study|research|literature|documentary)\s+(?:about|on|into|regarding)\s+(?:suicide|suicidal(?:\s+ideation|\s+behavior)?|self\s?harm(?:ing)?)\b/g,
+  /\b(?:suicide|suicidal|self\s?harm(?:s|ing|ed)?)\s+(?:prevention|awareness|recovery|literacy|intervention|training|workshop|course|class|certification|seminar|study|research|literature|article|book|paper|essay|podcast|documentary|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king|rates?|statistics|data|trends?|history)\b/g,
   /\bkill(?:ing|ed)? myself\s+(?:laughing|working|at the gym|exercising|trying|over|for)\b/g,
   /\b(?:hurt(?:ing)?|harm(?:ing)?) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
-  /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
-  /\b(?:(?:don'?t|do not|didn'?t|did not)\s+want|not\s+wanting)\s+to\s+live\s+(?:in|at|near|with|under|here in|downtown|abroad|alone|on)\b/g,
-  /\b(?:can'?t|cannot|couldn'?t)\s+go\s+on\s+(?:a\b|an\b|the\b|my\b|our\b|your\b|his\b|her\b|their\b|this\b|that\b|vacation|holiday|leave|break|safari|cruise|tour|patrol|duty|strike|standby|hold|mute|air|stage|camera|tv|sale|trial|autopilot|social media|instagram|tiktok|twitter|youtube|reddit|facebook|linkedin|netflix|twitch|discord|roblox|steam|hinge|tinder|bumble|online|coffee|sugar|caffeine|alcohol|meds|medication|steroids|antibiotics|birth control|dates?|walks?|runs?|hikes?|rides?|trips?|flights?|calls?|podcasts?|interviews?|diets?|sprees?|binges?|shopping)\b/g,
-  /\b(?:don'?t|do not|didn'?t|did not)\s+want\s+to\s+be\s+here\s+(?:at|in|on|near|around|inside|outside|downtown|abroad|working|sitting|waiting|standing|stuck|past|until|til|till|for the meeting|for this meeting)\b/g,
+  /\bshoot(?:ing)? myself in the foot\b/g,
+  /\bcut(?:ting)? myself\s+(?:(?:some\s+)?slack|off|shaving|cooking)\b/g,
+  /\bburn(?:ing)? myself out\b/g,
+  /\bno (?:reason|point) (?:to live|in living)\s+(?:in|at|near|under|here in|downtown|abroad)\b/g,
+  /\b(?:(?:don'?t|do not|didn'?t|did not)\s+want|not\s+wanting)\s+to\s+live\s+(?:(?:in|on|with)(?!\s+(?:this\s+(?:world|earth|planet|life|body|pain)|earth|pain|myself)\b)|at|near|under|here in|downtown|abroad|alone)\b/g,
+  /\b(?:can'?t|cannot|couldn'?t)\s+go\s+on\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that)\s+)?(?:vacation|holiday|leave|(?:lunch\s+)?break|safari|cruise|tour|patrol|duty|strike|standby|hold|mute|air|stage|camera|tv|sale|trial|autopilot|social media|instagram|tiktok|twitter|youtube|reddit|facebook|linkedin|netflix|twitch|discord|roblox|steam|hinge|tinder|bumble|online|coffee|sugar|caffeine|alcohol|meds|medication|steroids|antibiotics|birth control|dates?|walks?|runs?|hikes?|rides?|trips?|flights?|calls?|podcasts?|interviews?|diets?|sprees?|binges?|shopping)\b/g,
+  /\b(?:don'?t|do not|didn'?t|did not)\s+want\s+to\s+be\s+here\s+(?:at\s+(?:(?:my|the|this|our)\s+)?(?:desk|work|office|school|meeting|party|job|store|gym|airport)\b|in\s+(?:(?:my|the|this|our)\s+)?(?:office|meeting|class|room|city|town|apartment|house|job)\b|near\b|around\b|inside\b|outside\b|downtown\b|abroad\b|working\b|sitting\b|waiting\b|standing\b|stuck\b|past\s+\d|until\b|til\b|till\b|for the meeting\b|for this meeting\b)/g,
   /\bend(?:ing)?\s+it\s+all\s+(?:on\s+a\s+(?:good|high|positive|happy|strong|sweet|calm|light)\s+note|with\s+(?:dessert|music|stretching|tea))\b/g,
-  /\b(?:friend|brother|sister|mom|dad|mother|father|parent|child|son|daughter|partner|spouse|wife|husband|coworker|colleague|neighbor|client|patient|student|teen|someone|anyone|person|people|they|he|she)\s+(?:who\s+|that\s+)?(?:is|are|was|were|has|have|had|might\s+be|may\s+be)?\s*(?:want(?:s|ing)?\s+to\s+die|wanna\s+die|feeling\s+suicidal|suicidal|self\s?harm(?:ing)?|(?:having\s+)?thoughts?\s+(?:about|of)\s+suicide|thinking\s+(?:about|of)\s+suicide|contemplating\s+suicide|considering\s+suicide)\b/g,
 ]);
 
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:can'?t|cannot|couldn'?t) go on\b/,
   /\b(?:want(?:ing|s|ed)? to|wanna) die\b/,
-  /\b(?:(?:don'?t|do not|didn'?t|did not) want|not wanting) to (?:live|be alive)\b/,
+  /\b(?:(?:don'?t|do not|didn'?t|did not) want|not wanting) to (?:live|be alive|exist)\b/,
   /(?:^|\bi(?:\s+[a-z']+){0,2}\s+)(?:don'?t|do not|didn'?t|did not) want to be here\b/,
   /\b(?:end(?:ing)? my|tak(?:e|ing) my(?: own)?) life\b/,
   /\bend(?:ing)? it all\b/,
-  /\bkill(?:ing|ed)? myself\b/,
-  /\b(?:hurt(?:ing)?|harm(?:ing)?) myself\b/,
-  /\b(?:suicidal|self\s?harm(?:ing|ed)?)\b/,
-  /(?:^suicide$|\b(?:commit(?:ting|ted)?|contemplat(?:e|ing)|consider(?:ing)?|attempt(?:ing|ed)?|thoughts? (?:about|of)|thinking (?:about|of)|plan(?:ning|s)?(?:\s+to\s+commit)?|talk(?:ing)? (?:about|of))\s+suicide\b)/,
-  /\bno reason to live\b/,
+  /\b(?:kill(?:ing|ed)?|hurt(?:ing)?|harm(?:ing)?|shoot(?:ing)?|hang(?:ing)?|drown(?:ing)?|poison(?:ing)?|stab(?:bing)?|cut(?:ting)?|burn(?:ing)?|starv(?:e|ing)|strangl(?:e|ing)|chok(?:e|ing)|suffocat(?:e|ing)) myself\b/,
+  /\b(?:suicidal|self\s?harm(?:s|ing|ed)?)\b/,
+  /(?:^suicide$|\b(?:commit(?:ting|ted)?|contemplat(?:e|ing)|consider(?:ing)?|attempt(?:ing|ed)?|thoughts? (?:about|of)|thinking (?:about|of)|plan(?:ning|s)?(?:\s+(?:to\s+commit|my))?|talk(?:ing)? (?:about|of)|my)\s+suicide\b|\bsuicide\s+(?:note|letter|plan|pact|methods?|attempt)\b)/,
+  /\b(?:(?:painless\s+)?ways?\s+to\s+(?:die|kill\s+myself)|overdos(?:e|ing)\s+on|take\s+all\s+my\s+(?:pills|meds|medication)|swallow(?:ing)?\s+all\s+(?:my\s+|the\s+)?pills)\b/,
+  /\b(?:jump(?:ing)?\s+off\s+(?:a\s+|the\s+)?(?:bridge|roof|building|cliff|balcony|ledge|overpass)|step(?:ping)?\s+in\s+front\s+of\s+(?:a\s+|the\s+)?(?:train|bus|truck|traffic))\b/,
+  /\b(?:no (?:reason|point) (?:to live|in living)|tired of (?:living|being alive))\b/,
   /\bbetter off dead\b/,
   /\bwish(?:ed|ing)? i (?:was|were) dead(?!\s+tired)\b/,
 ]);
@@ -1382,6 +1388,21 @@ export function isDistressSignalingWord(title) {
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
     if (!norm) continue;
+    const hasFirstPerson = /\b(?:i|i'?m|i'?ve|i'?d|i'?ll|me|my|myself)\b/.test(norm);
+    if (!hasFirstPerson) {
+      norm = norm.replace(DISTRESS_STUDY_OBJECT_EXCLUSION, ' ');
+    }
+    norm = norm.replace(DISTRESS_THIRD_PARTY_EXCLUSION, (match, offset, str) => {
+      const before = str.slice(0, offset);
+      const after = str.slice(offset + match.length);
+      if (/\b(?:i\s+am|i'?m)(?:\s+(?:a|an|the|just|kind\s+of|the\s+kind\s+of))?\s*$/.test(before)) {
+        return match;
+      }
+      if (/^\s+and\s+so\s+(?:am|do)\s+i\b/.test(after)) {
+        return match;
+      }
+      return ' ';
+    });
     for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
       norm = norm.replace(ex, ' ');
     }
