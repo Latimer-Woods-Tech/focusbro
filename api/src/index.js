@@ -3307,7 +3307,7 @@ async function stampNativeApp(response, request) {
 const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|\b0\d{1,4}[\s.-]\d{3,7}(?:[\s.-]\d{3,6})?\b|(?:\+1[\s.-]?|\b1[\s.-]?|\b)(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b|\b\d{10,12}\b)/g;
+const SENTRY_PHONE_RE = /(?:\+\d[\d\s().-]{6,18}\d\b|\b0\d{1,4}[\s.-]\d{3,7}(?:[\s.-]\d{3,6})?\b|(?:\+1[\s.-]?|\b1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b|\b\d{10,12}\b)/g;
 
 const SENTRY_STATIC_PATH_SEGMENTS = new Set([
   '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',

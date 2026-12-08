@@ -153,13 +153,18 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
   it('scrubSentryPii redacts emails, E.164/US phones, JWTs, and Bearer tokens', () => {
     expect(typeof scrubSentryPii).toBe('function');
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
-    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 us11 14155550166 ukIntl +44 20 7946 0958 ukDom 07911 123456 token Bearer secret_tok_99 jwt ${jwt}`;
+    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 us11 14155550166 paren (555) 123-4567 tight=(555)123-4567 ukIntl +44 20 7946 0958 ukDom 07911 123456 token Bearer secret_tok_99 jwt ${jwt}`;
     const clean = scrubSentryPii(dirty);
     expect(clean).not.toContain('alice.smith');
     expect(clean).not.toContain('+15551234567');
     expect(clean).not.toContain('5551234567');
     expect(clean).not.toContain('4155550177');
     expect(clean).not.toContain('14155550166');
+    expect(clean).not.toContain('(555) 123-4567');
+    expect(clean).not.toContain('123-4567');
+    expect(scrubSentryPii('(555) 123-4567')).toBe('[REDACTED_PHONE]');
+    expect(scrubSentryPii('Twilio error for (415) 555-0100')).toBe('Twilio error for [REDACTED_PHONE]');
+    expect(scrubSentryPii('order 12345 on v1.2.3')).toBe('order 12345 on v1.2.3');
     expect(clean).not.toContain('7946 0958');
     expect(clean).not.toContain('07911 123456');
     expect(clean).not.toContain('123456');
@@ -191,7 +196,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     const waited = [];
     const ctx = { waitUntil: (p) => waited.push(p) };
     const dsn = 'https://pubKey123@o42.ingest.sentry.io/98765';
-    const err = new Error('SMS failed for bob@example.com at +14155550199 bare10 4155550188 bare11 14155550166 ukIntl +44 20 7946 0958 ukDom 07911 654321 with Bearer my_secret_token');
+    const err = new Error('SMS failed for bob@example.com at +14155550199 bare10 4155550188 bare11 14155550166 paren (415) 555-0100 ukIntl +44 20 7946 0958 ukDom 07911 654321 with Bearer my_secret_token');
     const req = new Request('https://focusbro.net/api/commitments/cm_secret_42/edit?token=secret&title=take+meds', {
       method: 'POST',
       body: JSON.stringify({ title: 'take my private meds at 8am' }),
@@ -207,6 +212,8 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].body).not.toContain('+14155550199');
     expect(payloads[0].body).not.toContain('4155550188');
     expect(payloads[0].body).not.toContain('14155550166');
+    expect(payloads[0].body).not.toContain('(415) 555-0100');
+    expect(payloads[0].body).not.toContain('555-0100');
     expect(payloads[0].body).not.toContain('+44 20 7946 0958');
     expect(payloads[0].body).not.toContain('7946 0958');
     expect(payloads[0].body).not.toContain('07911 654321');
