@@ -153,11 +153,12 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
   it('scrubSentryPii redacts emails, E.164/US phones, JWTs, and Bearer tokens', () => {
     expect(typeof scrubSentryPii).toBe('function');
     const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
-    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 token Bearer secret_tok_99 jwt ${jwt}`;
+    const dirty = `Auth failed for alice.smith+test@focusbro.net phone +15551234567 bare 4155550177 token Bearer secret_tok_99 jwt ${jwt}`;
     const clean = scrubSentryPii(dirty);
     expect(clean).not.toContain('alice.smith');
     expect(clean).not.toContain('+15551234567');
     expect(clean).not.toContain('5551234567');
+    expect(clean).not.toContain('4155550177');
     expect(clean).not.toContain('secret_tok_99');
     expect(clean).not.toContain('eyJhbGciOiJIUzI1NiJ9');
     expect(clean).toContain('[REDACTED_EMAIL]');
@@ -186,8 +187,8 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     const waited = [];
     const ctx = { waitUntil: (p) => waited.push(p) };
     const dsn = 'https://pubKey123@o42.ingest.sentry.io/98765';
-    const err = new Error('SMS failed for bob@example.com at +14155550199 with Bearer my_secret_token');
-    const req = new Request('https://focusbro.net/api/commitments?token=secret&title=take+meds', {
+    const err = new Error('SMS failed for bob@example.com at +14155550199 and bare 4155550188 with Bearer my_secret_token');
+    const req = new Request('https://focusbro.net/api/commitments/cm_secret_42/edit?token=secret&title=take+meds', {
       method: 'POST',
       body: JSON.stringify({ title: 'take my private meds at 8am' }),
     });
@@ -200,48 +201,80 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].url).toBe('https://o42.ingest.sentry.io/api/98765/envelope/?sentry_key=pubKey123&sentry_version=7');
     expect(payloads[0].body).not.toContain('bob@example.com');
     expect(payloads[0].body).not.toContain('+14155550199');
+    expect(payloads[0].body).not.toContain('4155550188');
     expect(payloads[0].body).not.toContain('my_secret_token');
     expect(payloads[0].body).not.toContain('take my private meds');
     expect(payloads[0].body).not.toContain('token=secret');
-    expect(payloads[0].body).toContain('/api/commitments');
+    expect(payloads[0].body).not.toContain('cm_secret_42');
+    expect(payloads[0].body).toContain('/api/commitments/:id/edit');
 
     fetchSpy.mockRejectedValueOnce(new Error('Sentry down'));
     await expect(reportErrorToSentry(new Error('still safe'), { SENTRY_DSN: dsn }, null)).resolves.toBe(false);
   });
 
-  it('scheduled() catch reports unhandled cron failure to Sentry when SENTRY_DSN is set and never throws', async () => {
+  it('scheduled() catch reports unhandled cron failure to Sentry when SENTRY_DSN is set, never throws, and never logs err.message to console.error regardless of DSN', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
     const brokenEnv = {
       JWT_SECRET: 'test-secret',
       SENTRY_DSN: 'https://pubKey123@o42.ingest.sentry.io/98765',
-      DB: { prepare: () => { throw new Error('D1 offline for user@focusbro.net'); } },
+      DB: { prepare: () => { throw new Error('D1 offline for user@focusbro.net private_note_secret'); } },
     };
     await expect(worker.scheduled({}, brokenEnv, { waitUntil() {} })).resolves.toBeUndefined();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls[0][1].body).not.toContain('user@focusbro.net');
     expect(fetchSpy.mock.calls[0][1].body).toContain('[REDACTED_EMAIL]');
+
+    const noDsnEnv = {
+      JWT_SECRET: 'test-secret',
+      DB: { prepare: () => { throw new Error('D1 offline without DSN private_note_secret'); } },
+    };
+    await expect(worker.scheduled({}, noDsnEnv, { waitUntil() {} })).resolves.toBeUndefined();
+
+    const cronErrLines = errSpy.mock.calls
+      .filter((args) => String(args[0] || '').includes('[cron] check-in delivery failed'))
+      .flat()
+      .join(' ');
+    expect(cronErrLines).not.toContain('private_note_secret');
+    expect(cronErrLines).not.toContain('D1 offline');
   });
 
-  it('top-level fetch() catch reports unhandled errors to Sentry with PII scrubbed and returns 500 JSON', async () => {
+  it('top-level fetch() catch templates dynamic pathnames, never logs err.message to console.error regardless of DSN, and returns 500 JSON', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
-    const throwingEnv = new Proxy(
-      { JWT_SECRET: 'test-secret', SENTRY_DSN: 'https://pubKey123@o42.ingest.sentry.io/98765' },
-      {
-        get(target, prop) {
-          if (prop === 'HOME_PROMISE_FIRST') throw new Error('Uncaught crash for eve@focusbro.net +14155550100');
-          return target[prop];
-        },
-      }
-    );
-    const res = await worker.fetch(new Request('https://focusbro.net/?secret=do_not_leak'), throwingEnv, { waitUntil() {} });
+    const makeThrowingEnv = (dsn) => {
+      let threw = false;
+      return new Proxy(
+        { JWT_SECRET: 'test-secret', ...(dsn ? { SENTRY_DSN: dsn } : {}) },
+        {
+          get(target, prop) {
+            if (prop === 'CORS_ORIGIN' && !threw) {
+              threw = true;
+              throw new Error('Uncaught crash for eve@focusbro.net 4155550100 private_fetch_detail');
+            }
+            return target[prop];
+          },
+        }
+      );
+    };
+    const res = await worker.fetch(new Request('https://focusbro.net/coach/invite/secret_invite_tok_777?secret=do_not_leak', { headers: { Origin: 'https://www.focusbro.net' } }), makeThrowingEnv('https://pubKey123@o42.ingest.sentry.io/98765'), { waitUntil() {} });
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: 'Internal server error' });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const sentBody = fetchSpy.mock.calls[0][1].body;
     expect(sentBody).not.toContain('eve@focusbro.net');
-    expect(sentBody).not.toContain('+14155550100');
+    expect(sentBody).not.toContain('4155550100');
     expect(sentBody).not.toContain('do_not_leak');
+    expect(sentBody).not.toContain('secret_invite_tok_777');
+    expect(sentBody).toContain('/coach/invite/:id');
     expect(sentBody).toContain('[REDACTED_EMAIL]');
     expect(sentBody).toContain('[REDACTED_PHONE]');
+
+    const resNoDsn = await worker.fetch(new Request('https://focusbro.net/coach/invite/secret_invite_tok_888', { headers: { Origin: 'https://www.focusbro.net' } }), makeThrowingEnv(''), { waitUntil() {} });
+    expect(resNoDsn.status).toBe(500);
+    const fetchErrLines = errSpy.mock.calls.flat().join(' ');
+    expect(fetchErrLines).not.toContain('private_fetch_detail');
+    expect(fetchErrLines).not.toContain('Uncaught crash');
+    expect(fetchErrLines).not.toContain('secret_invite_tok');
   });
 });

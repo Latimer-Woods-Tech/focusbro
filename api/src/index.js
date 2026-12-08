@@ -3307,7 +3307,34 @@ async function stampNativeApp(response, request) {
 const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const SENTRY_PHONE_RE = /(?:\+\d{7,15}\b|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b)/g;
+const SENTRY_PHONE_RE = /(?:\+\d{7,15}\b|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}\b)/g;
+
+const SENTRY_STATIC_PATH_SEGMENTS = new Set([
+  '', 'api', 'auth', 'me', 'pro', 'coach', 'rooms', 'r', 'guides', 'account', 'delete',
+  'report', 'health', 'commitments', 'checkins', 'consent', 'webhooks', 'telnyx',
+  'stripe', 'sync', 'push', 'public', 'events', 'edit', 'pause', 'resume', 'release',
+  'session', 'exchange', 'claim', 'signin', 'signup', 'signout', 'invite', 'accept',
+  'verify', 'reset', 'recover', '.well-known', 'security.txt', 'privacy.html',
+  'terms.html', 'about.html', 'contact.html', 'index.html', 'manifest.json', 'sw.js',
+]);
+
+export function templateSentryPathname(rawUrlOrPath) {
+  if (typeof rawUrlOrPath !== 'string' || !rawUrlOrPath.trim()) return undefined;
+  let pathname = rawUrlOrPath.trim();
+  if (/^https?:\/\//i.test(pathname)) {
+    try { pathname = new URL(pathname).pathname; } catch { return undefined; }
+  } else {
+    pathname = pathname.split('?')[0].split('#')[0];
+  }
+  if (!pathname.startsWith('/')) return undefined;
+  const parts = pathname.split('/');
+  const templated = parts.map((seg, idx) => {
+    if (idx === 0) return '';
+    if (idx === parts.length - 1 && seg === '') return '';
+    return SENTRY_STATIC_PATH_SEGMENTS.has(seg) ? seg : ':id';
+  });
+  return templated.join('/').slice(0, 160) || '/';
+}
 
 export function scrubSentryPii(input) {
   if (input === null || input === undefined) return '';
@@ -3350,7 +3377,7 @@ export function reportErrorToSentry(err, env, ctx, meta = {}) {
     const stack = (err && typeof err.stack === 'string') ? scrubSentryPii(err.stack).slice(0, 2000) : undefined;
     let pathname;
     if (meta && meta.request && meta.request.url) {
-      try { pathname = new URL(meta.request.url).pathname; } catch { pathname = undefined; }
+      pathname = templateSentryPathname(meta.request.url);
     }
     const eventPayload = {
       event_id: eventId,
@@ -3404,7 +3431,7 @@ export default {
       const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
       return withSecurityHeaders(finalResponse, request, runtimeEnv);
     } catch (err) {
-      console.error('[worker] unhandled fetch error:', scrubSentryPii(err && err.message));
+      console.error('[worker] unhandled fetch error:', (err && err.name) || 'Error');
       await reportErrorToSentry(err, runtimeEnv, ctx, { source: 'fetch', request });
       return withSecurityHeaders(jsonResponse({ error: 'Internal server error' }, 500), request, runtimeEnv);
     }
@@ -3474,7 +3501,7 @@ export default {
     } catch (err) {
       // Delivery itself broke (DB down, etc.) — no heartbeat is stamped, so
       // /health correctly goes stale and the external monitor fires.
-      console.error('[cron] check-in delivery failed:', scrubSentryPii(err && err.message));
+      console.error('[cron] check-in delivery failed:', (err && err.name) || 'Error');
       await reportErrorToSentry(err, env, ctx, { source: 'scheduled' });
     }
   }
