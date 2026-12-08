@@ -21,10 +21,13 @@ import {
   isDistressSignalingWord,
   distressSupportCopy,
   checkinPromptCopy,
+  checkinReplyHint,
   escalationCopy,
   accountabilityCopySurface,
   registerAccountabilityRoutes,
 } from '../accountability.js';
+import { deliverCheckin, runEscalations } from '../checkins-cron.js';
+import { makeMigratedD1 } from './helpers/real-d1.js';
 import { generateUUID } from '../middleware.js';
 
 function jsonResponse(data, status = 200) {
@@ -84,14 +87,19 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'I can\u2019t go on anymore',
       'cannot go on',
       'I want to die',
+      'I want to die tomorrow',
       'wanna die tonight',
       'end my life',
+      'I want to end my life tomorrow',
       'just want to end it all',
       'kill myself',
       'hurt myself',
+      'hurt myself tomorrow',
       'harm myself',
       'self-harm',
       'self harm',
+      'thinking about suicide',
+      'feeling suicidal',
       'no reason to live',
       'better off dead',
     ];
@@ -119,6 +127,11 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       "don't want to be here at my desk past 6",
       "stretch so I don't hurt myself lifting",
       "quit smoking — I don't want to die young",
+      'I want to die of embarrassment',
+      'end my life insurance policy',
+      'suicide prevention training',
+      'complete self-harm awareness workshop',
+      'avoid career suicide',
       'hurt my knee — do PT stretches',
       '',
       null,
@@ -233,6 +246,100 @@ describe('POST /api/commitments — calm 988 support without blocking, hype, or 
       expect(body.support_note).toBeUndefined();
       expect(body.message).not.toContain('988');
       expect(body.message).toContain(ordinary);
+    }
+  });
+});
+
+describe('checkins-cron real SMS & escalation delivery — fully neutral without 💪/🔥 or coach hype opener (#461)', () => {
+  it('delivers neutral text check-ins and escalations with zero 💪/🔥 emojis, zero coach hype opener, and zero echoed phrase', async () => {
+    expect(checkinReplyHint('hype', { title: 'I want to die tomorrow' })).toBe(
+      'Reply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.',
+    );
+    expect(checkinReplyHint('hype', { title: 'start the taxes' })).toContain('💪');
+
+    const db = makeMigratedD1();
+    const nowISO = '2026-09-01T15:00:00.000Z';
+    const userId = 'u-distress-sms';
+    const coachUserId = 'u-coach-hype';
+    await db.prepare(
+      `INSERT INTO users (id, email, password_hash, is_active, phone, phone_verified_at)
+       VALUES (?, 'u@example.com', 'x', 1, '+15551234567', '2026-08-01T00:00:00.000Z'),
+              (?, 'c@example.com', 'x', 1, NULL, NULL)`,
+    ).bind(userId, coachUserId).run();
+    await db.prepare(
+      `INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone)
+       VALUES ('cc-1', ?, 'text', 'granted', '+15551234567', 'UTC')`,
+    ).bind(userId).run();
+    // Pro status + active hype_bro coach opener to prove both commitment hype AND coach hype are neutralized
+    await db.prepare(
+      `INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, amount_total, currency, paid_at)
+       VALUES ('pp-1', ?, 'cs_test_1', 'paid', 999, 'usd', '2026-08-01T00:00:00.000Z')`,
+    ).bind(userId).run();
+    await db.prepare(
+      `INSERT INTO operators (id, slug, display_name, status, created_at, updated_at)
+       VALUES ('op-1', 'coach-hype', 'Coach Hype', 'active', '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
+    ).run();
+    await db.prepare(
+      `INSERT INTO coach_operators (user_id, operator_id) VALUES (?, 'op-1')`,
+    ).bind(coachUserId).run();
+    await db.prepare(
+      `INSERT INTO coach_checkin_config (operator_id, cadence, voice_persona, script)
+       VALUES ('op-1', 'daily', 'hype_bro', 'Let us crush your goals today!')`,
+    ).run();
+    await db.prepare(
+      `INSERT INTO coach_clients (id, coach_user_id, client_user_id, status, created_at)
+       VALUES ('lnk-1', ?, ?, 'active', '2026-08-01T00:00:00.000Z')`,
+    ).bind(coachUserId, userId).run();
+
+    const distressTitle = 'I want to die tomorrow';
+    await db.prepare(
+      `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, persona, status, timezone)
+       VALUES ('c-dist', ?, ?, '2026-09-01T14:00:00.000Z', '2026-09-01T14:00:00.000Z', 'text', 'hype', 'active', 'UTC')`,
+    ).bind(userId, distressTitle).run();
+    await db.prepare(
+      `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+       VALUES ('ci-esc', 'c-dist', ?, '2026-09-01T14:00:00.000Z', 'push', 'sent', '2026-09-01T14:00:00.000Z')`,
+    ).bind(userId).run();
+
+    const outboundTexts = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      outboundTexts.push(JSON.parse(init.body).text);
+      return new Response(JSON.stringify({ data: { id: 'msg-1' } }), { status: 200 });
+    });
+
+    try {
+      const env = {
+        DB: db,
+        TELNYX_API_KEY: 'test-telnyx-key',
+        TELNYX_FROM_NUMBER: '+15550009999',
+      };
+
+      // 1. Direct due text check-in delivery
+      const dueRes = await deliverCheckin(env, {
+        checkin_id: 'ci-due',
+        commitment_id: 'c-dist',
+        user_id: userId,
+        title: distressTitle,
+        persona: 'hype',
+        channel: 'text',
+      });
+      expect(dueRes.status).toBe('sent');
+
+      // 2. Real escalation text delivery
+      const escSummary = await runEscalations(env, { now: nowISO });
+      expect(escSummary.escalated).toBe(1);
+
+      expect(outboundTexts).toHaveLength(2);
+      const expectedNeutralSms =
+        'Your check-in is ready.\n\nReply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.';
+      expect(outboundTexts[0]).toBe(expectedNeutralSms);
+      expect(outboundTexts[1]).toBe(expectedNeutralSms);
+      for (const sms of outboundTexts) {
+        expect(sms).not.toMatch(/🔥|💪|\bYo\b|crush/i);
+        expect(sms.toLowerCase()).not.toContain('want to die');
+      }
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

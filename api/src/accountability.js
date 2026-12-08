@@ -1326,20 +1326,30 @@ export function computeStreakAfter(prev, outcome, today) {
 // Every string below is an ally. Warm, gender-neutral, no shame, no "AI",
 // no clinical claim. Persona shifts the energy (calm vs. hype), never the care.
 
+const DISTRESS_BENIGN_EXCLUSIONS = Object.freeze([
+  /\b(?:don'?t|do not|doesn'?t|does not|never|not|won'?t)\s+(?:want to|wanna)\s+die\b/g,
+  /\b(?:want to|wanna)\s+die\s+(?:of|from|laughing)\b/g,
+  /\b(?:end my|take my own)\s+life\s+(?:insurance|coach|coaching|plan|policy|membership|subscription|savings|story|chapter|cycle|hack|lesson|balance|support)\b/g,
+  /\b(?:career|political|financial|social|economic|academic|brand)\s+suicide\b/g,
+  /\b(?:suicide|suicidal|self\s?harm(?:ing)?)\s+(?:prevention|awareness|training|workshop|course|class|certification|seminar|study|research|literature|policy|protocol|screening|assessment|curriculum|hotline|lifeline|helpline|volunteer|walk|fundraiser|squad|sprints?|drills?|doors?|burn|king)\b/g,
+  /\bkill myself\s+(?:laughing|working|at the gym|exercising|trying|over)\b/g,
+  /\b(?:hurt|harm) myself\s+(?:lifting|running|working out|at the gym|exercising|stretching|playing|moving|carrying|skiing|climbing)\b/g,
+  /\bno reason to live\s+(?:in|at|near|with|under|here in|downtown|abroad)\b/g,
+]);
+
 const DISTRESS_SIGNAL_PATTERNS = Object.freeze([
   /(?:^|\bi\s+)(?:can'?t|cannot) go on(?: anymore| any more| like this| living)?$/,
-  /(?<!\bdon'?t\s)(?<!\bdo not\s)(?<!\bnever\s)\b(?:want to|wanna) die(?=$|\s+(?:tonight|today|now|right now|anymore|any more|soon|already))/,
+  /\b(?:want to|wanna) die\b/,
   /(?:^|\bi\s+)(?:don'?t|do not) want to (?:live|be alive)(?: anymore| any more| like this)?$/,
   /(?:^|\bi\s+)(?:don'?t|do not) want to be here(?: anymore| any more)$/,
-  /\bend my life\b/,
-  /\bend it all(?=$|\s+(?:tonight|today|now|right now|anymore|any more))/,
+  /\b(?:end my|take my own) life\b/,
+  /\bend it all(?=$|\s+(?:tonight|today|tomorrow|now|right now|soon|already|anymore|any more|this week))/,
   /\bkill myself\b/,
-  /\b(?:hurt|harm) myself(?=$|\s+(?:tonight|today|now|right now|anymore|any more|again))/,
+  /\b(?:hurt|harm) myself\b/,
   /\bself\s?harm(?:ing)?\b/,
   /\bsuicid(?:e|al)\b/,
   /\bno reason to live\b/,
   /\bbetter off dead\b/,
-  /\btake my own life\b/,
 ]);
 
 const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
@@ -1347,10 +1357,10 @@ const NEUTRAL_CHECKIN_PROMPT = 'Your check-in is ready.';
 /**
  * High-precision, pure detector for commitment titles that signal acute
  * hopelessness or self-harm (#461). Splits on sentence/clause punctuation,
- * normalizes casing, curly/straight apostrophes, hyphens, and whitespace, and
- * anchors open-ended idioms so benign continuations ("I can't go on vacation
- * until Friday", "can't go on social media", "stretch so I don't hurt myself
- * lifting") and ordinary tasks return false.
+ * strips benign compound nouns/idioms ("end my life insurance policy",
+ * "suicide prevention training", "want to die of embarrassment",
+ * "I don't want to die young"), and matches acute crisis phrases across
+ * temporal qualifiers ("I want to die tomorrow", "I can't go on anymore").
  * @param {unknown} title
  * @returns {boolean}
  */
@@ -1361,9 +1371,14 @@ export function isDistressSignalingWord(title) {
     .replace(/[\u2018\u2019\u02bc`]/g, "'")
     .split(/[.!?;,\n\r\u2014\u2013]+/);
   for (const rawClause of clauses) {
-    const norm = rawClause
+    let norm = rawClause
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
+    if (!norm) continue;
+    for (const ex of DISTRESS_BENIGN_EXCLUSIONS) {
+      norm = norm.replace(ex, ' ');
+    }
+    norm = norm.replace(/\s+/g, ' ').trim();
     if (!norm) continue;
     if (DISTRESS_SIGNAL_PATTERNS.some((pat) => pat.test(norm))) {
       return true;
@@ -1454,7 +1469,11 @@ export function checkinPromptCopy({ title, persona, seed } = {}) {
  * HELP ME START turns a stuck moment into one tiny first move. Never a scold —
  * every route is offered warmly.
  */
-export function checkinReplyHint(persona) {
+export function checkinReplyHint(persona, opts = null) {
+  const title = typeof opts === 'string' ? opts : opts?.title;
+  if (isDistressSignalingWord(title)) {
+    return 'Reply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.';
+  }
   return pickPersona(persona) === 'hype'
     ? 'Reply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move. 💪'
     : 'Reply DONE, LATER to pick when to try again, or HELP ME START for one tiny first move.';

@@ -20,7 +20,7 @@
 // channel marks the check-in `skipped`, never crashes, never touches the timer.
 // ════════════════════════════════════════════════════════════
 
-import { checkinPromptCopy, checkinReplyHint, escalationCopy, nextOccurrenceISO, pickRecurrence, pickPersona, returnNudgeCopy, ON_OPEN_OCCURRENCE_CONFLICT } from './accountability.js';
+import { checkinPromptCopy, checkinReplyHint, escalationCopy, isDistressSignalingWord, nextOccurrenceISO, pickRecurrence, pickPersona, returnNudgeCopy, ON_OPEN_OCCURRENCE_CONFLICT } from './accountability.js';
 import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
@@ -233,9 +233,10 @@ export async function deliverCheckin(env, row) {
   // self-directed user is completely unchanged. This is the delivery half of the
   // coach's pen (coach-onboarding.js slice 1 validated + stored it) — the line a
   // coach authored is now the first thing the person actually hears.
+  const distress = isDistressSignalingWord(row.title);
   const coach = await resolveCoachCheckin(env, row.user_id);
-  const persona = coach ? mapCoachPersona(coach.voice_persona) : row.persona;
-  const opener = coach ? safeCoachOpener(coach.script) : '';
+  const persona = distress ? 'ally' : (coach ? mapCoachPersona(coach.voice_persona) : row.persona);
+  const opener = !distress && coach ? safeCoachOpener(coach.script) : '';
 
   // Seed the nudge on the per-occurrence check-in id so a recurring commitment
   // rotates its wording across days (never the same wallpaper line twice running)
@@ -250,7 +251,7 @@ export async function deliverCheckin(env, row) {
   // Text has no action buttons, so the nudge itself invites the reply — that's
   // what makes the two-way loop (DONE / LATER / HELP ME START) discoverable over
   // SMS. Push carries its own in-app actions, so it stays clean.
-  if (channel === 'text') return deliverText(env, row, `${message}\n\n${checkinReplyHint(persona)}`);
+  if (channel === 'text') return deliverText(env, row, `${message}\n\n${checkinReplyHint(persona, { title: row.title })}`);
   return deliverPush(env, row, message);
 }
 
@@ -910,13 +911,14 @@ export async function runEscalations(rawEnv, opts = {}) {
           // Speak in the coach's voice if this client has one — the escalation is
           // the same conversation's second knock, so it must not switch voices
           // mid-ladder. Self-directed clients are unchanged (own persona).
-          const persona = await checkinVoice(env, row.user_id, row.persona);
+          const distress = isDistressSignalingWord(row.title);
+          const persona = distress ? 'ally' : await checkinVoice(env, row.user_id, row.persona);
           // Seed on the per-occurrence check-in id so a recurring commitment that
           // goes quiet each day rotates its escalation wording across days (never
           // the same wallpaper knock twice running), while this occurrence always
           // reads identically. Falls back to the commitment id if a check-in id is
           // somehow absent — mirrors deliverCheckin's nudge seeding.
-          const message = `${escalationCopy({ title: row.title, persona, seed: row.checkin_id ?? row.commitment_id })}\n\n${checkinReplyHint(persona)}`;
+          const message = `${escalationCopy({ title: row.title, persona, seed: row.checkin_id ?? row.commitment_id })}\n\n${checkinReplyHint(persona, { title: row.title })}`;
           outcome = await deliverText(env, row, message);
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
