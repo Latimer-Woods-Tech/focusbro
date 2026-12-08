@@ -37,11 +37,44 @@ public final class FocusLockChannel {
         String today();
     }
 
+    /** Narrow reply callback so listener-level frame/origin/type checks are JVM-unit-testable without a live WebView. */
+    public interface ReplySink {
+        void postMessage(String reply);
+    }
+
     private FocusLockChannel() {}
 
     /** True only for a main-frame message from exactly https://focusbro.net (no http, no subdomain, no localhost, no port). */
     public static boolean accept(boolean isMainFrame, String sourceOrigin) {
         return isMainFrame && ORIGIN.equals(sourceOrigin);
+    }
+
+    /**
+     * Validate frame, origin, and WebMessageCompat payload type before reading getData().
+     * AndroidX WebMessageCompat.getData() throws IllegalStateException when getType() != TYPE_STRING
+     * (e.g. postMessage(new ArrayBuffer(1))); non-string messages are rejected cleanly as "invalid".
+     */
+    public static void dispatchMessage(
+            WebMessageCompat message,
+            String sourceOrigin,
+            boolean isMainFrame,
+            ReplySink reply,
+            RoutineStore store,
+            Clock clock,
+            Runnable onChange) {
+        if (!accept(isMainFrame, sourceOrigin) || reply == null) return;
+        if (message == null || message.getType() != WebMessageCompat.TYPE_STRING) {
+            reply.postMessage(error("invalid"));
+            return;
+        }
+        final String data;
+        try {
+            data = message.getData();
+        } catch (RuntimeException e) {
+            reply.postMessage(error("invalid"));
+            return;
+        }
+        reply.postMessage(handle(data, store, clock, onChange));
     }
 
     /**
@@ -52,10 +85,15 @@ public final class FocusLockChannel {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return false;
         try {
             WebViewCompat.addWebMessageListener(webView, OBJECT_NAME, Collections.singleton(ORIGIN),
-                (WebView view, WebMessageCompat message, Uri sourceOrigin, boolean isMainFrame, JavaScriptReplyProxy reply) -> {
-                    if (!accept(isMainFrame, sourceOrigin == null ? null : sourceOrigin.toString())) return;
-                    reply.postMessage(handle(message.getData(), store, clock, onChange));
-                });
+                (WebView view, WebMessageCompat message, Uri sourceOrigin, boolean isMainFrame, JavaScriptReplyProxy reply) ->
+                    dispatchMessage(
+                        message,
+                        sourceOrigin == null ? null : sourceOrigin.toString(),
+                        isMainFrame,
+                        reply::postMessage,
+                        store,
+                        clock,
+                        onChange));
             return true;
         } catch (RuntimeException e) {
             return false;

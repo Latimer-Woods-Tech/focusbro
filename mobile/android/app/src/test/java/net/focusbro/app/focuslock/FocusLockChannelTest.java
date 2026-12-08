@@ -4,6 +4,9 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import androidx.webkit.WebMessageCompat;
+import java.util.ArrayList;
+import java.util.List;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -72,5 +75,55 @@ public class FocusLockChannelTest {
         assertTrue(bigUtf8.length() < FocusLockChannel.MAX_MESSAGE);
         assertEquals("too-large", new JSONObject(FocusLockChannel.handle(bigUtf8.toString(), s, day, null)).getString("error"));
         assertTrue("nothing was saved by any refused request", s.load() == null);
+    }
+
+    @Test
+    public void listenerDispatchRejectsBinaryArrayBufferMessagesWithoutThrowingAndDropsUntrustedFrames() throws Exception {
+        RoutineStore s = new RoutineStore(new MemKv());
+        List<String> replies = new ArrayList<>();
+
+        // ArrayBuffer / binary WebMessageCompat (TYPE_ARRAY_BUFFER) on trusted main frame -> clean "invalid" JSON, never throws IllegalStateException
+        FocusLockChannel.dispatchMessage(
+            new WebMessageCompat(new byte[] {1, 2, 3}),
+            "https://focusbro.net",
+            true,
+            replies::add,
+            s,
+            day,
+            null);
+        assertEquals(1, replies.size());
+        assertEquals("invalid", new JSONObject(replies.get(0)).getString("error"));
+
+        // Subframe or untrusted origin with binary or string WebMessageCompat -> silently dropped before reading payload
+        replies.clear();
+        FocusLockChannel.dispatchMessage(
+            new WebMessageCompat(new byte[] {1}),
+            "https://focusbro.net",
+            false,
+            replies::add,
+            s,
+            day,
+            null);
+        FocusLockChannel.dispatchMessage(
+            new WebMessageCompat("{\"op\":\"status\"}"),
+            "https://localhost",
+            true,
+            replies::add,
+            s,
+            day,
+            null);
+        assertTrue(replies.isEmpty());
+
+        // Valid TYPE_STRING WebMessageCompat on trusted main frame -> normal status JSON
+        FocusLockChannel.dispatchMessage(
+            new WebMessageCompat("{\"op\":\"status\"}"),
+            "https://focusbro.net",
+            true,
+            replies::add,
+            s,
+            day,
+            null);
+        assertEquals(1, replies.size());
+        assertFalse(new JSONObject(replies.get(0)).getBoolean("on"));
     }
 }
