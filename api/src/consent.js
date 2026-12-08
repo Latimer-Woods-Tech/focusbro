@@ -420,7 +420,7 @@ export async function evaluateContactGate(env, { userId, channel, nowISO, requir
   }
   if (row.status !== 'granted') return { skip: 'no_consent' };
   // A grant with no recorded disclosure (STOP tombstone promoted, hand-written row) is never sendable.
-  if (!row.granted_at || !row.consent_version) return { skip: 'no_consent' };
+  if (!row.granted_at || !row.consent_version || !String(row.consent_text || '').trim()) return { skip: 'no_consent' };
   if (requireFollowupDisclosure && !hasFollowupTextConsent(row)) {
     return { skip: 'no_followup_consent' };
   }
@@ -1193,7 +1193,8 @@ export function registerConsentRoutes(router, ctx) {
         const reclaim = await env.DB.prepare(
           `UPDATE webhook_inbox
               SET status = 'processing', processing_started_at = CURRENT_TIMESTAMP,
-                  failed_at = NULL, last_error = NULL
+                  failed_at = NULL,
+                  last_error = CASE WHEN last_error LIKE '%revoke_committed:%' THEN last_error ELSE NULL END
             WHERE provider = 'telnyx' AND event_id = ? AND status = 'failed'`
         ).bind(eventId).run();
         if (!(reclaim && reclaim.meta && reclaim.meta.changes)) {
@@ -1239,8 +1240,24 @@ export function registerConsentRoutes(router, ctx) {
 
       // ── Compliance keywords first (STOP always wins; HELP is informational) ──
       if (isStopKeyword(text)) {
-        for (const h of holders.results) {
-          await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
+        // A reclaimed retry whose revoke step already committed (recorded in the inbox
+        // row's last_error as `revoke_committed:<max revoked_at token>`) must not
+        // revoke again: that would clobber a later re-consent and re-stamp revoked_at.
+        let committedToken = null;
+        try {
+          const inboxRow = await env.DB.prepare(
+            `SELECT last_error FROM webhook_inbox WHERE provider = 'telnyx' AND event_id = ?`,
+          ).bind(eventId).first();
+          const m = inboxRow && typeof inboxRow.last_error === 'string' ? inboxRow.last_error.match(/revoke_committed:(\S*)/) : null;
+          if (m) committedToken = m[1];
+        } catch { committedToken = null; }
+        const isReplay = committedToken !== null;
+        if (!isReplay) {
+          committedToken = '';
+          for (const h of holders.results) {
+            const tok = await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
+            if (typeof tok === 'string' && tok > committedToken) committedToken = tok;
+          }
         }
         try {
           for (const h of holders.results) {
@@ -1254,7 +1271,7 @@ export function registerConsentRoutes(router, ctx) {
                   `UPDATE webhook_inbox
                       SET status = 'failed', failed_at = CURRENT_TIMESTAMP, last_error = ?
                     WHERE provider = 'telnyx' AND event_id = ?`
-                ).bind('opt_out_drain_unavailable', inboxEventId).run();
+                ).bind(`opt_out_drain_unavailable|revoke_committed:${committedToken}`, inboxEventId).run();
               } catch (recordError) {
                 console.error('[consent] webhook drain failure recording error:', recordError && recordError.message);
               }
@@ -1262,6 +1279,20 @@ export function registerConsentRoutes(router, ctx) {
             return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', action: 'opted_out' }, 503);
           }
           throw drainErr;
+        }
+        if (isReplay) {
+          // Re-read before confirming: a re-consent (or a newer revocation) since the
+          // original commit makes this confirmation stale.
+          for (const h of holders.results) {
+            const cur = await env.DB.prepare(
+              `SELECT status, revoked_at, phone FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
+            ).bind(h.id).first();
+            const curPhone = cur && typeof cur.phone === 'string' ? cur.phone.trim() : '';
+            if (cur && (!curPhone || curPhone === phone)
+              && (cur.status !== 'revoked' || String(cur.revoked_at || '') > committedToken)) {
+              return finish({ ok: true, ignored: 'stop_superseded' });
+            }
+          }
         }
         await sendSms(env, phone, optOutConfirmCopy(), undefined, { allowWhenOutboundOff: true, inboundLoopGuard: true, scopeKey: complianceScopeKey, nowISO: inboundNowISO });
         return finish({ ok: true, action: 'opted_out' });

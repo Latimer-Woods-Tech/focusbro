@@ -637,7 +637,7 @@ async function deliverText(env, row, message, opts = {}) {
     if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
       return { blocked: { status: 'skipped', detail: 'phone_unverified', fallbackToPush: !opts.isEscalation } };
     }
-    if (state.consent_status !== 'granted' || !state.consent_granted_at || !String(state.consent_version || '').trim() || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
+    if (state.consent_status !== 'granted' || !state.consent_granted_at || !String(state.consent_version || '').trim() || !String(state.consent_text || '').trim() || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
       return {
         blocked: {
           status: 'skipped',
@@ -803,7 +803,7 @@ async function deliverText(env, row, message, opts = {}) {
             AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
             AND u.phone_verified_at IS NOT NULL
             AND c.status = 'granted'
-            AND c.granted_at IS NOT NULL AND COALESCE(c.consent_version, '') <> ''
+            AND c.granted_at IS NOT NULL AND COALESCE(c.consent_version, '') <> '' AND COALESCE(c.consent_text, '') <> ''
             AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
             AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
@@ -1040,7 +1040,7 @@ async function deliverText(env, row, message, opts = {}) {
       idempotencyKey,
       attemptMarker: preserveFrozenAttempt ? postFetchAttemptMarker : null,
       clearAttemptMarker: permanent,
-      uncertainEscalationRetry: (uncertainTransport || (!permanent && priorAttemptMarker !== null)) && nextAttemptTries < MAX_ATTEMPTS,
+      uncertainEscalationRetry: (uncertainTransport || status >= 500 || (!permanent && priorAttemptMarker !== null)) && nextAttemptTries < MAX_ATTEMPTS,
     };
   } finally {
     if (markedInFlight) {

@@ -28,9 +28,9 @@ function makeEnv({ pro = true, verified = true, ceiling = null, quiet = null } =
   for (const sql of RUNTIME_CREATES) DB.sqlite.exec(sql);
   DB.sqlite.exec(`INSERT INTO users (id, email, phone, phone_verified_at, password_hash)
                   VALUES ('u1', 'a@x.test', '${PHONE}', ${verified ? "datetime('now')" : 'NULL'}, 'x');
-                  INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, quiet_start, quiet_end, granted_at)
+                  INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, quiet_start, quiet_end, granted_at, consent_text)
                   VALUES ('cc1', 'u1', 'text', 'granted', '2026-12-08.1', '${PHONE}', 'America/New_York',
-                          ${quiet ? quiet[0] : 'NULL'}, ${quiet ? quiet[1] : 'NULL'}, '2026-07-01T00:00:00Z')`);
+                          ${quiet ? quiet[0] : 'NULL'}, ${quiet ? quiet[1] : 'NULL'}, '2026-07-01T00:00:00Z', 'ok to text')`);
   if (pro) DB.sqlite.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status) VALUES ('p1', 'u1', 's1', 'paid')`);
   if (ceiling) DB.sqlite.exec(`INSERT INTO escalation_prefs (user_id, ceiling) VALUES ('u1', '${ceiling}')`);
   DB.sqlite.exec(`INSERT INTO commitments (id, user_id, title, recurrence, timezone, local_time, channel, persona, status, start_at)
@@ -91,9 +91,9 @@ suite('FBQ-11b: only an escalation that was sent can be answered', () => {
     await notAnswerable(env);
   });
 
-  it('delivery failure: latched, but not answerable', async () => {
+  it('terminal delivery failure (4xx): latched, but not answerable', async () => {
     const env = makeEnv();
-    telnyx.mockImplementation(async () => ({ ok: false, status: 500 }));
+    telnyx.mockImplementation(async () => ({ ok: false, status: 400 }));
     const s = await runEscalations(env, { now: ESC_NOW });
     expect(s.failed).toBe(1);
     expect(row(env).escalated_at).toBeTruthy();

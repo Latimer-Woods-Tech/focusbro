@@ -67,8 +67,8 @@ function texter(env, id, { qs = 10, qe = 13 } = {}) {
   const s = env.DB.sqlite;
   s.prepare(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES (?, ?, ?, 'paid', ?)`)
     .run(`pp-${id}`, id, `cs-${id}`, NOW);
-  s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, quiet_start, quiet_end, timezone, consent_version, granted_at)
-             VALUES (?, ?, 'text', 'granted', '+15550002222', ?, ?, ?, '2026-12-08.1', '2026-07-01T00:00:00Z')`).run(`cc-${id}`, id, qs, qe, TZ);
+  s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, quiet_start, quiet_end, timezone, consent_version, consent_text, granted_at)
+             VALUES (?, ?, 'text', 'granted', '+15550002222', ?, ?, ?, '2026-12-08.1', 'ok to text', '2026-07-01T00:00:00Z')`).run(`cc-${id}`, id, qs, qe, TZ);
 }
 function word(env, userId, key, { channel = 'push', scheduledFor = DUE } = {}) {
   const s = env.DB.sqlite;
@@ -222,8 +222,8 @@ suite('FBQ-06: a held check-in does not occupy the batch', () => {
     const { user_id: userId } = await g.json();
     const s = env.DB.sqlite;
     s.prepare(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp', ?, 'cs', 'paid', ?)`).run(userId, NOW);
-    s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, quiet_start, quiet_end, timezone, consent_version, granted_at)
-               VALUES ('cc', ?, 'text', 'granted', '+15550002222', 10, 13, ?, '2026-12-08.1', '2026-07-01T00:00:00Z')`).run(userId, TZ);
+    s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, quiet_start, quiet_end, timezone, consent_version, consent_text, granted_at)
+               VALUES ('cc', ?, 'text', 'granted', '+15550002222', 10, 13, ?, '2026-12-08.1', 'ok to text', '2026-07-01T00:00:00Z')`).run(userId, TZ);
     s.prepare(`UPDATE users SET phone = '+15550002222', phone_verified_at = datetime('now') WHERE id = ?`).run(userId);
     const id = word(env, userId, 't', { channel: 'text' });
     await runDueCheckins(env, { now: NOW });
