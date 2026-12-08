@@ -32,30 +32,48 @@ async function realPushKeys() {
   return { env: { VAPID_PUBLIC_KEY: bytesToB64url(pubRaw), VAPID_PRIVATE_KEY: bytesToB64url(b64ToBytes(jwk.d)), JWT_SECRET: 's'.repeat(40) }, sub: { p256dh: bytesToB64url(new Uint8Array(await crypto.subtle.exportKey('raw', ua.publicKey))), auth: bytesToB64url(crypto.getRandomValues(new Uint8Array(16))) } };
 }
 
-function scanUnclosedTripleQuote(text, activeDelim = null) {
-  let mode = activeDelim; // null | '"""' | "'''" | '"' | "'"
-  for (let i = 0; i < text.length; i++) {
-    if (mode === '"""') {
-      if (text[i] === '\\') { i++; continue; }
-      if (text.startsWith('"""', i)) { mode = null; i += 2; }
-    } else if (mode === "'''") {
-      if (text.startsWith("'''", i)) { mode = null; i += 2; }
-    } else if (mode === '"') {
-      if (text[i] === '\\') { i++; continue; }
-      if (text[i] === '"') mode = null;
-    } else if (mode === "'") {
-      if (text[i] === "'") mode = null;
-    } else if (text.startsWith('"""', i)) {
-      mode = '"""'; i += 2;
-    } else if (text.startsWith("'''", i)) {
-      mode = "'''"; i += 2;
-    } else if (text[i] === '"') {
-      mode = '"';
-    } else if (text[i] === "'") {
-      mode = "'";
-    } else if (text[i] === '#') {
-      break;
+function stepTomlQuoteMode(text, i, mode) {
+  const ch = text[i];
+  if (mode === '"""') {
+    if (ch === '\\') return { mode, nextIndex: Math.min(text.length - 1, i + 1) };
+    if (ch === '"') {
+      let run = 1;
+      while (i + run < text.length && text[i + run] === '"') run++;
+      if (run >= 3) return { mode: null, nextIndex: i + Math.min(run, 5) - 1 };
+      return { mode, nextIndex: i + run - 1 };
     }
+    return { mode, nextIndex: i };
+  }
+  if (mode === "'''") {
+    if (ch === "'") {
+      let run = 1;
+      while (i + run < text.length && text[i + run] === "'") run++;
+      if (run >= 3) return { mode: null, nextIndex: i + Math.min(run, 5) - 1 };
+      return { mode, nextIndex: i + run - 1 };
+    }
+    return { mode, nextIndex: i };
+  }
+  if (mode === '"') {
+    if (ch === '\\') return { mode, nextIndex: Math.min(text.length - 1, i + 1) };
+    return { mode: ch === '"' ? null : mode, nextIndex: i };
+  }
+  if (mode === "'") {
+    return { mode: ch === "'" ? null : mode, nextIndex: i };
+  }
+  if (text.startsWith('"""', i)) return { mode: '"""', nextIndex: i + 2 };
+  if (text.startsWith("'''", i)) return { mode: "'''", nextIndex: i + 2 };
+  if (ch === '"') return { mode: '"', nextIndex: i };
+  if (ch === "'") return { mode: "'", nextIndex: i };
+  return { mode: null, nextIndex: i };
+}
+
+function scanUnclosedTripleQuote(text, activeDelim = null) {
+  let mode = activeDelim;
+  for (let i = 0; i < text.length; i++) {
+    if (!mode && text[i] === '#') break;
+    const step = stepTomlQuoteMode(text, i, mode);
+    mode = step.mode;
+    i = step.nextIndex;
   }
   return mode === '"""' || mode === "'''" ? mode : null;
 }
@@ -109,28 +127,10 @@ function decodeTomlBasicString(inner) {
 function stripTomlComment(rawLine) {
   let mode = null;
   for (let i = 0; i < rawLine.length; i++) {
-    const ch = rawLine[i];
-    if (mode === '"""') {
-      if (ch === '\\') { i++; continue; }
-      if (rawLine.startsWith('"""', i)) { mode = null; i += 2; }
-    } else if (mode === "'''") {
-      if (rawLine.startsWith("'''", i)) { mode = null; i += 2; }
-    } else if (mode === '"') {
-      if (ch === '\\') { i++; continue; }
-      if (ch === '"') mode = null;
-    } else if (mode === "'") {
-      if (ch === "'") mode = null;
-    } else if (rawLine.startsWith('"""', i)) {
-      mode = '"""'; i += 2;
-    } else if (rawLine.startsWith("'''", i)) {
-      mode = "'''"; i += 2;
-    } else if (ch === '"') {
-      mode = '"';
-    } else if (ch === "'") {
-      mode = "'";
-    } else if (ch === '#') {
-      return rawLine.slice(0, i);
-    }
+    if (!mode && rawLine[i] === '#') return rawLine.slice(0, i);
+    const step = stepTomlQuoteMode(rawLine, i, mode);
+    mode = step.mode;
+    i = step.nextIndex;
   }
   return rawLine;
 }
@@ -155,32 +155,25 @@ function decodeTomlToken(tok) {
 function splitInlineAssignments(body) {
   const parts = [];
   let cur = '';
-  let inDouble = false;
-  let inSingle = false;
+  let mode = null;
   let depth = 0;
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
-    if (inDouble) {
-      cur += ch;
-      if (ch === '\\' && i + 1 < body.length) cur += body[++i];
-      else if (ch === '"') inDouble = false;
-    } else if (inSingle) {
-      cur += ch;
-      if (ch === "'") inSingle = false;
-    } else if (ch === '"') {
-      inDouble = true; cur += ch;
-    } else if (ch === "'") {
-      inSingle = true; cur += ch;
-    } else if (ch === '{' || ch === '[') {
-      depth++; cur += ch;
-    } else if (ch === '}' || ch === ']') {
-      depth--; cur += ch;
-    } else if (ch === ',' && depth === 0) {
+    if (!mode && (ch === '{' || ch === '[')) {
+      depth++; cur += ch; continue;
+    }
+    if (!mode && (ch === '}' || ch === ']')) {
+      depth--; cur += ch; continue;
+    }
+    if (!mode && ch === ',' && depth === 0) {
       if (cur.trim()) parts.push(cur.trim());
       cur = '';
-    } else {
-      cur += ch;
+      continue;
     }
+    const step = stepTomlQuoteMode(body, i, mode);
+    cur += body.slice(i, step.nextIndex + 1);
+    mode = step.mode;
+    i = step.nextIndex;
   }
   if (cur.trim()) parts.push(cur.trim());
   return parts;
@@ -216,24 +209,16 @@ function splitTomlDottedKey(rawKey) {
 }
 
 function parseAssignmentPair(expr) {
-  let inDouble = false;
-  let inSingle = false;
+  let mode = null;
   for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (inDouble) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === '"') inDouble = false;
-    } else if (inSingle) {
-      if (ch === "'") inSingle = false;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '=') {
+    if (!mode && expr[i] === '=') {
       const keyPath = splitTomlDottedKey(expr.slice(0, i).trim());
       if (!keyPath.length) return null;
       return { keyPath, rhs: expr.slice(i + 1).trim() };
     }
+    const step = stepTomlQuoteMode(expr, i, mode);
+    mode = step.mode;
+    i = step.nextIndex;
   }
   return null;
 }
@@ -314,6 +299,11 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     expect(isProductionOnlySmsToml("[env.production]\nvars = { SMS_OUTBOUND_ENABLED = \"1\" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = '''1'''")).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = """1"""')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = """\n\\u0031"""')).toBe(false);
+    // TOML v1.0 4-5 closing quote runs followed by comments containing quotes must not swallow subsequent assignments
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nNOTE = """ends with quote"""" # """"\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nNOTE = """two quotes""""" # """""\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nNOTE = """\nline 1\nends with quote"""" # """"\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml("[env.production]\nvars = { SMS_OUTBOUND_ENABLED = \"1\" }\n[env.development.vars]\nNOTE = '''ends with apos'''' # ''''\nSMS_OUTBOUND_ENABLED = \"1\"")).toBe(false);
     // Rejects top-level SMS_OUTBOUND_ENABLED = "1" placed directly under [env.production] outside vars
     expect(isProductionOnlySmsToml('[env.production]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
@@ -1207,8 +1197,9 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const s = await runDueCheckins({ DB: schedTzRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
     expect(telnyxCalls(spy)).toHaveLength(0);
     expect(s).toMatchObject({ sent: 0, deferred: 1 });
+    // 2026-07-07T08:00:00.000Z is 08:00 UTC and 17:00 JST — the first instant daytime in both recipientTz and scheduledTz.
     expect(db.sqlite.prepare(`SELECT status, next_attempt_at FROM commitment_checkins WHERE id = 'ci_sched_tz_race'`).get()).toEqual({
-      status: 'pending', next_attempt_at: '2026-07-06T23:00:00.000Z',
+      status: 'pending', next_attempt_at: '2026-07-07T08:00:00.000Z',
     });
   });
 
@@ -1404,5 +1395,235 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const uRow = db.sqlite.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = 'u1'`).get();
     expect(uRow.phone).toBe('+15557650001');
     expect(uRow.phone_verified_at).toBeTruthy();
+  });
+
+  it('P1: claims escalation row atomically BEFORE calling Telnyx so post-send D1 errors or overlapping ticks never send duplicate follow-up SMS', async () => {
+    // (a) Telnyx fetch succeeds (200 OK) and subsequent D1 write throws -> escalated_at is already persisted so next tick sends ZERO duplicate SMS
+    seedCm(db, { id: 'ci_esc_claim_1', ch: 'push', status: 'sent', start: '2026-07-06T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+    let sentOccurred = false;
+    const failPostSendDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (sentOccurred && /UPDATE commitment_checkins/i.test(sql)) {
+          return {
+            bind() {
+              return {
+                async run() { throw new Error('post_send_d1_write_boom'); },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spy1 = vi.fn(async () => {
+      sentOccurred = true;
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spy1);
+    const envFailPost = { DB: failPostSendDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+    await runEscalations(envFailPost, { now: DAYTIME });
+    expect(telnyxCalls(spy1)).toHaveLength(1);
+    expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_esc_claim_1'`).get().escalated_at).toBe(DAYTIME);
+
+    // Next cron tick against clean DB sends ZERO duplicate follow-up SMS!
+    const spyNext = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyNext);
+    const sNext = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:01:00.000Z' });
+    expect(telnyxCalls(spyNext)).toHaveLength(0);
+    expect(sNext.escalated).toBe(0);
+
+    // (b) Two overlapping runEscalations ticks racing on the same eligible check-in row send at most ONE escalation SMS
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_esc_overlap', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+    let releaseScanBarrier;
+    const scanBarrier = new Promise((resolve) => { releaseScanBarrier = resolve; });
+    let scanHits = 0;
+    const overlappingDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM commitment_checkins c[\s\S]*escalated_at IS NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const res = await bound.all();
+                  scanHits++;
+                  if (scanHits >= 2) releaseScanBarrier();
+                  await scanBarrier; // Both ticks finish scanning unlatched row before either claims/sends!
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyRace = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyRace);
+    const envOverlap = { DB: overlappingDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+    const [rA, rB] = await Promise.all([
+      runEscalations(envOverlap, { now: DAYTIME }),
+      runEscalations(envOverlap, { now: DAYTIME }),
+    ]);
+    expect(telnyxCalls(spyRace)).toHaveLength(1);
+    expect(rA.escalated + rB.escalated).toBe(1);
+  });
+
+  it('P1: evaluates per-timezone night intent independently so 07:00 UTC (16:00 Tokyo) recovering at 21:00 UTC (06:00 Tokyo) and >12h next-night drift are deferred', async () => {
+    // Case A (exact finding): scheduled at 07:00 UTC (scheduledTz='UTC'), recipient consent timezone='Asia/Tokyo' (16:00 JST daytime at scheduledAt, no quiet hours);
+    // cron recovers at 21:00 UTC (06:00 JST next morning) -> MUST defer with ZERO Telnyx calls!
+    db.sqlite.exec(`UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL, timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+    seedCm(db, { id: 'ci_tokyo_morning_late', start: '2026-07-06T07:00:00.000Z', sched: '2026-07-06T07:00:00.000Z' });
+    const spyA = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyA);
+    const sA = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T21:00:00.000Z' });
+    expect(telnyxCalls(spyA)).toHaveLength(0);
+    expect(sA).toMatchObject({ sent: 0, deferred: 1 });
+
+    // Case B (converse at pre-claim gate): scheduled at 16:00 UTC (daytime in scheduledTz='UTC') while recipient consent is Asia/Tokyo (01:00 JST night), running at 16:01 UTC -> deferred with ZERO Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_converse_tokyo_night', 'cm1', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'pending');`);
+    const spyB = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyB);
+    const sB = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:01:00.000Z' });
+    expect(telnyxCalls(spyB)).toHaveLength(0);
+    expect(sB).toMatchObject({ sent: 0, deferred: 1 });
+
+    // Case C (>12h drift into a DIFFERENT night in same timezone): scheduled for 06:30 UTC (night 1), stalled 20h until 02:30 UTC the next morning (night 2) -> deferred with ZERO Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_stalled_20h_next_night', 'cm1', 'u1', '2026-07-06T06:30:00.000Z', 'text', 'pending');`);
+    const spyC = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyC);
+    const sC = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-07T02:30:00.000Z' });
+    expect(telnyxCalls(spyC)).toHaveLength(0);
+    expect(sC).toMatchObject({ sent: 0, deferred: 1 });
+
+    // Case D (post-meter deliverText re-check): consent timezone starts as 'America/New_York' (17:00 EDT daytime at 21:00 UTC) and mutates to 'Asia/Tokyo' (06:00 JST) during reserveSmsSegments on a 07:00 UTC commitment -> deferred with ZERO Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL, timezone = 'America/New_York' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_post_meter_tokyo_night', 'cm1', 'u1', '2026-07-06T07:00:00.000Z', 'text', 'pending');`);
+    const postMeterTzDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          db.sqlite.exec(`UPDATE contact_consent SET timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+        }
+        return res;
+      },
+    };
+    const spyD = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyD);
+    const sD = await runDueCheckins({ DB: postMeterTzDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T21:00:00.000Z' });
+    expect(telnyxCalls(spyD)).toHaveLength(0);
+    expect(sD).toMatchObject({ sent: 0, deferred: 1 });
+  });
+
+  it('P2: stale-sender inbound LATER (both awaiting_time and repend branches) mutates neither A nor B check-in rows and sends ZERO replies', async () => {
+    const postInbound = makeInboundPoster();
+    seedCm(db, { id: 'ci_later_race', status: 'sent', start: '2026-07-06T15:00:00.000Z', sched: '2026-07-06T15:00:00.000Z', delivered: '2026-07-06T15:00:00.000Z' });
+    // Also seed a second user u2 owning phone B in a separate check, and test u1 switching from A to B right before the UPDATE!
+    db.sqlite.exec(`INSERT INTO users (id, email, password_hash) VALUES ('u2', 'u2@example.com', 'x');
+      INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES ('cm_u2', 'u2', 'u2 word', '2026-07-06T15:00:00.000Z', 'text', 'UTC', 'active');
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES ('ci_u2', 'cm_u2', 'u2', '2026-07-06T15:00:00.000Z', 'text', 'sent', '2026-07-06T15:00:00.000Z');`);
+
+    const makeSwitchAfterOpenDb = () => {
+      let switched = false;
+      return {
+        didSwitch: () => switched,
+        db: {
+          prepare(sql) {
+            const stmt = db.prepare(sql);
+            if (/FROM commitment_checkins c[\s\S]*JOIN commitments m/i.test(sql)) {
+              return {
+                bind(...args) {
+                  const bound = stmt.bind(...args);
+                  return {
+                    ...bound,
+                    async first() {
+                      const res = await bound.first();
+                      if (!switched) {
+                        switched = true;
+                        db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+                          UPDATE contact_consent SET status = 'granted', phone = '+15557650002', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+                      }
+                      return res;
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          },
+          batch: (stmts) => db.batch(stmts),
+        },
+      };
+    };
+
+    // Branch 1: Bare "LATER" (exercises awaiting_time UPDATE guard!)
+    const sw1 = makeSwitchAfterOpenDb();
+    const spy1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy1);
+    const rLater = await postInbound({ DB: sw1.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stale_later_1', 'LATER', '+15557650001');
+    expect(rLater.status).toBe(200);
+    expect(sw1.didSwitch()).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE id = 'ci_later_race'`).get()).toEqual({
+      status: 'sent', scheduled_for: '2026-07-06T15:00:00.000Z',
+    });
+    expect(db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE id = 'ci_u2'`).get()).toEqual({
+      status: 'sent', scheduled_for: '2026-07-06T15:00:00.000Z',
+    });
+    expect(telnyxCalls(spy1)).toHaveLength(0);
+
+    // Branch 2: Direct reschedule "LATER" with concrete time / "tomorrow 9am" (exercises rependCheckin UPDATE guard!)
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+    const sw2 = makeSwitchAfterOpenDb();
+    const spy2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy2);
+    const rRepend = await postInbound({ DB: sw2.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stale_later_2', 'tomorrow 9am', '+15557650001');
+    expect(rRepend.status).toBe(200);
+    expect(sw2.didSwitch()).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE id = 'ci_later_race'`).get()).toEqual({
+      status: 'sent', scheduled_for: '2026-07-06T15:00:00.000Z',
+    });
+    expect(telnyxCalls(spy2)).toHaveLength(0);
+
+    // Branch 3: Time reply while row is in 'awaiting_time' (exercises awaiting_time -> rependCheckin UPDATE guard!)
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      UPDATE commitment_checkins SET status = 'awaiting_time' WHERE id = 'ci_later_race';`);
+    const sw3 = makeSwitchAfterOpenDb();
+    const spy3 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy3);
+    const rAwaitRepend = await postInbound({ DB: sw3.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stale_later_3', 'tomorrow 9am', '+15557650001');
+    expect(rAwaitRepend.status).toBe(200);
+    expect(sw3.didSwitch()).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE id = 'ci_later_race'`).get()).toEqual({
+      status: 'awaiting_time', scheduled_for: '2026-07-06T15:00:00.000Z',
+    });
+    expect(telnyxCalls(spy3)).toHaveLength(0);
   });
 });

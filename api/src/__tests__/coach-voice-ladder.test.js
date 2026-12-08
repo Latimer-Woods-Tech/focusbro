@@ -104,7 +104,7 @@ function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach 
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;
         },
-        async run() { return { success: true }; },
+        async run() { return { success: true, meta: { changes: 1 } }; },
       };
       return stmt;
     },

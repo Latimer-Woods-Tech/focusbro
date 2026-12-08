@@ -551,12 +551,15 @@ async function deliverText(env, row, message, opts = {}) {
     || (row && typeof row._initialGuardTz === 'string' && row._initialGuardTz.trim())
     || 'UTC';
   const recipientTz = (fresh.consent_timezone && String(fresh.consent_timezone).trim()) || scheduledTz;
-  const wasScheduledDaytime = Boolean(row && row.scheduled_for && withinUnscheduledDaytime(row.scheduled_for, scheduledTz));
-  if ((opts && opts.isEscalation) || wasScheduledDaytime) {
-    if (!withinUnscheduledDaytime(finalNowISO, recipientTz)) {
-      const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, recipientTz));
-      return { status: 'deferred', detail: 'quiet_hours', until };
-    }
+  const nightOpts = {
+    scheduledISO: row && row.scheduled_for,
+    scheduledTz,
+    recipientTz,
+    isEscalation: Boolean(opts && opts.isEscalation),
+  };
+  if (isBlockedByNightGuard(finalNowISO, nightOpts)) {
+    const until = nextInstantWhere(finalNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
+    return { status: 'deferred', detail: 'quiet_hours', until };
   }
   if (isWithinQuietHours(finalNowISO, recipientTz, fresh.quiet_start, fresh.quiet_end)) {
     const until = nextInstantWhere(finalNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, fresh.quiet_start, fresh.quiet_end));
@@ -750,13 +753,16 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
       row = { ...row, _initialGuardTz: guardTz };
       const schedTz = (row.timezone && String(row.timezone).trim()) || guardTz;
-      const schedHour = localHour(row.scheduled_for, schedTz);
-      const schedWasDaytime =
-        schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
-      if (schedWasDaytime && !withinUnscheduledDaytime(now, guardTz)) {
+      const nightOpts = {
+        scheduledISO: row.scheduled_for,
+        scheduledTz: schedTz,
+        recipientTz: guardTz,
+        isEscalation: false,
+      };
+      if (isBlockedByNightGuard(now, nightOpts)) {
         summary.deferred++;
         page.held++;
-        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
+        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => !isBlockedByNightGuard(iso, nightOpts)));
         continue;
       }
     }
@@ -1029,46 +1035,18 @@ export async function runEscalations(rawEnv, opts = {}) {
     summary.scanned++;
 
     let outcome = null;
+    let claimedBeforeSend = false;
     if (row.ceiling === 'none') {
-      // CEILING (the wedge): the person set their ladder to "just the nudge" — it
-      // is never allowed to climb to a text for them. Latch so it's never
-      // rescanned. A chosen ceiling is not a failure — it counts as skipped.
       outcome = { status: 'skipped', detail: 'ceiling_none' };
     } else if (!Number(row.is_pro)) {
-      // PRO (2026-10-01): the text follow-up is a FocusBro Pro feature. A free
-      // person's EFFECTIVE ceiling is the push nudge alone, whatever they stored
-      // (their 'text' choice is kept and starts working the moment Pro is on).
-      // Latched like a chosen ceiling — a skip, never a failure. Checked BEFORE
-      // the consent gate so a free person's phone is never even looked up.
       outcome = { status: 'skipped', detail: 'not_pro' };
     } else {
-      // NIGHT GUARD (R-291) — the escalation is UNSCHEDULED, MORE intrusive
-      // outreach: a second knock on a moment the person did NOT pick for this
-      // instant (unlike the scheduled check-in at their chosen local_time). So,
-      // exactly like the return nudge, it must be held out of the middle of the
-      // night BY CONSTRUCTION. The TCPA quiet-hours gate below cannot be the only
-      // night guard: it is opt-in, and a text-consented user who never set a
-      // window has quiet_start === quiet_end → NO quiet hours — so a recovered
-      // escalation-cron outage (the #74 crons-death class this file keeps citing)
-      // could otherwise fire a 3am "still waiting on you" knock, the exact
-      // trust-breaking intrusion the LAW forbids. Read the phone's jurisdiction
-      // (the consent-row timezone — the SAME clock the quiet-hours gate uses) so
-      // the structural and legal night guards can never disagree on "night"; fall
-      // back to the commitment zone, then UTC. Outside the daytime window → defer
-      // WITHOUT latching (escalated_at stays NULL) → eligible for a later daytime
-      // tick, exactly like a quiet-hours defer and like the return nudge.
       const guardTz = await nightGuardTimezone(env, row.user_id, row.commitment_timezone);
       if (!withinUnscheduledDaytime(now, guardTz)) {
-        // FBQ-07c: hold until daytime opens, so a night of deferred rows never fills the batch.
         await holdEscalation(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
         summary.deferred++; continue;
       }
 
-      // CONSENT BY CONSTRUCTION: the escalation is a text, so it passes the same
-      // TCPA gate as a text check-in. No granted consent → this user simply has
-      // no escalation ladder (latch the row so it's never rescanned). Inside
-      // quiet hours → leave untouched; a later tick escalates once the window
-      // passes. The ladder never wakes anyone up.
       let gate;
       try {
         gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now });
@@ -1080,17 +1058,24 @@ export async function runEscalations(rawEnv, opts = {}) {
       if (gate.skip) {
         outcome = { status: 'skipped', detail: gate.skip };
       } else {
+        // Claim the row atomically BEFORE any outbound Telnyx send so overlapping ticks
+        // or a post-send D1 write failure can NEVER emit a duplicate follow-up SMS.
+        let claim = null;
         try {
-          // Speak in the coach's voice if this client has one — the escalation is
-          // the same conversation's second knock, so it must not switch voices
-          // mid-ladder. Self-directed clients are unchanged (own persona).
+          claim = await env.DB.prepare(
+            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+          ).bind(now, row.checkin_id).run();
+        } catch (err) {
+          console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
+          summary.failed++;
+          continue;
+        }
+        if (!changed(claim)) continue;
+        claimedBeforeSend = true;
+
+        try {
           const distress = isDistressSignalingWord(row.title);
           const persona = distress ? 'ally' : await checkinVoice(env, row.user_id, row.persona);
-          // Seed on the per-occurrence check-in id so a recurring commitment that
-          // goes quiet each day rotates its escalation wording across days (never
-          // the same wallpaper knock twice running), while this occurrence always
-          // reads identically. Falls back to the commitment id if a check-in id is
-          // somehow absent — mirrors deliverCheckin's nudge seeding.
           const escPrefix = buildSmsCheckinPrefix({ opener: '', title: row.title, persona, seed: row.checkin_id ?? row.commitment_id, isEscalation: true });
           const escSuffix = smsReplyStopHint(escPrefix, checkinReplyHint(persona, { title: row.title }));
           outcome = await deliverText(env, row, escPrefix, {
@@ -1104,25 +1089,40 @@ export async function runEscalations(rawEnv, opts = {}) {
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
         }
+        // Roll back escalated_at ONLY when deliverText deferred cleanly before any outbound HTTP attempt.
+        // On sent or any transport/uncertain failure, keep escalated_at latched fail-closed.
         if (outcome && outcome.status === 'deferred') {
-          await holdEscalation(env, row.checkin_id, outcome.until);
+          try {
+            await env.DB.prepare(
+              `UPDATE commitment_checkins SET escalated_at = NULL, escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?`
+            ).bind(outcome.until || null, row.checkin_id, now).run();
+          } catch (err) {
+            console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
+          }
           summary.deferred++;
           continue;
         }
       }
     }
 
-    // One-shot latch, whatever happened: an escalation is offered exactly once.
-    // FBQ-11b: `escalated_at` only says "never re-escalate"; whether a text
-    // actually went out is `escalation_sent_at`, written in the SAME statement and
-    // only on a successful send. The inbound reply match requires it, so a skipped
-    // or failed escalation can never be answered by a stray "yes".
-    try {
-      await env.DB.prepare(
-        `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ?`
-      ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
-    } catch (err) {
-      console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
+    if (claimedBeforeSend) {
+      if (outcome.status === 'sent') {
+        try {
+          await env.DB.prepare(
+            `UPDATE commitment_checkins SET escalation_sent_at = ? WHERE id = ? AND escalated_at = ?`
+          ).bind(now, row.checkin_id, now).run();
+        } catch (err) {
+          console.error('[checkins-cron] escalation sent marker failed:', safeErrorCategory(err));
+        }
+      }
+    } else {
+      try {
+        await env.DB.prepare(
+          `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+        ).bind(now, null, row.checkin_id).run();
+      } catch (err) {
+        console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
+      }
     }
 
     if (outcome.status === 'sent') {
@@ -1351,6 +1351,51 @@ export function withinReturnDaytime(nowISO, timezone) {
  * two guards can never drift apart.
  */
 export const withinUnscheduledDaytime = withinReturnDaytime;
+
+function nightAnchorKey(iso, tz) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const zone = (typeof tz === 'string' && tz.trim()) ? tz.trim() : 'UTC';
+  const h = localHour(iso, zone);
+  if (h === null || (h >= RETURN_NUDGE_DAY_START && h < RETURN_NUDGE_DAY_END)) return null;
+  const anchorDate = new Date(h < RETURN_NUDGE_DAY_START ? ms - 12 * 3600 * 1000 : ms);
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(anchorDate);
+  } catch {
+    return anchorDate.toISOString().slice(0, 10);
+  }
+}
+
+function isSameNightWindow(scheduledISO, nowISO, tz) {
+  const schedMs = Date.parse(scheduledISO);
+  const nowMs = Date.parse(nowISO);
+  if (Number.isNaN(schedMs) || Number.isNaN(nowMs)) return false;
+  const delta = nowMs - schedMs;
+  if (delta < -60 * 1000 || delta > 12 * 3600 * 1000) return false;
+  const a = nightAnchorKey(scheduledISO, tz);
+  const b = nightAnchorKey(nowISO, tz);
+  return Boolean(a && b && a === b);
+}
+
+function isBlockedInZoneNight(nowISO, scheduledISO, tz, isEscalation) {
+  const zone = (typeof tz === 'string' && tz.trim()) ? tz.trim() : 'UTC';
+  if (withinUnscheduledDaytime(nowISO, zone)) return false;
+  if (isEscalation || !scheduledISO) return true;
+  return !(!withinUnscheduledDaytime(scheduledISO, zone) && isSameNightWindow(scheduledISO, nowISO, zone));
+}
+
+function isBlockedByNightGuard(nowISO, { scheduledISO = null, scheduledTz = 'UTC', recipientTz = 'UTC', isEscalation = false } = {}) {
+  const rTz = (typeof recipientTz === 'string' && recipientTz.trim()) ? recipientTz.trim() : 'UTC';
+  const sTz = (typeof scheduledTz === 'string' && scheduledTz.trim()) ? scheduledTz.trim() : rTz;
+  if (isBlockedInZoneNight(nowISO, scheduledISO, rTz, isEscalation)) return true;
+  if (!isEscalation && rTz !== sTz && isBlockedInZoneNight(nowISO, scheduledISO, sTz, false)) return true;
+  if (!withinUnscheduledDaytime(nowISO, rTz)) {
+    if (isEscalation || !scheduledISO || withinUnscheduledDaytime(scheduledISO, sTz)) return true;
+  }
+  return false;
+}
 
 /**
  * The timezone whose civil clock every night guard reads — the SAME clock the

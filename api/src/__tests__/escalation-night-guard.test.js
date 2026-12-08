@@ -73,7 +73,7 @@ function makeDB(row) {
           // resolveCoachCheckin → none (self-directed).
           return null;
         },
-        async run() { runs.push({ sql, params: this._params }); return { success: true }; },
+        async run() { runs.push({ sql, params: this._params }); return { success: true, meta: { changes: 1 } }; },
       };
       return stmt;
     },
