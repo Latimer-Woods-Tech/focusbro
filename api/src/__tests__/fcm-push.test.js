@@ -164,7 +164,8 @@ describe('0021_mobile_push_tokens migration & schema version', () => {
     expect(sql).toMatch(/^-- ROLLBACK:/m);
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS mobile_push_tokens');
     expect(sql).toContain('idx_mobile_push_tokens_user_id');
-    expect(sql).toContain('idx_mobile_push_tokens_session_hash');
+    expect(sql).toContain('session_id TEXT NOT NULL');
+    expect(sql).toContain('idx_mobile_push_tokens_session_id');
   });
 });
 
@@ -258,7 +259,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     vi.restoreAllMocks();
   });
 
-  it('POST /api/push/device registers Android & iOS tokens bound to sessions.token_hash, caps per-user devices at 3, survives /auth/refresh, and never echoes raw token', async () => {
+  it('POST /api/push/device registers Android & iOS tokens bound to immutable sessions.id, caps per-user devices at 3, survives /auth/refresh without touching mobile_push_tokens, and never echoes raw token', async () => {
     expect(MAX_MOBILE_DEVICES_PER_USER).toBe(3);
     const env = makeEnv();
     const { cookie, userId } = await createGuestSession(env);
@@ -289,38 +290,39 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(r2.status).toBe(200);
 
     const sessionRow = env.DB.sqlite
-      .prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
+      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
       .get(userId);
     const rows = env.DB.sqlite
-      .prepare('SELECT user_id, token, platform, session_hash FROM mobile_push_tokens ORDER BY id ASC')
+      .prepare('SELECT user_id, token, platform, session_id FROM mobile_push_tokens ORDER BY id ASC')
       .all();
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({
       user_id: userId,
       token: androidToken,
       platform: 'android',
-      session_hash: sessionRow.token_hash,
+      session_id: sessionRow.id,
     });
     expect(rows[1]).toMatchObject({
       user_id: userId,
       token: iosToken,
       platform: 'ios',
-      session_hash: sessionRow.token_hash,
+      session_id: sessionRow.id,
     });
 
-    // Rotating the session credential via POST /auth/refresh rotates mobile_push_tokens.session_hash in lockstep
+    // Rotating the session credential via POST /auth/refresh leaves immutable session_id intact without touching mobile_push_tokens
     const refreshRes = await worker.fetch(makeReq('POST', '/auth/refresh', { cookie }), env, CTX);
     expect(refreshRes.status).toBe(200);
     const rotatedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
     const rotatedSession = env.DB.sqlite
-      .prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
+      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
       .get(userId);
+    expect(rotatedSession.id).toBe(sessionRow.id);
     expect(rotatedSession.token_hash).not.toBe(sessionRow.token_hash);
-    const afterRefreshHashes = env.DB.sqlite
-      .prepare('SELECT DISTINCT session_hash FROM mobile_push_tokens WHERE user_id = ?')
+    const afterRefreshSessionIds = env.DB.sqlite
+      .prepare('SELECT DISTINCT session_id FROM mobile_push_tokens WHERE user_id = ?')
       .all(userId)
-      .map((r) => r.session_hash);
-    expect(afterRefreshHashes).toEqual([rotatedSession.token_hash]);
+      .map((r) => r.session_id);
+    expect(afterRefreshSessionIds).toEqual([sessionRow.id]);
 
     // Cap per-user tokens at 3 devices
     for (let i = 0; i < 4; i += 1) {
@@ -809,18 +811,19 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
         .run(`ps-b-${i}`, user.userId, `https://fcm.googleapis.com/fcm/send/sub-${i}`, wp.sub.p256dh, wp.sub.auth);
 
       const sessHash = `${String(i).repeat(64)}`;
+      const sessId = `sess-b-${i}`;
       env.DB.sqlite
         .prepare(
           `INSERT INTO sessions (id, user_id, token, token_hash, is_active, expires_at)
            VALUES (?, ?, '', ?, 1, datetime('now', '+10 days'))`
         )
-        .run(`sess-b-${i}`, user.userId, sessHash);
+        .run(sessId, user.userId, sessHash);
       env.DB.sqlite
         .prepare(
-          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash)
+          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_id)
            VALUES (?, ?, 'android', ?)`
         )
-        .run(user.userId, `fcm_budget_token_${String(i).padStart(20, '0')}`, sessHash);
+        .run(user.userId, `fcm_budget_token_${String(i).padStart(20, '0')}`, sessId);
     }
 
     const now = '2026-12-08T18:00:00.000Z';
@@ -1036,38 +1039,24 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(summaryB.nudged).toBe(0);
   });
 
-  it('P1: /auth/refresh and /auth/exchange never strand the user when mobile_push_tokens UPDATE throws, and un-rotated rows receive zero FCM pushes', async () => {
-    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-refresh-safe');
+  it('P1: immutable session_id binding keeps push tokens active across /auth/refresh and /auth/exchange with zero mobile_push_tokens mutations and survives concurrent refresh during cold-reopen DELETE /api/push/device', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-immutable-sid');
     const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    // 1. /auth/refresh under BEFORE UPDATE trigger failure on mobile_push_tokens
+    // 1. Install BEFORE UPDATE trigger on mobile_push_tokens to prove /auth/refresh and /auth/exchange perform ZERO mobile_push_tokens updates!
     const guest = await createGuestSession(env);
     expect(
       (await worker.fetch(
         makeReq('POST', '/api/push/device', {
           cookie: guest.cookie,
-          body: { platform: 'android', token: 'fcm_refresh_trigger_tok_11111111111111' },
+          body: { platform: 'android', token: 'fcm_refresh_immutable_sid_111111111111' },
         }),
         env,
         CTX
       )).status
     ).toBe(200);
 
-    env.DB.sqlite.exec(
-      "CREATE TRIGGER fail_mpt_upd BEFORE UPDATE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'mpt_upd_locked'); END;"
-    );
-
-    const refreshRes = await worker.fetch(makeReq('POST', '/auth/refresh', { cookie: guest.cookie }), env, CTX);
-    expect(refreshRes.status).toBe(200);
-    const refreshedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
-    expect(refreshedCookie).toContain('__Host-focusbro_session=');
-    // New cookie opens authenticated /auth/session (user is NOT stranded)
-    const checkRefreshSess = await worker.fetch(makeReq('GET', '/auth/session', { cookie: refreshedCookie }), env, CTX);
-    expect(checkRefreshSess.status).toBe(200);
-
-    // 2. /auth/exchange under BEFORE UPDATE trigger failure on mobile_push_tokens
-    const userEx = await registerEmailUser(env, 'exchange-safe@example.com');
+    const userEx = await registerEmailUser(env, 'exchange-immutable@example.com');
     const legacySid = 'legacy-exchange-sid-1';
     const legacyBearer = await generateToken(userEx.userId, env.JWT_SECRET, legacySid);
     await createSessionRecord(env, legacySid, userEx.userId, legacyBearer);
@@ -1075,27 +1064,30 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       (await worker.fetch(
         makeReq('POST', '/api/push/device', {
           bearer: legacyBearer,
-          body: { platform: 'ios', token: 'fcm_exchange_trigger_tok_2222222222222' },
+          body: { platform: 'ios', token: 'fcm_exchange_immutable_sid_22222222222' },
         }),
         env,
         CTX
       )).status
     ).toBe(200);
 
-    const exchangeRes = await worker.fetch(
-      makeReq('POST', '/auth/exchange', { bearer: legacyBearer }),
-      env,
-      CTX
+    env.DB.sqlite.exec(
+      "CREATE TRIGGER forbid_mpt_upd BEFORE UPDATE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'mpt_must_not_update'); END;"
     );
+
+    const refreshRes = await worker.fetch(makeReq('POST', '/auth/refresh', { cookie: guest.cookie }), env, CTX);
+    expect(refreshRes.status).toBe(200);
+    const refreshedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
+    expect((await worker.fetch(makeReq('GET', '/auth/session', { cookie: refreshedCookie }), env, CTX)).status).toBe(200);
+
+    const exchangeRes = await worker.fetch(makeReq('POST', '/auth/exchange', { bearer: legacyBearer }), env, CTX);
     expect(exchangeRes.status).toBe(200);
     const exchangedCookie = (exchangeRes.headers.get('Set-Cookie') || '').split(';')[0];
-    expect(exchangedCookie).toContain('__Host-focusbro_session=');
-    const checkExSess = await worker.fetch(makeReq('GET', '/auth/session', { cookie: exchangedCookie }), env, CTX);
-    expect(checkExSess.status).toBe(200);
+    expect((await worker.fetch(makeReq('GET', '/auth/session', { cookie: exchangedCookie }), env, CTX)).status).toBe(200);
 
-    env.DB.sqlite.exec('DROP TRIGGER fail_mpt_upd;');
+    env.DB.sqlite.exec('DROP TRIGGER forbid_mpt_upd;');
 
-    // Both un-rotated mobile_push_tokens rows hold stale session_hash values that no longer match sessions.token_hash -> zero FCM sends
+    // Both session_id-bound tokens remain active and receive FCM pushes under their rotated credentials!
     const now = '2026-12-08T20:00:00.000Z';
     for (const [idx, uid] of [[1, guest.userId], [2, userEx.userId]]) {
       env.DB.sqlite
@@ -1103,21 +1095,79 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
           `INSERT INTO commitments (id, user_id, title, start_at, status)
            VALUES (?, ?, 'read chapter', '2026-12-08T19:50:00.000Z', 'active')`
         )
-        .run(`c-unrot-${idx}`, uid);
+        .run(`c-imm-${idx}`, uid);
       env.DB.sqlite
         .prepare(
           `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
            VALUES (?, ?, ?, '2026-12-08T19:55:00.000Z', 'push', 'pending')`
         )
-        .run(`ck-unrot-${idx}`, `c-unrot-${idx}`, uid);
+        .run(`ck-imm-${idx}`, `c-imm-${idx}`, uid);
     }
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      throw new Error('Stale un-rotated session_hash must never receive FCM pushes');
+    let deliveredTokens = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.imm', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/messages:send')) {
+        deliveredTokens.push(JSON.parse(String(init.body)).message.token);
+        return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
     });
     const cronSummary = await runDueCheckins(env, { now });
-    expect(cronSummary.skipped).toBe(2);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(cronSummary.sent).toBe(2);
+    expect(deliveredTokens.sort()).toEqual([
+      'fcm_exchange_immutable_sid_22222222222',
+      'fcm_refresh_immutable_sid_111111111111',
+    ]);
+    vi.restoreAllMocks();
+
+    // 2. Concurrent /auth/refresh rotating sessions.token_hash AFTER cold-reopen DELETE /api/push/device ({}) authenticates
+    // STILL deletes the device row because sessions.id is immutable!
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    let rotatedMidDelete = false;
+    const racingDeleteEnv = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare(sql) {
+          const stmt = origPrepare(sql);
+          if (!rotatedMidDelete && sql.includes('DELETE FROM mobile_push_tokens')) {
+            rotatedMidDelete = true;
+            const origBind = stmt.bind.bind(stmt);
+            stmt.bind = (...args) => {
+              const bound = origBind(...args);
+              const origRun = bound.run.bind(bound);
+              bound.run = async () => {
+                // Concurrent /auth/refresh rotates sessions.token_hash right before DELETE SQL executes!
+                const midRef = await worker.fetch(
+                  makeReq('POST', '/auth/refresh', { cookie: refreshedCookie }),
+                  env,
+                  CTX
+                );
+                expect(midRef.status).toBe(200);
+                return origRun();
+              };
+              return bound;
+            };
+          }
+          return stmt;
+        },
+      },
+    };
+
+    const coldDeleteRes = await worker.fetch(
+      makeReq('DELETE', '/api/push/device', { cookie: refreshedCookie, body: {} }),
+      racingDeleteEnv,
+      CTX
+    );
+    expect(coldDeleteRes.status).toBe(200);
+    expect(rotatedMidDelete).toBe(true);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(guest.userId).n
+    ).toBe(0);
   });
 
   it('P2: ROW_MARGIN = 24 keeps worst-case 5x410 Web Push + cold OAuth + 3x404 FCM row strictly inside budget.limit', async () => {
@@ -1142,18 +1192,19 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     }
     for (let i = 0; i < 3; i += 1) {
       const sh = `${String(i + 1).repeat(64)}`;
+      const sid = `sess-wm-${i}`;
       env.DB.sqlite
         .prepare(
           `INSERT INTO sessions (id, user_id, token, token_hash, is_active, expires_at)
            VALUES (?, ?, '', ?, 1, datetime('now', '+10 days'))`
         )
-        .run(`sess-wm-${i}`, user.userId, sh);
+        .run(sid, user.userId, sh);
       env.DB.sqlite
         .prepare(
-          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash)
+          `INSERT INTO mobile_push_tokens (user_id, token, platform, session_id)
            VALUES (?, ?, 'android', ?)`
         )
-        .run(user.userId, `fcm_wm_token_${String(i).padStart(25, '0')}`, sh);
+        .run(user.userId, `fcm_wm_token_${String(i).padStart(25, '0')}`, sid);
     }
 
     env.DB.sqlite
@@ -1806,5 +1857,47 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(logoutRes2.status).toBe(200);
     expect(logoutRes2.headers.get('Set-Cookie')).toMatch(/__Host-focusbro_session=;.*Max-Age=0/);
     expect(errSpy).toHaveBeenCalledWith('[push] logout token purge failed:', 'Error');
+  });
+
+  it('P2: rolls back the 4th device INSERT atomically when the trim DELETE fails inside env.DB.batch', async () => {
+    const env = makeEnv();
+    const { cookie, userId } = await createGuestSession(env);
+
+    for (let i = 0; i < 3; i += 1) {
+      const res = await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie,
+          body: { platform: 'android', token: `fcm_batch_rollback_tok_${String(i).padStart(20, '0')}` },
+        }),
+        env,
+        CTX
+      );
+      expect(res.status).toBe(200);
+    }
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userId).n
+    ).toBe(3);
+
+    env.DB.sqlite.exec(
+      "CREATE TRIGGER abort_mpt_trim BEFORE DELETE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'trim_aborted'); END;"
+    );
+
+    const fourthRes = await worker.fetch(
+      makeReq('POST', '/api/push/device', {
+        cookie,
+        body: { platform: 'ios', token: 'fcm_batch_rollback_4th_token_99999999999999' },
+      }),
+      env,
+      CTX
+    );
+    expect(fourthRes.status).toBe(500);
+
+    // 4th INSERT rolled back atomically with the failed trim DELETE inside DB.batch -> still 3 rows!
+    const remaining = env.DB.sqlite
+      .prepare('SELECT token FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
+      .all(userId)
+      .map((r) => r.token);
+    expect(remaining).toHaveLength(3);
+    expect(remaining).not.toContain('fcm_batch_rollback_4th_token_99999999999999');
   });
 });

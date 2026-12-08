@@ -61,11 +61,11 @@ export async function runRetentionPurge(env, { batch = PURGE_BATCH } = {}) {
     out.mobile_push_tokens = await del(
       `DELETE FROM mobile_push_tokens WHERE id IN (
          SELECT m.id FROM mobile_push_tokens m
-          WHERE m.session_hash IS NULL
+          WHERE m.session_id IS NULL
              OR NOT EXISTS (
                   SELECT 1 FROM sessions s
                    WHERE s.user_id = m.user_id
-                     AND s.token_hash = m.session_hash
+                     AND s.id = m.session_id
                      AND s.is_active = 1
                      AND s.revoked_at IS NULL
                      AND (s.expires_at IS NULL OR s.expires_at >= datetime('now', ?1))

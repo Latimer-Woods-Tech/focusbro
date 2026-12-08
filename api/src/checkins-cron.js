@@ -390,7 +390,7 @@ async function queryMobilePushTokens(env, userId, nowISO) {
          FROM mobile_push_tokens m
          INNER JOIN sessions s
            ON s.user_id = m.user_id
-          AND s.token_hash = m.session_hash
+          AND s.id = m.session_id
         WHERE m.user_id = ?
           AND s.is_active = 1
           AND s.revoked_at IS NULL
@@ -413,7 +413,7 @@ async function hasMobilePushToken(env, userId, nowISO) {
          FROM mobile_push_tokens m
          INNER JOIN sessions s
            ON s.user_id = m.user_id
-          AND s.token_hash = m.session_hash
+          AND s.id = m.session_id
         WHERE m.user_id = ?
           AND s.is_active = 1
           AND s.revoked_at IS NULL
