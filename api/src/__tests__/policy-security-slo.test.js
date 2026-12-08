@@ -197,7 +197,7 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     const waited = [];
     const ctx = { waitUntil: (p) => waited.push(p) };
     const dsn = 'https://pubKey123@o42.ingest.sentry.io/98765';
-    const err = new Error('SMS failed for bob@example.com at +14155550199 bare10 4155550188 bare11 14155550166 paren (415) 555-0100 ukIntl +44 20 7946 0958 ukDom 07911 654321 with Bearer my_secret_token');
+    const err = new Error('SMS failed for bob@example.com at +14155550199 bare10 4155550188 bare11 14155550166 usHyphen 1555-123-4567 usParen1 1(555)987-6543 paren (415) 555-0100 ukIntl +44 20 7946 0958 ukDom 07911 654321 with Bearer my_secret_token');
     const req = new Request('https://focusbro.net/api/commitments/cm_secret_42/edit?token=secret&title=take+meds', {
       method: 'POST',
       body: JSON.stringify({ title: 'take my private meds at 8am' }),
@@ -213,6 +213,10 @@ describe('FB-MR-05 — docs/SLO.md and minimal PII-scrubbed Sentry error reporti
     expect(payloads[0].body).not.toContain('+14155550199');
     expect(payloads[0].body).not.toContain('4155550188');
     expect(payloads[0].body).not.toContain('14155550166');
+    expect(payloads[0].body).not.toContain('1555-123-4567');
+    expect(payloads[0].body).not.toContain('123-4567');
+    expect(payloads[0].body).not.toContain('1(555)987-6543');
+    expect(payloads[0].body).not.toContain('987-6543');
     expect(payloads[0].body).not.toContain('(415) 555-0100');
     expect(payloads[0].body).not.toContain('555-0100');
     expect(payloads[0].body).not.toContain('+44 20 7946 0958');
