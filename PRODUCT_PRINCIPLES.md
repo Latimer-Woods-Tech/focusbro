@@ -3,39 +3,34 @@ Product Principles for FocusBro
 
 Purpose
 -------
-FocusBro helps people build short, consistent habits for focus and wellbeing. These principles guide product, design, and engineering decisions so that features remain aligned with user needs and long-term maintainability.
+FocusBro (`focusbro.net`) is a promise-first commitment and check-in accountability companion, supported by lightweight focus and recovery aids. This document records the product, copy, privacy, and reliability invariants enforced in the FocusBro codebase.
 
-Core Principles
----------------
+The Design Law (`api/src/design-law.js`)
+----------------------------------------
+FocusBro enforces one canonical copy lexicon across consumer and coach surfaces via `scanDesignLaw()` and `assertDesignLawClean()` in `api/src/design-law.js`:
 
-- User-first clarity: Build for real user goals — reduced friction, clear outcomes, and predictable feedback. Prioritize features that produce measurable user benefit in minutes, not months.
-- Lightweight & reliable: Prefer small, fast experiences that work everywhere, even on flaky networks or low-power devices. Fail gracefully and surface actionable messages.
-- Privacy-by-default: Collect the minimum data needed. Provide local-first defaults and clear, explicit opt-ins for syncing or analytics.
-- Accessibility and inclusivity: Design and ship features that work for as many people as possible. Prioritize semantic HTML, keyboard navigation, ARIA where needed, and good color contrast.
-- Observability & safe defaults: Log actionable errors, surface health metrics, and avoid silent failures. Defaults should be safe for users and production-ready.
-- Iterative simplicity: Ship small, testable increments. Prefer composition over heavy abstractions; keep APIs and UX simple and predictable.
-- Resilience & recoverability: Auto-retry non-destructive network operations, provide clear undo or recovery paths, and avoid data loss.
-- Developer empathy: Code should be readable, well-tested, and documented. Prefer explicitness over cleverness and avoid silent catches or hidden side-effects.
-- Performance matters: Optimize for perceived performance (first paint, interactive time) before adding visual complexity.
-- Maintainable compatibility: Support progressive enhancement — modern features when available, robust fallbacks when not.
+- **Warm ally voice:** FocusBro copy speaks as a steady ally glad the person showed up, rather than an authority tallying misses. Copy violations fail automated unit tests in `api/src/__tests__/`.
+- **Zero clinical or treatment claims:** Consumer and coach copy excludes diagnostic, treatment, cure, therapy, or medication claims (`TREATMENT_CLAIM_PATTERNS`).
+- **Zero `"AI"` branding:** User-facing surfaces exclude standalone `"AI"` marketing terms (`AI_BRANDING`).
+- **Consumer ADHD boundary:** Bare `"ADHD"` is excluded from consumer app surfaces (`ADHD_WORD`) so daily check-ins avoid clinical labeling; `"ADHD"` appears only on research-grounded SEO/guide pages and coach-pitch surfaces (`allowAdhd: true`).
+- **Tokenized text contrast:** Resting typography uses explicit AA/AAA color tokens rather than `opacity` dimming (`findDimmedTextRules()`).
 
-Engineering Practices
---------------------
+No-Shame / Anti-Shame Rule
+--------------------------
+FocusBro structures accountability around personal agency rather than guilt:
 
-- Observable errors: Never swallow exceptions silently. Log contextual info and either handle or bubble errors so they can be monitored.
-- Defensive parsing: Handle multiple response shapes from external systems (`response?.results || response || []`).
-- Avoid unbounded loops: Add safe iteration limits and fail-safe break conditions.
-- Use environment-appropriate APIs: Cloudflare Worker bindings use the `env` parameter rather than `process.env`.
-- Automated tests + CI: Every change touching core logic must include unit tests; CI must run tests before deployment.
+- **Guilt-free skip, reschedule, pause, and opt-out:** Check-in flows provide friction-free "not yet" and "later" rescheduling, snoozing, commitment pausing, and notification or SMS opt-out (`STOP` or `/me/` controls) without punitive messaging.
+- **No streak-shaming or zero-reset counters:** Kept words accumulate as an only-climbing total. Quiet stretches do not render `"0 in a row"`, `"broken streak"`, `"back to zero"`, `"missed"`, `"falling behind"`, or `"no-show"` (`SHAME_PATTERNS`), and coach views summarize momentum without miss tallies.
+- **No dark-pattern lockouts:** Focus tools and the native Android/iOS Morning Ritual Lock (Mechanism A) release immediately when routine steps finish and retain explicit disable and emergency-exit paths. Website-only `$9.99` one-time FocusBro Pro is excluded from native app purchase surfaces.
+- **Calm crisis support on distress words:** When a commitment title matches acute hopelessness or self-harm phrasing (`isDistressSignalingWord` in `api/src/accountability.js`), the commitment saves normally with calm neutral confirmation and 988 Suicide & Crisis Lifeline details (`distressSupportCopy`), lock-screen notifications use neutral text without echoing the phrase, and console/analytics pipelines omit the raw text.
 
-Decision Guidance
------------------
+System & Engineering Invariants
+-------------------------------
 
-- If a feature increases complexity, require a clear success metric and a rollback plan.
-- For privacy-impacting changes, require a short privacy summary in the PR description.
-- For performance-impacting changes, include before/after metrics in PR.
-
-How to use this doc
--------------------
-
-Product managers, designers, and engineers should reference these principles when drafting specs, reviewing PRs, and making tradeoffs during planning sessions.
+- **User-first clarity:** Core flows emphasize low friction, clear next actions, and immediate state feedback.
+- **Privacy-by-default & processor parity:** Signed-out tool data stays in browser `localStorage`, and `api/src/privacy.js`, `public/privacy.html`, and the in-app `#privacyContent` modal stay synchronized with the processors active in runtime code (Cloudflare, Stripe, Telnyx when SMS is enabled, Resend for account email, Google Fonts, and PII-scrubbed Sentry when configured).
+- **Accessibility:** Surfaces provide semantic landmarks, keyboard operability, viewport-consistent accessible names (WCAG 2.5.3), ARIA status regions, and dark/light theme contrast tested in `api/src/__tests__/`.
+- **Lightweight delivery:** Web views render without heavy client frameworks, using progressive enhancement and resilient network error handling.
+- **Observability & safe defaults:** `/health` exposes schema parity and delivery-cron telemetry, Sentry error envelopes pass through PII redaction, `.github/scripts/prod-smoke.mjs` probes live GET endpoints and auth boundaries, and unapproved outbound channels remain gated off (`SMS_OUTBOUND_ENABLED="0"`).
+- **Environment isolation:** Non-production scopes in `wrangler.toml` use zeroed placeholder resource IDs while production D1 operations target `[env.production]` (`--env production`).
+- **Automated verification:** Copy surfaces, privacy disclosures, route boundaries, and operational probes are backed by unit and proof-of-rejection tests under `api/src/__tests__/` and `.github/scripts/prod-smoke.test.mjs`.

@@ -534,6 +534,7 @@ export function renderProPage(state = {}) {
 <meta name="robots" content="noindex, nofollow" />
 <title>FocusBro Pro</title>
 <meta name="description" content="FocusBro Pro — text follow-ups, the full weekly report, and saved mixes." />
+<link rel="canonical" href="https://focusbro.net/pro/" />
 ${pageShellStyle({ maxWidth: 640 })}
 <style>.pro-list{padding-left:18px;margin:6px 0}.pro-list li{margin:8px 0}.pro-price{font-size:18px;font-weight:600;color:var(--text);margin:0 0 6px}</style>
 </head>

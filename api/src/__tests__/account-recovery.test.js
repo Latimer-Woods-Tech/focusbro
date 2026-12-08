@@ -78,38 +78,49 @@ describe('account recovery foundation', () => {
     expect(statements[1].values[3]).not.toBe(token);
   });
 
-  it('sends through SendGrid without putting the token in a query string', async () => {
-    const fetchImpl = vi.fn(async () => new Response(null, { status: 202 }));
+  it('sends through Resend without putting the token in a query string', async () => {
+    const fetchImpl = vi.fn(async () => new Response(
+      JSON.stringify({ id: 'email-reset-1' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ));
     const result = await sendPasswordResetEmail({
-      SENDGRID_API_KEY: 'secret',
-      AUTH_EMAIL_FROM: 'help@focusbro.net',
+      RESEND_API_KEY: 'resend-secret',
+      AUTH_EMAIL_FROM: 'support@latwoodtech.com',
       API_ORIGIN: 'https://focusbro.net/',
     }, 'person@example.com', 'one-time-token', fetchImpl);
 
-    expect(result).toEqual({ delivered: true, provider: 'sendgrid' });
+    expect(result).toEqual({ delivered: true, provider: 'resend' });
     expect(fetchImpl).toHaveBeenCalledWith(
-      'https://api.sendgrid.com/v3/mail/send',
+      'https://api.resend.com/emails',
       expect.objectContaining({
         method: 'POST',
-        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+        headers: expect.objectContaining({
+          Authorization: 'Bearer resend-secret',
+          'User-Agent': 'FocusBro-Worker/1.0',
+        }),
       }),
     );
     const payload = JSON.parse(fetchImpl.mock.calls[0][1].body);
-    expect(payload.content[0].value).toContain('/reset-password#token=one-time-token');
-    expect(payload.content[0].value).not.toContain('?token=');
+    expect(payload.from).toBe('FocusBro <support@latwoodtech.com>');
+    expect(payload.to).toEqual(['person@example.com']);
+    expect(payload.text).toContain('/reset-password#token=one-time-token');
+    expect(payload.text).not.toContain('?token=');
   });
 
   it('sends verification links in fragments and invalidates undelivered links', async () => {
-    const fetchImpl = vi.fn(async () => new Response(null, { status: 202 }));
+    const fetchImpl = vi.fn(async () => new Response(
+      JSON.stringify({ id: 'email-verify-1' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ));
     const sent = await sendEmailVerificationEmail({
-      SENDGRID_API_KEY: 'secret',
-      AUTH_EMAIL_FROM: 'help@focusbro.net',
+      RESEND_API_KEY: 'resend-secret',
+      AUTH_EMAIL_FROM: 'support@latwoodtech.com',
       API_ORIGIN: 'https://focusbro.net',
     }, 'person@example.com', 'verification-token', fetchImpl);
     const payload = JSON.parse(fetchImpl.mock.calls[0][1].body);
 
-    expect(sent).toEqual({ delivered: true, provider: 'sendgrid' });
-    expect(payload.content[0].value).toContain('/verify-email#token=verification-token');
+    expect(sent).toEqual({ delivered: true, provider: 'resend' });
+    expect(payload.text).toContain('/verify-email#token=verification-token');
 
     const statements = [];
     const env = {
@@ -127,30 +138,20 @@ describe('account recovery foundation', () => {
     expect(statements.some((statement) => statement.sql.includes('consumed_at'))).toBe(true);
   });
 
-  it('uses the existing Resend credential when SendGrid is not configured', async () => {
+  it('preserves pre-formatted AUTH_EMAIL_FROM display names with Resend', async () => {
     const fetchImpl = vi.fn(async () => new Response(
       JSON.stringify({ id: 'email-1' }),
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     ));
     const result = await sendPasswordResetEmail({
       RESEND_API_KEY: 'resend-secret',
-      AUTH_EMAIL_FROM: 'support@latwoodtech.com',
+      AUTH_EMAIL_FROM: 'FocusBro Support <support@latwoodtech.com>',
       API_ORIGIN: 'https://focusbro.net',
     }, 'person@example.com', 'one-time-token', fetchImpl);
 
     expect(result).toEqual({ delivered: true, provider: 'resend' });
-    expect(fetchImpl).toHaveBeenCalledWith(
-      'https://api.resend.com/emails',
-      expect.objectContaining({
-        method: 'POST',
-        headers: expect.objectContaining({
-          Authorization: 'Bearer resend-secret',
-          'User-Agent': 'FocusBro-Worker/1.0',
-        }),
-      }),
-    );
     const payload = JSON.parse(fetchImpl.mock.calls[0][1].body);
-    expect(payload.from).toBe('FocusBro <support@latwoodtech.com>');
+    expect(payload.from).toBe('FocusBro Support <support@latwoodtech.com>');
     expect(payload.to).toEqual(['person@example.com']);
     expect(payload.text).toContain('/reset-password#token=one-time-token');
   });

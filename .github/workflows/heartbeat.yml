@@ -1,18 +1,22 @@
 name: FocusBro delivery heartbeat
 
-# External observer for the accountability delivery cron. The crontab->crons bug
-# (#74) let scheduled() run dead for ~5 weeks with nothing watching. This probe
-# runs OFF-platform (GitHub, not the Worker) so it can catch a total Worker/cron
-# death a self-check never could, and fails loudly (default failure email) on
-# EITHER SLO signal: the loop going stale (liveness), OR the loop ticking while
-# every send fails (delivery_degraded — correctness). scheduled() stamps
-# cron:last_tick + a delivery fail-streak in KV each pass; /health reports both;
-# this asserts them. A degraded signal nobody watches would repeat #74's flaw.
+# External observer for the accountability delivery cron AND Layer A public
+# production surfaces (#74, #465). Runs OFF-platform (GitHub Actions, not the
+# Worker) so it catches a total Worker/cron death, stale schema migration,
+# broken public HTML/canonical tags, stripped CSP/HSTS/nosniff/XFO security
+# headers, or a broken 401 auth boundary on protected API routes — strictly via
+# unauthenticated GET requests (zero production writes).
 
 on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      expect_sha:
+        description: 'Optional expected /health build_sha (fails if live deploy differs)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -21,23 +25,18 @@ jobs:
   heartbeat:
     runs-on: ubuntu-latest
     steps:
-      - name: Probe /health and assert the delivery cron is alive
-        run: |
-          cat > check.mjs <<'EOF'
-          const url = 'https://focusbro.net/health';
-          const res = await fetch(url).catch((e) => { console.error('health fetch failed:', e.message); process.exit(1); });
-          if (res.status !== 200) { console.error(`::error::/health returned HTTP ${res.status}`); process.exit(1); }
-          const body = await res.json().catch(() => null);
-          console.log('health:', JSON.stringify(body));
-          if (!body || !body.cron) { console.error('::error::/health has no cron block — deploy stale?'); process.exit(1); }
-          if (body.cron.stale) {
-            console.error(`::error::FocusBro delivery cron is STALE — last_tick=${body.cron.last_tick} age_s=${body.cron.age_seconds} (threshold ${body.cron.threshold_seconds}s)`);
-            process.exit(1);
-          }
-          if (body.cron.delivery_degraded) {
-            console.error(`::error::FocusBro delivery cron is DEGRADED — ${body.cron.fail_streak} consecutive failing ticks (threshold ${body.cron.degraded_streak_threshold}); the loop ticks but sends are failing. last_summary=${JSON.stringify(body.cron.last_summary)}`);
-            process.exit(1);
-          }
-          console.log(`delivery cron healthy — last tick ${body.cron.age_seconds}s ago, fail_streak ${body.cron.fail_streak ?? 0}`);
-          EOF
-          node check.mjs
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - name: Verify Layer A smoke unit and Law 1 rejection tests
+        run: node --test .github/scripts/prod-smoke.test.mjs
+
+      - name: Run Layer A GET-only production smoke and cron heartbeat probe
+        env:
+          EXPECT_BUILD_SHA: ${{ inputs.expect_sha || '' }}
+          PROD_SMOKE_OFF: ${{ vars.PROD_SMOKE_OFF || '' }}
+        run: node .github/scripts/prod-smoke.mjs --url https://focusbro.net
