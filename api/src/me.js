@@ -2479,7 +2479,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     };
     return (ANONYMOUS ? startGuest() : Promise.resolve(null))
       .then(function () {
-        var saved = [], savedIds = [], lastBody = null, firstErr = null;
+        var saved = [], unsaved = [], lastBody = null, firstErr = null;
         var chain = Promise.resolve();
         for (var i = 0; i < entries.length; i++) {
           (function (entry) {
@@ -2494,31 +2494,43 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
                 attribution: ATTRIBUTION
               };
               return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload) })
-                .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+                .then(function (r) {
+                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b }; });
+                })
                 .then(function (stepRes) {
-                  if (stepRes.ok) { saved.push(entry.title); savedIds.push(entry.id); lastBody = stepRes.b; }
-                  else if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
+                  if (stepRes.ok) {
+                    saved.push(entry.title);
+                    lastBody = stepRes.b;
+                  } else {
+                    unsaved.push(entry.title);
+                    if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
+                  }
+                })
+                .catch(function (err) {
+                  unsaved.push(entry.title);
+                  if (!firstErr) { firstErr = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; }
                 });
             });
           })(entries[i]);
         }
         return chain.then(function () {
           return {
-            allOk: saved.length === entries.length && !firstErr,
+            allOk: unsaved.length === 0 && saved.length === entries.length && !firstErr,
             anySaved: saved.length > 0,
             saved: saved,
-            savedIds: savedIds,
+            unsaved: unsaved,
             b: lastBody || {},
             error: firstErr
           };
         });
       })
       .then(function (res) {
-        for (var s = 0; s < res.savedIds.length; s++) {
-          var savedNode = el(res.savedIds[s]);
-          if (savedNode) savedNode.value = '';
-        }
+        var slotIds = ['title', 'title2', 'title3'];
         if (res.anySaved) {
+          for (var s = 0; s < slotIds.length; s++) {
+            var slotNode = el(slotIds[s]);
+            if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';
+          }
           loadStreak(); loadList(); loadKept(); loadConsent();
           if (payload.channel === 'push') ensurePush();
         }
@@ -2527,6 +2539,10 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
           e.textContent = res.error || 'Could not save that.';
           show(e);
           return;
+        }
+        for (var c = 0; c < slotIds.length; c++) {
+          var clearNode = el(slotIds[c]);
+          if (clearNode) clearNode.value = '';
         }
         notifyMorningRoutineTicked(res.saved, true);
         var m = el('commitMsg'); m.textContent = res.b.message || 'Got it — I’ll check in.'; show(m);

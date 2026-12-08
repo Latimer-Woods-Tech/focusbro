@@ -548,6 +548,11 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
         fetches.push({ url, body: JSON.parse(init.body) });
         const stepSpec = Array.isArray(responses) ? responses[callIdx] : null;
         callIdx += 1;
+        if (stepSpec && stepSpec.reject) {
+          return Promise.reject(
+            stepSpec.reject instanceof Error ? stepSpec.reject : new Error(String(stepSpec.reject)),
+          );
+        }
         const ok = stepSpec ? Boolean(stepSpec.ok) : httpOk;
         const body = stepSpec && stepSpec.body
           ? stepSpec.body
@@ -558,6 +563,14 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
           json: () => Promise.resolve(body),
         });
       });
+
+      const submitForm = () => {
+        // Enforce browser native HTML5 `required` constraint on #title + #startAt!
+        if (!dom.title.value.trim() || !dom.startAt.value.trim()) {
+          return Promise.reject(new Error('Native HTML5 required validation blocked form submit'));
+        }
+        return invoke();
+      };
 
       const invoke = () => {
         const run = new Function(
@@ -583,7 +596,7 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
           () => {},
         );
       };
-      return { promise: invoke(), invoke, sent, fetches, dom, setResponses: (next) => { responses = next; callIdx = 0; } };
+      return { promise: invoke(), invoke, submitForm, sent, fetches, dom, setResponses: (next) => { responses = next; callIdx = 0; } };
     }
 
     // 1. Single commitment save -> 1 POST + 1 dateless { op: 'ticked' }
@@ -620,9 +633,10 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(desktop.fetches).toHaveLength(1);
     expect(desktop.sent).toEqual([]);
 
-    // 6. Partial multi-slot failure (item A returns 201, item B returns 500):
-    // clears ONLY saved item A, preserves unsaved item B + startAt, shows commitErr,
-    // does NOT emit { op: 'ticked' } on partial failure, and retries ONLY B on resubmit.
+    // 6. Partial multi-slot HTTP 500 (item A returns 201, item B returns 500):
+    // compacts unsaved item B upward into #title (satisfying browser HTML5 `required` on #title!),
+    // clears #title2, preserves #startAt, shows commitErr, does NOT emit { op: 'ticked' },
+    // and submits ONLY B through native HTML5 form submission on retry.
     const partial = harness({
       titles: ['Drink water', 'Open tax folder', ''],
       responses: [
@@ -632,22 +646,50 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     });
     await partial.promise;
     expect(partial.fetches.map((f) => f.body.title)).toEqual(['Drink water', 'Open tax folder']);
-    expect(partial.dom.title.value).toBe(''); // saved slot A cleared
-    expect(partial.dom.title2.value).toBe('Open tax folder'); // unsaved slot B preserved!
+    expect(partial.dom.title.value).toBe('Open tax folder'); // compacted into required #title!
+    expect(partial.dom.title2.value).toBe(''); // cleared after compaction
     expect(partial.dom.startAt.value).toBe('in 30 min'); // whenText preserved for retry!
     expect(partial.dom.commitErr.classList.contains('hidden')).toBe(false);
     expect(partial.dom.commitErr.textContent).toBe('Temporary D1 failure');
     expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(true);
     expect(partial.sent).toEqual([]);
 
-    // Retry submits ONLY unsaved slot B; on 201, clears B, shows commitMsg, and emits { op: 'ticked' }
+    // Retry via HTML5 required-checked form submission submits ONLY unsaved slot B; on 201, clears all & emits ticked
     partial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
-    await partial.invoke();
+    await partial.submitForm();
     expect(partial.fetches).toHaveLength(3);
     expect(partial.fetches[2].body.title).toBe('Open tax folder');
+    expect(partial.dom.title.value).toBe('');
     expect(partial.dom.title2.value).toBe('');
     expect(partial.dom.startAt.value).toBe('');
     expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(false);
     expect(partial.sent).toEqual([{ op: 'ticked' }]);
+
+    // 7. Partial multi-slot network rejection (item A returns 201, item B's fetch() rejects):
+    // still removes saved item A and compacts B into #title so retry never duplicates A!
+    const netPartial = harness({
+      titles: ['Take vitamins', 'Call accountant', ''],
+      responses: [
+        { ok: true, body: { message: 'Got it' } },
+        { reject: new TypeError('Failed to fetch') },
+      ],
+    });
+    await netPartial.promise;
+    expect(netPartial.fetches.map((f) => f.body.title)).toEqual(['Take vitamins', 'Call accountant']);
+    expect(netPartial.dom.title.value).toBe('Call accountant');
+    expect(netPartial.dom.title2.value).toBe('');
+    expect(netPartial.dom.commitErr.classList.contains('hidden')).toBe(false);
+    expect(netPartial.dom.commitErr.textContent).toBe('Failed to fetch');
+    expect(netPartial.sent).toEqual([]);
+
+    netPartial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
+    await netPartial.submitForm();
+    expect(netPartial.fetches.map((f) => f.body.title)).toEqual([
+      'Take vitamins',
+      'Call accountant',
+      'Call accountant',
+    ]);
+    expect(netPartial.dom.title.value).toBe('');
+    expect(netPartial.sent).toEqual([{ op: 'ticked' }]);
   });
 });
