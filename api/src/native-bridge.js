@@ -611,7 +611,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     return w.fetch('/api/commitments', { credentials: 'same-origin', cache: 'no-store', headers: headers })
       .then(function (r) {
         // Signed out: nothing of theirs should still buzz on this phone.
-        if (r.status === 401) { lastRegisteredToken = null; return cancelOurs().then(function () { return { cleared: true }; }); }
+        if (r.status === 401) { lastRegisteredToken = null; lsDel(PUSH_REG_KEY); return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
@@ -640,6 +640,14 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   // ── Cross-device FCM device token consumer (/api/push/device) ──────────────
   // mobile/package.json intentionally omits @capacitor/push-notifications and iOS
   // aps-environment in Phase 1 Mechanism A per docs/MOBILE_APP.md (zero permission creep).
+  var PUSH_REG_KEY = 'fb_push_reg', unregistering = null;
+  function lsDel(k) {
+    try {
+      if (w.localStorage && typeof w.localStorage.removeItem === 'function') w.localStorage.removeItem(k);
+      else if (w.localStorage && w.localStorage.s) delete w.localStorage.s[k];
+    } catch (e) {}
+  }
+  function getPushRegFlag() { return lsGet(PUSH_REG_KEY) === '1'; }
   function isMobilePushPlatform() { return platform === 'android' || platform === 'ios'; }
   function validPushToken(raw) {
     if (typeof raw !== 'string') return null;
@@ -662,7 +670,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
     return PN.checkPermissions().then(function (perm) {
       if (!perm || perm.receive !== 'granted') {
-        var hadRegistered = Boolean(lastRegisteredToken);
+        var hadRegistered = Boolean(lastRegisteredToken || getPushRegFlag());
         currentPushToken = null;
         if (hadRegistered) return unregisterPushDevice().then(function () { return { ok: false, skipped: 'permission' }; });
         return { ok: false, skipped: 'permission' };
@@ -672,8 +680,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         method: 'POST', credentials: 'same-origin', headers: pushHeaders(),
         body: JSON.stringify({ platform: platform, token: tok })
       }).then(function (r) {
-        if (r && r.status === 401) { lastRegisteredToken = null; return { ok: false, status: 401 }; }
-        if (r && r.ok) { lastRegisteredToken = tok; return { ok: true, platform: platform }; }
+        if (r && r.status === 401) { lastRegisteredToken = null; lsDel(PUSH_REG_KEY); return { ok: false, status: 401 }; }
+        if (r && r.ok) { lastRegisteredToken = tok; lsSet(PUSH_REG_KEY, '1'); return { ok: true, platform: platform }; }
         return { ok: false, status: r ? r.status : 0 };
       }, function () { return { ok: false, skipped: 'error' }; });
     }, function () {
@@ -682,32 +690,38 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     });
   }
   function unregisterPushDevice() {
+    if (unregistering) return unregistering;
     var tok = currentPushToken || lastRegisteredToken;
     currentPushToken = null;
     if (!isMobilePushPlatform() || !origFetch) {
       lastRegisteredToken = null;
+      lsDel(PUSH_REG_KEY);
       return Promise.resolve({ ok: false, skipped: 'unavailable' });
     }
-    return origFetch.call(w, '/api/push/device', {
+    unregistering = origFetch.call(w, '/api/push/device', {
       method: 'DELETE', credentials: 'same-origin', headers: pushHeaders(),
       body: JSON.stringify(tok ? { token: tok } : {})
     }).then(function (r) {
+      unregistering = null;
       if (r && (r.ok || r.status === 401)) {
         if (lastRegisteredToken === tok) lastRegisteredToken = null;
+        lsDel(PUSH_REG_KEY);
         return { ok: true };
       }
       if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
       return { ok: false, status: r ? r.status : 0 };
     }, function () {
+      unregistering = null;
       if (tok && !lastRegisteredToken) lastRegisteredToken = tok;
       return { ok: false };
     });
+    return unregistering;
   }
   function syncPushRegistration() {
     if (!PN || !isMobilePushPlatform() || typeof PN.checkPermissions !== 'function') return Promise.resolve();
     return PN.checkPermissions().then(function (perm) {
       if (!perm || perm.receive !== 'granted') {
-        if (currentPushToken || lastRegisteredToken) return unregisterPushDevice();
+        if (currentPushToken || lastRegisteredToken || getPushRegFlag()) return unregisterPushDevice();
         return;
       }
       if (currentPushToken && currentPushToken !== lastRegisteredToken) {
@@ -719,9 +733,10 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     }, function () {});
   }
   function clearDeviceState() {
-    if (currentPushToken || lastRegisteredToken) {
+    if (currentPushToken || lastRegisteredToken || getPushRegFlag()) {
       unregisterPushDevice();
     }
+    lsDel(PUSH_REG_KEY);
     return cancelOurs();
   }
   function onPushTokenEvent(ev) {
@@ -736,12 +751,9 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       PN.addListener('registration', function (ev) { var t = ev && (ev.value || ev.token); if (t) registerPushDevice(t); });
       PN.addListener('registrationError', function (e) { warn('push registration', e); });
     }
-    // Never request push permission automatically at startup (preserves Mechanism A zero-permission boot).
-    if (typeof PN.checkPermissions === 'function' && typeof PN.register === 'function') {
-      PN.checkPermissions().then(function (s) {
-        if (s && s.receive === 'granted') return PN.register();
-      }).catch(function () {});
-    }
+    // Never request push permission automatically at startup (preserves Mechanism A zero-permission boot);
+    // syncPushRegistration checks existing OS permission and unregisters on cold reopen if permission was revoked.
+    syncPushRegistration();
   }
 
   // Re-sync after the page changes a commitment (create / check in / snooze /
@@ -758,6 +770,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       if (method === 'POST' && /\\/auth\\/logout(?:-all)?(\\/|$|\\?)/.test(url)) {
         currentPushToken = null;
         lastRegisteredToken = null;
+        lsDel(PUSH_REG_KEY);
       }
       var p = origFetch.apply(w, args);
       if (method !== 'GET' && /\\/api\\/commitments(\\/|$|\\?)/.test(url)) {
