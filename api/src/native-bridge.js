@@ -654,18 +654,32 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     return h;
   }
   function registerPushDevice(rawToken) {
-    if (!isMobilePushPlatform() || !origFetch) return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    if (!isMobilePushPlatform() || !origFetch || !PN || typeof PN.checkPermissions !== 'function') {
+      currentPushToken = null;
+      return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    }
     var tok = validPushToken(rawToken);
     if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
-    currentPushToken = tok;
-    return origFetch.call(w, '/api/push/device', {
-      method: 'POST', credentials: 'same-origin', headers: pushHeaders(),
-      body: JSON.stringify({ platform: platform, token: tok })
-    }).then(function (r) {
-      if (r && r.status === 401) { lastRegisteredToken = null; return { ok: false, status: 401 }; }
-      if (r && r.ok) { lastRegisteredToken = tok; return { ok: true, platform: platform }; }
-      return { ok: false, status: r ? r.status : 0 };
-    }, function () { return { ok: false, skipped: 'error' }; });
+    return PN.checkPermissions().then(function (perm) {
+      if (!perm || perm.receive !== 'granted') {
+        var hadRegistered = Boolean(lastRegisteredToken);
+        currentPushToken = null;
+        if (hadRegistered) return unregisterPushDevice().then(function () { return { ok: false, skipped: 'permission' }; });
+        return { ok: false, skipped: 'permission' };
+      }
+      currentPushToken = tok;
+      return origFetch.call(w, '/api/push/device', {
+        method: 'POST', credentials: 'same-origin', headers: pushHeaders(),
+        body: JSON.stringify({ platform: platform, token: tok })
+      }).then(function (r) {
+        if (r && r.status === 401) { lastRegisteredToken = null; return { ok: false, status: 401 }; }
+        if (r && r.ok) { lastRegisteredToken = tok; return { ok: true, platform: platform }; }
+        return { ok: false, status: r ? r.status : 0 };
+      }, function () { return { ok: false, skipped: 'error' }; });
+    }, function () {
+      currentPushToken = null;
+      return { ok: false, skipped: 'permission-error' };
+    });
   }
   function unregisterPushDevice() {
     var tok = currentPushToken || lastRegisteredToken;

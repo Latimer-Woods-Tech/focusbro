@@ -19,7 +19,7 @@ const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const PROJECT_ID_RE = /^[a-zA-Z0-9-]+$/;
 const MAX_CACHE_ENTRIES = 8;
-const MAX_FCM_RESPONSE_BYTES = 64 * 1024;
+export const MAX_FCM_RESPONSE_BYTES = 64 * 1024;
 
 /** In-isolate OAuth2 token cache keyed by projectId:clientEmail. */
 const tokenCache = new Map();
@@ -157,16 +157,22 @@ async function readBoundedResponseJson(res) {
   return null;
 }
 
-async function fetchJsonWithTimeout(fetchFn, url, init, timeoutMs) {
+function cancelResponseBody(body) {
+  if (!body || typeof body.cancel !== 'function') return;
+  try {
+    const p = body.cancel();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+async function fetchJsonWithTimeout(fetchFn, url, init, timeoutMs, { skipBodyOnOk = false } = {}) {
   let timer;
   let activeBody = null;
   const ctl = new AbortController();
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => {
       ctl.abort();
-      if (activeBody && typeof activeBody.cancel === 'function') {
-        activeBody.cancel().catch(() => {});
-      }
+      cancelResponseBody(activeBody);
       resolve({ ok: false, status: 0, json: null, _netErr: 'fcm_timeout' });
     }, timeoutMs);
   });
@@ -174,6 +180,16 @@ async function fetchJsonWithTimeout(fetchFn, url, init, timeoutMs) {
     try {
       const res = await fetchFn(url, { ...init, signal: ctl.signal });
       activeBody = res && res.body;
+      if (skipBodyOnOk && res && res.ok) {
+        clearTimeout(timer);
+        cancelResponseBody(activeBody);
+        return {
+          ok: true,
+          status: res.status || 200,
+          json: null,
+          _netErr: undefined,
+        };
+      }
       const json = await readBoundedResponseJson(res);
       return {
         ok: Boolean(res && res.ok),
@@ -345,16 +361,16 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
         },
         body: JSON.stringify({ message }),
       },
-      timeoutMs
+      timeoutMs,
+      { skipBodyOnOk: true }
     );
 
     if (res.ok) {
-      const okJson = res.json;
       return {
         ok: true,
         status: res.status || 200,
         gone: false,
-        name: (okJson && okJson.name) || '',
+        unregistered: false,
       };
     }
 
@@ -380,6 +396,7 @@ export async function sendFcmPush(env, device, payload, opts = {}) {
       ok: false,
       status: 0,
       gone: false,
+      unregistered: false,
       error: (err && err.message) || 'fcm_send_error',
     };
   }
