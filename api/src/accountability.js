@@ -1382,16 +1382,22 @@ export function isDistressSignalingWord(title) {
   const clauses = title
     .toLowerCase()
     .replace(/[\u2018\u2019\u02bc`]/g, "'")
+    .replace(/,\s*(?=(?:who|that|which)\b)/g, ' ')
     .split(/[.!?;,\n\r\u2014\u2013]+/);
   for (const rawClause of clauses) {
     let norm = rawClause
       .replace(/[^a-z0-9']+/g, ' ')
       .trim();
     if (!norm) continue;
-    const hasFirstPerson = /\b(?:i|i'?m|i'?ve|i'?d|i'?ll|me|my|myself)\b/.test(norm);
-    if (!hasFirstPerson) {
-      norm = norm.replace(DISTRESS_STUDY_OBJECT_EXCLUSION, ' ');
-    }
+    norm = norm.replace(DISTRESS_STUDY_OBJECT_EXCLUSION, (match, offset, str) => {
+      const before = str.slice(0, offset);
+      const after = str.slice(offset + match.length);
+      if (/\bmy\s*$/.test(before)) return match;
+      if (/^\s*(?:i\s+(?:have|had|feel|felt|am|get|experience)|myself|about\s+me|for\s+me|is\s+about\s+me)\b/.test(after)) {
+        return match;
+      }
+      return ' ';
+    });
     norm = norm.replace(DISTRESS_THIRD_PARTY_EXCLUSION, (match, offset, str) => {
       const before = str.slice(0, offset);
       const after = str.slice(offset + match.length);
