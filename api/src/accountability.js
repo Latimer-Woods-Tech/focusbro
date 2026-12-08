@@ -249,20 +249,25 @@ const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
  * person still hears from the bro exactly once, at the time they asked for.
  * Never throws on the index. Returns 'moved' | 'merged' | 'none'.
  */
-export async function rependCheckin(env, { checkinId, userId, scheduledFor }) {
+export async function rependCheckin(env, { checkinId, userId, scheduledFor, requireVerifiedSmsPhone = null }) {
+  const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
+  const smsGuardSql = trimmedSmsPhone
+    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
+    : '';
+  const smsGuardBinds = trimmedSmsPhone ? [userId, trimmedSmsPhone, trimmedSmsPhone] : [];
   const moved = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'pending', scheduled_for = ?, attempts = 0, last_error = NULL, responded_at = NULL,
             next_attempt_at = NULL
-      WHERE id = ? AND user_id = ? AND NOT ${OPEN_TWIN_AT}`
-  ).bind(scheduledFor, checkinId, userId, scheduledFor).run();
+      WHERE id = ? AND user_id = ? AND NOT ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(scheduledFor, checkinId, userId, scheduledFor, ...smsGuardBinds).run();
   if (moved && moved.meta && moved.meta.changes > 0) return 'moved';
   const merged = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'skipped', last_error = 'duplicate_occurrence', lease_until = NULL,
             responded_at = datetime('now')
-      WHERE id = ? AND user_id = ? AND ${OPEN_TWIN_AT}`
-  ).bind(checkinId, userId, scheduledFor).run();
+      WHERE id = ? AND user_id = ? AND ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(checkinId, userId, scheduledFor, ...smsGuardBinds).run();
   return merged && merged.meta && merged.meta.changes > 0 ? 'merged' : 'none';
 }
 
@@ -3453,19 +3458,27 @@ export function accountabilityCopySurface() {
  * @param {object} p  { userId, checkin: {id, commitment_id}, commitment: {id, recurrence, timezone, local_time, channel, persona}, outcome, note, nowISO }
  * @returns {Promise<{ streak: object, isRecurring: boolean }>}
  */
-export async function applyCheckinOutcome(env, { userId, checkin, commitment, outcome, note = '', nowISO } = {}) {
+export async function applyCheckinOutcome(env, { userId, checkin, commitment, outcome, note = '', nowISO, requireVerifiedSmsPhone = null } = {}) {
   const now = nowISO || new Date().toISOString();
   const isRecurring = pickRecurrence(commitment.recurrence) !== 'none';
   const newCommitmentStatus = isRecurring ? 'active'
     : outcome === 'kept' ? 'kept'
     : outcome === 'missed' ? 'missed' : 'rescheduled';
+  const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
+  const smsGuardSql = trimmedSmsPhone
+    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
+    : '';
+  const smsGuardBinds = trimmedSmsPhone ? [userId, trimmedSmsPhone, trimmedSmsPhone] : [];
 
   // 1. stamp the specific check-in row
-  await env.DB.prepare(
+  const stamped = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = ?, responded_at = datetime('now'), note = ?
-      WHERE id = ? AND user_id = ?`
-  ).bind(outcome, String(note || '').slice(0, MAX_DETAILS), checkin.id, userId).run();
+      WHERE id = ? AND user_id = ?${smsGuardSql}`
+  ).bind(outcome, String(note || '').slice(0, MAX_DETAILS), checkin.id, userId, ...smsGuardBinds).run();
+  if (trimmedSmsPhone && !(stamped && stamped.meta && stamped.meta.changes > 0)) {
+    return { aborted: true, streak: await readStreak(env, userId), isRecurring };
+  }
 
   // 2. move the commitment
   await env.DB.prepare(

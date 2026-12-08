@@ -32,10 +32,55 @@ async function realPushKeys() {
   return { env: { VAPID_PUBLIC_KEY: bytesToB64url(pubRaw), VAPID_PRIVATE_KEY: bytesToB64url(b64ToBytes(jwk.d)), JWT_SECRET: 's'.repeat(40) }, sub: { p256dh: bytesToB64url(new Uint8Array(await crypto.subtle.exportKey('raw', ua.publicKey))), auth: bytesToB64url(crypto.getRandomValues(new Uint8Array(16))) } };
 }
 
+function scanUnclosedTripleQuote(text, activeDelim = null) {
+  let mode = activeDelim; // null | '"""' | "'''" | '"' | "'"
+  for (let i = 0; i < text.length; i++) {
+    if (mode === '"""') {
+      if (text[i] === '\\') { i++; continue; }
+      if (text.startsWith('"""', i)) { mode = null; i += 2; }
+    } else if (mode === "'''") {
+      if (text.startsWith("'''", i)) { mode = null; i += 2; }
+    } else if (mode === '"') {
+      if (text[i] === '\\') { i++; continue; }
+      if (text[i] === '"') mode = null;
+    } else if (mode === "'") {
+      if (text[i] === "'") mode = null;
+    } else if (text.startsWith('"""', i)) {
+      mode = '"""'; i += 2;
+    } else if (text.startsWith("'''", i)) {
+      mode = "'''"; i += 2;
+    } else if (text[i] === '"') {
+      mode = '"';
+    } else if (text[i] === "'") {
+      mode = "'";
+    } else if (text[i] === '#') {
+      break;
+    }
+  }
+  return mode === '"""' || mode === "'''" ? mode : null;
+}
+
 function parseTomlSections(toml) {
   const sections = new Map([['<root>', []]]);
   let current = '<root>';
+  let pendingLines = [];
+  let openTriple = null;
   for (const rawLine of toml.split(/\r?\n/)) {
+    if (openTriple) {
+      pendingLines.push(rawLine);
+      openTriple = scanUnclosedTripleQuote(rawLine, openTriple);
+      if (!openTriple) {
+        sections.get(current).push(stripTomlComment(pendingLines.join('\n')).trim());
+        pendingLines = [];
+      }
+      continue;
+    }
+    const triple = scanUnclosedTripleQuote(rawLine, null);
+    if (triple) {
+      pendingLines = [rawLine];
+      openTriple = triple;
+      continue;
+    }
     const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
     const hdr = line.match(/^\[\[?([^\]]+?)\]\]?$/);
@@ -46,32 +91,43 @@ function parseTomlSections(toml) {
     }
     sections.get(current).push(line);
   }
+  if (pendingLines.length) sections.get(current).push(pendingLines.join('\n').trim());
   return sections;
 }
 
 function decodeTomlBasicString(inner) {
-  return inner.replace(/\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(["\\/bfnrt]))/g, (_m, u4, u8, esc) => {
-    if (u4) return String.fromCodePoint(parseInt(u4, 16));
-    if (u8) return String.fromCodePoint(parseInt(u8, 16));
-    const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-    return map[esc] ?? esc;
-  });
+  return inner
+    .replace(/\\\r?\n[ \t\r\n]*/g, '')
+    .replace(/\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(["\\/bfnrt]))/g, (_m, u4, u8, esc) => {
+      if (u4) return String.fromCodePoint(parseInt(u4, 16));
+      if (u8) return String.fromCodePoint(parseInt(u8, 16));
+      const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+      return map[esc] ?? esc;
+    });
 }
 
 function stripTomlComment(rawLine) {
-  let inDouble = false;
-  let inSingle = false;
+  let mode = null;
   for (let i = 0; i < rawLine.length; i++) {
     const ch = rawLine[i];
-    if (inDouble) {
+    if (mode === '"""') {
       if (ch === '\\') { i++; continue; }
-      if (ch === '"') inDouble = false;
-    } else if (inSingle) {
-      if (ch === "'") inSingle = false;
+      if (rawLine.startsWith('"""', i)) { mode = null; i += 2; }
+    } else if (mode === "'''") {
+      if (rawLine.startsWith("'''", i)) { mode = null; i += 2; }
+    } else if (mode === '"') {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') mode = null;
+    } else if (mode === "'") {
+      if (ch === "'") mode = null;
+    } else if (rawLine.startsWith('"""', i)) {
+      mode = '"""'; i += 2;
+    } else if (rawLine.startsWith("'''", i)) {
+      mode = "'''"; i += 2;
     } else if (ch === '"') {
-      inDouble = true;
+      mode = '"';
     } else if (ch === "'") {
-      inSingle = true;
+      mode = "'";
     } else if (ch === '#') {
       return rawLine.slice(0, i);
     }
@@ -81,6 +137,12 @@ function stripTomlComment(rawLine) {
 
 function decodeTomlToken(tok) {
   const t = tok.trim();
+  if (t.startsWith('"""') && t.endsWith('"""') && t.length >= 6) {
+    return { isString: true, value: decodeTomlBasicString(t.slice(3, -3).replace(/^\r?\n/, '')) };
+  }
+  if (t.startsWith("'''") && t.endsWith("'''") && t.length >= 6) {
+    return { isString: true, value: t.slice(3, -3).replace(/^\r?\n/, '') };
+  }
   if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
     return { isString: true, value: decodeTomlBasicString(t.slice(1, -1)) };
   }
@@ -248,6 +310,10 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars.SMS_OUTBOUND_ENABLED = "1"')).toBe(false);
     expect(isProductionOnlySmsToml('env.development.vars.SMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
     expect(isProductionOnlySmsToml('env.development."vars"."SMS_OUTBOUND_ENABLED" = "\\u0031"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
+    // Rejects TOML triple-quoted literal and basic strings in non-production sections
+    expect(isProductionOnlySmsToml("[env.production]\nvars = { SMS_OUTBOUND_ENABLED = \"1\" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = '''1'''")).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = """1"""')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development.vars]\nSMS_OUTBOUND_ENABLED = """\n\\u0031"""')).toBe(false);
     // Rejects top-level SMS_OUTBOUND_ENABLED = "1" placed directly under [env.production] outside vars
     expect(isProductionOnlySmsToml('[env.production]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
@@ -1188,5 +1254,155 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spy)).toHaveLength(0);
     expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
     expect(s.sent).toBe(1);
+  });
+
+  it('P1: delayed inbound STOP from old phone A does NOT revoke newly granted web consent on phone B', async () => {
+    const postInbound = makeInboundPoster();
+    let holderLookupDone = false;
+    const stopRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/SELECT id FROM users WHERE phone = \? AND phone_verified_at IS NOT NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!holderLookupDone) {
+                    holderLookupDone = true;
+                    // Account concurrently switches to phone B and completes explicit web opt-in on B!
+                    db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+                      UPDATE contact_consent SET status = 'granted', phone = '+15557650002', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const rStop = await postInbound({ DB: stopRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stale_stop_a', 'STOP', '+15557650001');
+    expect(rStop.status).toBe(200);
+    expect(holderLookupDone).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status, phone, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get()).toEqual({
+      status: 'granted', phone: '+15557650002', revoke_source: null,
+    });
+  });
+
+  it('P1: delayed inbound DONE/LATER reply from old phone A mutates ZERO check-in rows when account switches to phone B mid-webhook', async () => {
+    const postInbound = makeInboundPoster();
+    seedCm(db, { id: 'ci_inbound_switch_race', status: 'sent', start: '2026-07-06T15:00:00.000Z', delivered: '2026-07-06T15:00:00.000Z' });
+
+    // Sub-case A: switch happens right after initial verified-user lookup (before consent check)
+    let switchedAtHolder = false;
+    const switchAfterHolderDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/SELECT id FROM users WHERE phone = \? AND phone_verified_at IS NOT NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!switchedAtHolder) {
+                    switchedAtHolder = true;
+                    db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+                      UPDATE contact_consent SET status = 'granted', phone = '+15557650002', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spy1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy1);
+    const r1 = await postInbound({ DB: switchAfterHolderDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_done_switch_1', 'DONE', '+15557650001');
+    expect(r1.status).toBe(200);
+    expect(db.sqlite.prepare(`SELECT status, responded_at FROM commitment_checkins WHERE id = 'ci_inbound_switch_race'`).get()).toEqual({
+      status: 'sent', responded_at: null,
+    });
+    expect(telnyxCalls(spy1)).toHaveLength(0);
+
+    // Sub-case B: switch happens AFTER open check-in lookup and RIGHT BEFORE the check-in UPDATE statement!
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650001', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+    let switchedAfterOpen = false;
+    const switchBeforeUpdateDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM commitment_checkins c[\s\S]*JOIN commitments m/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!switchedAfterOpen) {
+                    switchedAfterOpen = true;
+                    db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+                      UPDATE contact_consent SET status = 'granted', phone = '+15557650002', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spy2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy2);
+    const r2 = await postInbound({ DB: switchBeforeUpdateDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_done_switch_2', 'DONE', '+15557650001');
+    expect(r2.status).toBe(200);
+    expect(switchedAfterOpen).toBe(true);
+    expect(db.sqlite.prepare(`SELECT status, responded_at FROM commitment_checkins WHERE id = 'ci_inbound_switch_race'`).get()).toEqual({
+      status: 'sent', responded_at: null,
+    });
+    expect(telnyxCalls(spy2)).toHaveLength(0);
+  });
+
+  it('P2: POST /api/consent rolls back users.phone atomically inside DB.batch when contact_consent write aborts', async () => {
+    const handlers = {};
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    db.sqlite.exec(`CREATE TRIGGER fail_consent_upsert_insert BEFORE INSERT ON contact_consent BEGIN SELECT RAISE(ABORT, 'simulated_consent_batch_abort'); END;
+      CREATE TRIGGER fail_consent_upsert_update BEFORE UPDATE ON contact_consent BEGIN SELECT RAISE(ABORT, 'simulated_consent_batch_abort'); END;`);
+
+    const res = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', phone: '+15557650099', agree: true, timezone: 'UTC' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+
+    expect(res.status).toBe(500);
+    const uRow = db.sqlite.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = 'u1'`).get();
+    expect(uRow.phone).toBe('+15557650001');
+    expect(uRow.phone_verified_at).toBeTruthy();
   });
 });

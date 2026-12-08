@@ -737,10 +737,11 @@ export function registerConsentRoutes(router, ctx) {
         // not opted out → fall through and treat as a check-in reply
       }
 
-      // A reply resolves nothing unless the verified holder's text consent is granted.
+      // A reply resolves nothing unless the sender phone is still verified on this account AND holds granted text consent.
+      const trimmedPhone = String(phone).trim();
       const consented = await env.DB.prepare(
-        `SELECT 1 AS ok FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted'`,
-      ).bind(user.id).first();
+        `SELECT 1 AS ok FROM contact_consent c INNER JOIN users u ON u.id = c.user_id WHERE c.user_id = ? AND c.channel = 'text' AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL LIMIT 1`,
+      ).bind(user.id, trimmedPhone, trimmedPhone).first();
       if (!consented) return finish({ ok: true, ignored: 'no_active_consent' });
 
       // ── Two-way check-in reply: resolve the person's open text check-in ──
@@ -840,7 +841,9 @@ export function registerConsentRoutes(router, ctx) {
       // for two minutes, and gives one tiny move right here over text.
       if (isStartHelpReply(text)) {
         const checkBackAt = new Date(Date.now() + START_HELP_MIN * 60000).toISOString();
-        await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: checkBackAt });
+        if ((await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: checkBackAt, requireVerifiedSmsPhone: trimmedPhone })) === 'none') {
+          return finish({ ok: true, ignored: 'no_active_consent' });
+        }
         await recordEvent(env, {
           userId: user.id,
           type: EVENTS.CHECKIN_START_HELP,
@@ -861,8 +864,9 @@ export function registerConsentRoutes(router, ctx) {
           // reads back in their voice, not a robotic label. A wordless emoji
           // "done" falls back to the neutral provenance note. `text` is the raw
           // inbound body in scope at both call sites.
-          commitment, outcome: 'kept', note: keptNoteFromReply(text),
+          commitment, outcome: 'kept', note: keptNoteFromReply(text), requireVerifiedSmsPhone: trimmedPhone,
         });
+        if (result && result.aborted) return finish({ ok: true, ignored: 'no_active_consent' });
         await sendSms(env, phone, isDistress ? 'Checked in.' : smsKeptReplyCopy({ persona, streak: result.streak.current_streak }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
         return finish({ ok: true, action: 'checkin_kept' });
       };
@@ -891,7 +895,9 @@ export function registerConsentRoutes(router, ctx) {
           // default; no named interval keeps the default. Clamped, streak-safe.
           const minutes = parseSnoozeMinutes(text) ?? SNOOZE_DEFAULT_MIN;
           const snoozedUntil = new Date(Date.now() + minutes * 60000).toISOString();
-          await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: snoozedUntil });
+          if ((await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: snoozedUntil, requireVerifiedSmsPhone: trimmedPhone })) === 'none') {
+            return finish({ ok: true, ignored: 'no_active_consent' });
+          }
           await recordEvent(env, {
             userId: user.id,
             type: EVENTS.COMMITMENT_SNOOZE,
@@ -914,7 +920,9 @@ export function registerConsentRoutes(router, ctx) {
         // Re-pend this check-in at the chosen time. The streak is NEVER touched —
         // a reschedule protects the chain by construction. The next recurring
         // occurrence was already materialized at delivery, so the rhythm holds.
-        await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: whenISO });
+        if ((await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: whenISO, requireVerifiedSmsPhone: trimmedPhone })) === 'none') {
+          return finish({ ok: true, ignored: 'no_active_consent' });
+        }
         await recordEvent(env, {
           userId: user.id,
           type: EVENTS.COMMITMENT_RESCHEDULE,
@@ -971,7 +979,9 @@ export function registerConsentRoutes(router, ctx) {
           // back in an hour"); no named interval keeps the default. Clamped, streak-safe.
           const minutes = statedMinutes ?? SNOOZE_DEFAULT_MIN;
           const snoozedUntil = new Date(Date.now() + minutes * 60000).toISOString();
-          await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: snoozedUntil });
+          if ((await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: snoozedUntil, requireVerifiedSmsPhone: trimmedPhone })) === 'none') {
+            return finish({ ok: true, ignored: 'no_active_consent' });
+          }
           await recordEvent(env, {
             userId: user.id,
             type: EVENTS.COMMITMENT_SNOOZE,
@@ -1007,7 +1017,9 @@ export function registerConsentRoutes(router, ctx) {
         nowISO, timezone: open.timezone, defaultTime: open.local_time,
       });
       if (directWhenISO) {
-        await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: directWhenISO });
+        if ((await rependCheckin(env, { checkinId: open.checkin_id, userId: user.id, scheduledFor: directWhenISO, requireVerifiedSmsPhone: trimmedPhone })) === 'none') {
+          return finish({ ok: true, ignored: 'no_active_consent' });
+        }
         await recordEvent(env, {
           userId: user.id,
           type: EVENTS.COMMITMENT_RESCHEDULE,
@@ -1051,10 +1063,14 @@ export function registerConsentRoutes(router, ctx) {
       // An 'awaiting_time' row never reaches here (handled above); a 'deferred' row
       // is never selected by the inbound open lookup — so this can only ever match
       // the intended open, unresponded occurrence.
-      await env.DB.prepare(
+      const parked = await env.DB.prepare(
         `UPDATE commitment_checkins SET status = 'awaiting_time'
-          WHERE id = ? AND user_id = ? AND responded_at IS NULL`
-      ).bind(open.checkin_id, user.id).run();
+          WHERE id = ? AND user_id = ? AND responded_at IS NULL
+            AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
+      ).bind(open.checkin_id, user.id, user.id, trimmedPhone, trimmedPhone).run();
+      if (!(parked && parked.meta && parked.meta.changes > 0)) {
+        return finish({ ok: true, ignored: 'no_active_consent' });
+      }
       await sendSms(env, phone, smsAskWhenCopy({ persona }), undefined, { inboundLoopGuard: true, checkinId: open.checkin_id, scopeKey: user.id, nowISO });
       return finish({ ok: true, action: 'reschedule_ask_when' });
     } catch (err) {
@@ -1121,6 +1137,24 @@ export function registerConsentRoutes(router, ctx) {
 
   /** Durably revoke a channel's consent. Only ever writes an existing row's status. */
   async function revokeConsent(env, { userId, channel, source, inboundPhone = null }) {
+    const trimmedInbound = inboundPhone && typeof inboundPhone === 'string' ? inboundPhone.trim() : null;
+    if (source === 'sms' && trimmedInbound) {
+      await env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked',
+                revoked_at = datetime('now'),
+                revoke_source = CASE
+                  WHEN revoke_source = 'phone_changed'
+                    OR phone IS NULL OR TRIM(phone) = ''
+                  THEN 'phone_changed'
+                  ELSE ?1
+                END,
+                updated_at = datetime('now')
+          WHERE user_id = ?2 AND channel = ?3
+            AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) = ?4)`
+      ).bind(source || 'sms', userId, channel, trimmedInbound).run();
+      return;
+    }
     await env.DB.prepare(
       `UPDATE contact_consent
           SET status = 'revoked',
@@ -1128,12 +1162,11 @@ export function registerConsentRoutes(router, ctx) {
               revoke_source = CASE
                 WHEN revoke_source = 'phone_changed'
                   OR phone IS NULL OR TRIM(phone) = ''
-                  OR (?2 IS NOT NULL AND TRIM(phone) != ?2)
                 THEN 'phone_changed'
                 ELSE ?1
               END,
               updated_at = datetime('now')
-        WHERE user_id = ?3 AND channel = ?4`
-    ).bind(source || 'user', inboundPhone, userId, channel).run();
+        WHERE user_id = ?2 AND channel = ?3`
+    ).bind(source || 'user', userId, channel).run();
   }
 }
