@@ -288,6 +288,8 @@ export async function deliverCheckin(env, row) {
       suffix: smsSuffix,
       nowISO: row._nowISO,
       expectedPhone: row._verifiedPhone || null,
+      commitmentId: row.commitment_id || null,
+      claimLeaseUntil: row._claimLeaseUntil || null,
       clockMs: row._clockMs,
       startedAtMs: row._startedAtMs,
     });
@@ -522,14 +524,20 @@ async function deliverText(env, row, message, opts = {}) {
       : { status: 'failed', detail: 'refused_db_error', permanent: false };
   }
 
+  const commitmentId = (opts && typeof opts.commitmentId === 'string' && opts.commitmentId.trim())
+    || (row && typeof row.commitment_id === 'string' && row.commitment_id.trim())
+    || null;
   const fresh = await env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
             c.status AS consent_status, c.phone AS consent_phone,
-            c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone
+            c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
+            CASE WHEN ? IS NULL THEN 'active'
+                 ELSE (SELECT m.status FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
+            END AS commitment_status
        FROM users u
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
-  ).bind(row.user_id).first();
+  ).bind(commitmentId, commitmentId, row.user_id).first();
   const freshTo = fresh && typeof fresh.phone === 'string' ? fresh.phone.trim() : '';
   const freshConsentedPhone = fresh && typeof fresh.consent_phone === 'string' ? fresh.consent_phone.trim() : '';
   if (!fresh || freshTo !== to || !hasVerifiedTextChannel(fresh) || (expectedPhone && freshTo !== expectedPhone)) {
@@ -541,6 +549,9 @@ async function deliverText(env, row, message, opts = {}) {
       detail: fresh.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
       fallbackToPush: true,
     };
+  }
+  if (commitmentId && fresh.commitment_status !== 'active') {
+    return { status: 'skipped', detail: 'commitment_inactive' };
   }
   const baseNowISO = opts.nowISO || new Date().toISOString();
   const baseNowMs = Date.parse(baseNowISO);
@@ -566,6 +577,25 @@ async function deliverText(env, row, message, opts = {}) {
     return { status: 'deferred', detail: 'quiet_hours', until };
   }
 
+  let preLatchedAt = null;
+  if (!opts.isEscalation && opts.claimLeaseUntil && row && row.checkin_id) {
+    preLatchedAt = opts.nowISO || finalNowISO;
+    let preLatch = null;
+    try {
+      preLatch = await env.DB.prepare(
+        `UPDATE commitment_checkins
+            SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
+          WHERE id = ? AND status = 'sending' AND lease_until = ?
+            AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
+      ).bind(preLatchedAt, row.checkin_id, opts.claimLeaseUntil).run();
+    } catch {
+      return { status: 'failed', detail: 'pre_send_latch_failed', permanent: false };
+    }
+    if (!changed(preLatch)) {
+      return { status: 'superseded', detail: 'claim_or_commitment_lost' };
+    }
+  }
+
   spendFetch(env);
   const res = await fetch('https://api.telnyx.com/v2/messages', {
     method: 'POST',
@@ -576,12 +606,24 @@ async function deliverText(env, row, message, opts = {}) {
     body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: outboundText }),
   }).catch((e) => ({ ok: false, status: 0, _netErr: e && e.message }));
 
-  if (res.ok) return { status: 'sent', detail: 'text' };
-  // A network error (no HTTP status) is transient; an HTTP error is permanent
-  // only for a non-retryable 4xx (bad/unreachable number). The caller uses
-  // `permanent` to decide fail-fast vs. retry-to-cap.
-  const permanent = res._netErr ? false : isPermanentDeliveryError(res.status);
-  return { status: 'failed', detail: (res._netErr || `telnyx_status_${res.status || 0}`), permanent };
+  if (res.ok) return { status: 'sent', detail: 'text', preLatched: Boolean(preLatchedAt), preLatchedAt };
+  // For scheduled SMS, only an explicit HTTP 4xx response (excluding 408 timeout)
+  // proves Telnyx rejected the request prior to acceptance; network errors, 408,
+  // and 5xx are uncertain and park fail-closed so lease sweep / retry never resends
+  // a potentially queued SMS.
+  const status = Number(res.status) || 0;
+  const uncertainAcceptance = Boolean(res._netErr) || status === 0 || status === 408 || status >= 500;
+  const permanent = preLatchedAt
+    ? (uncertainAcceptance || isPermanentDeliveryError(status))
+    : (res._netErr ? false : isPermanentDeliveryError(status));
+  return {
+    status: 'failed',
+    detail: (res._netErr || `telnyx_status_${status}`),
+    permanent,
+    preLatched: Boolean(preLatchedAt),
+    preLatchedAt,
+    uncertainAcceptance,
+  };
 }
 
 /**
@@ -778,7 +820,8 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       try {
         claim = await env.DB.prepare(
           `UPDATE commitment_checkins SET status = 'sending', lease_until = ?, next_attempt_at = NULL
-            WHERE id = ? AND status = 'pending' AND scheduled_for <= ?`
+            WHERE id = ? AND status = 'pending' AND scheduled_for <= ?
+              AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
         ).bind(leaseUntil, row.checkin_id, now).run();
       } catch (err) {
         console.error('[checkins-cron] claim failed:', safeErrorCategory(err));
@@ -790,9 +833,18 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now, _clockMs: clockMs, _startedAtMs: startedAtMs });
+        outcome = await deliverCheckin(env, {
+          ...row,
+          _nowISO: now,
+          _claimLeaseUntil: claimed ? leaseUntil : null,
+          _clockMs: clockMs,
+          _startedAtMs: startedAtMs,
+        });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
+      }
+      if (outcome && outcome.detail === 'commitment_inactive') {
+        row = { ...row, commitment_status: 'inactive' };
       }
       // Name WHY a free person's text check-in could not be delivered as push.
       if (textNotPro && outcome.status === 'skipped') {
@@ -804,6 +856,11 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       if (textPhoneConsentReset && outcome.status === 'skipped') {
         outcome = { ...outcome, detail: `no_consent_${outcome.detail}` };
       }
+    }
+
+    if (outcome.status === 'superseded') {
+      summary.superseded++;
+      continue;
     }
 
     if (outcome.pushOk) tickPushOk = true;
@@ -821,26 +878,32 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     }
 
     // FBQ-05 R2: every finishing write applies only while the row is still ours
-    // — 'sending' under this tick's lease, or (no claim taken) still 'pending'.
-    // A person who answered during the send moved it off 'sending'; their
-    // answer stands and the write below changes nothing.
-    const ours = claimed
-      ? { sql: `status = 'sending' AND lease_until = ?`, binds: [leaseUntil] }
-      : { sql: `status = 'pending'`, binds: [] };
+    // — 'sending' under this tick's lease, pre-latched 'sent' under preLatchedAt,
+    // or (no claim taken) still 'pending'.
+    const ours = outcome.preLatched
+      ? { sql: `status = 'sent' AND delivered_at = ?`, binds: [outcome.preLatchedAt] }
+      : claimed
+        ? { sql: `status = 'sending' AND lease_until = ?`, binds: [leaseUntil] }
+        : { sql: `status = 'pending'`, binds: [] };
     if (outcome.status === 'sent') {
       // Instrument "the bro showed up" — a delivered nudge is the moat's core
       // signal (IMPROVEMENT_PLAN L1). Recorded on the send itself, whatever the
       // row says afterwards. Non-fatal; never aborts the batch.
-      await recordEvent(env, {
-        userId: row.user_id, type: EVENTS.CHECKIN_DELIVERED,
-        data: { commitment_id: row.commitment_id, channel: outcome.detail === 'push' ? 'push' : (row.channel === 'text' ? 'text' : 'push') },
-      });
+      try {
+        await recordEvent(env, {
+          userId: row.user_id, type: EVENTS.CHECKIN_DELIVERED,
+          data: { commitment_id: row.commitment_id, channel: outcome.detail === 'push' ? 'push' : (row.channel === 'text' ? 'text' : 'push') },
+        });
+      } catch { /* non-fatal */ }
     }
 
     let leftPending = false;
     let batchedNext = false;
     try {
-      if (outcome.status === 'sent') {
+      if (outcome.status === 'sent' && outcome.preLatched) {
+        summary.sent++;
+        leftPending = true;
+      } else if (outcome.status === 'sent') {
         const upd = env.DB.prepare(
           `UPDATE commitment_checkins
               SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
@@ -889,19 +952,17 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         else { if (outcome.detail === 'stale') summary.stale++; else summary.skipped++; leftPending = true; }
       } else {
         // Delivery failure: bump attempts. Park as 'failed' once the retry cap
-        // is hit — OR immediately when the error is permanent (a Telnyx 4xx for
-        // a bad/unreachable number can never succeed, so retrying it two more
-        // ticks just delays the terminal park and wastes API calls).
+        // is hit — OR immediately when the error is permanent / uncertain SMS transport.
         const nextAttempts = (Number(row.attempts) || 0) + 1;
         const terminal = outcome.permanent === true || nextAttempts >= MAX_ATTEMPTS;
-        // A retry releases the claim back to 'pending' for the next tick.
+        if (terminal) summary.failed++; else summary.retry++;
+        // A retry releases the claim back to 'pending' for the next tick; if pre-latched,
+        // clear delivered_at when recording the post-send failure/retry state.
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = ?, attempts = ?, last_error = ?, lease_until = NULL
+              SET status = ?, attempts = ?, last_error = ?, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
         ).bind(terminal ? 'failed' : 'pending', nextAttempts, outcome.detail, row.checkin_id, ...ours.binds).run();
-        // A failed send still counts toward the fail streak, answered or not.
-        if (terminal) summary.failed++; else summary.retry++;
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
@@ -1063,7 +1124,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         let claim = null;
         try {
           claim = await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
           ).bind(now, row.checkin_id).run();
         } catch (err) {
           console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
@@ -1082,6 +1143,7 @@ export async function runEscalations(rawEnv, opts = {}) {
             suffix: escSuffix,
             nowISO: now,
             expectedPhone: gate.verifiedPhone || null,
+            commitmentId: row.commitment_id || null,
             isEscalation: true,
             clockMs,
             startedAtMs,

@@ -39,7 +39,7 @@ function makeDB({ due = [], subs = [], esc = [], phone = null, consent = { statu
         },
         async first() {
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
-          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC' } : null;
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active' } : null;
           if (/FROM contact_consent/.test(sql)) return (consent && !('phone' in consent)) ? { phone, ...consent } : consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;
@@ -258,8 +258,8 @@ describe('status transitions', () => {
 });
 
 describe('failure + retry cap', () => {
-  it('keeps a row pending on the first transient failure (retry)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+  it('keeps a row pending on the first transient pre-acceptance failure (429 retry)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
     const db = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
     const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
     expect(s.retry).toBe(1);
@@ -270,7 +270,7 @@ describe('failure + retry cap', () => {
   });
 
   it(`parks a row as failed once attempts reach ${MAX_ATTEMPTS}`, async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
     const db = makeDB({ due: [textRow({ attempts: MAX_ATTEMPTS - 1 })], phone: '+15557654321' });
     const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
     expect(s.failed).toBe(1);
@@ -316,13 +316,20 @@ describe('permanent vs. transient delivery errors', () => {
     expect(up.params[1]).toBe(1);        // attempts bumped to 1
   });
 
-  it('still retries a transient (5xx) failure to the cap (permanent path does not over-fire)', async () => {
+  it('retries a pre-acceptance 429 failure to the cap while parking uncertain 5xx SMS transport fail-closed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429 })));
+    const db429 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
+    const s429 = await runDueCheckins({ DB: db429, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
+    expect(s429.retry).toBe(1);
+    expect(s429.failed).toBe(0);
+    expect(updateFor(db429, 'ci1').params[0]).toBe('pending');
+
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })));
-    const db = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
-    const s = await runDueCheckins({ DB: db, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
-    expect(s.retry).toBe(1);
-    expect(s.failed).toBe(0);
-    expect(updateFor(db, 'ci1').params[0]).toBe('pending');
+    const db503 = makeDB({ due: [textRow({ attempts: 0 })], phone: '+15557654321' });
+    const s503 = await runDueCheckins({ DB: db503, ...TELNYX_ENV }, { now: '2026-07-06T14:00:00.000Z' });
+    expect(s503.failed).toBe(1);
+    expect(s503.retry).toBe(0);
+    expect(updateFor(db503, 'ci1').params[0]).toBe('failed');
   });
 });
 
