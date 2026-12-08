@@ -157,6 +157,22 @@ export function normalizeHour(v) {
  * @param {string} timezone IANA zone (e.g. 'America/New_York')
  * @returns {number|null}
  */
+const MAX_TIMEZONE_LEN = 64;
+const INVALID_TZ_COPY = 'I don\u2019t recognise that time zone \u2014 pick one like America/Chicago, or leave it blank for UTC.';
+
+/** True when `tz` is a non-empty, valid IANA timezone accepted by Intl.DateTimeFormat. */
+export function isValidIanaTimezone(tz) {
+  if (typeof tz !== 'string') return false;
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > MAX_TIMEZONE_LEN) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function localHour(nowISO, timezone) {
   const d = new Date(nowISO);
   if (Number.isNaN(d.getTime())) return null;
@@ -361,7 +377,12 @@ export async function evaluateContactGate(env, { userId, channel, nowISO } = {})
     return { skip: 'no_consent', fallbackToPush: true };
   }
 
-  if (isWithinQuietHours(nowISO, row.timezone, row.quiet_start, row.quiet_end)) {
+  const rawTimezone = row.timezone === null || row.timezone === undefined ? '' : String(row.timezone).trim();
+  if (rawTimezone && !isValidIanaTimezone(rawTimezone)) {
+    return { skip: 'invalid_timezone', fallbackToPush: true };
+  }
+
+  if (isWithinQuietHours(nowISO, rawTimezone || 'UTC', row.quiet_start, row.quiet_end)) {
     // `until`: the instant the window ends, so the cron can park the row until then (FBQ-06).
     const until = nextInstantWhere(nowISO, (iso) => !isWithinQuietHours(iso, row.timezone, row.quiet_start, row.quiet_end));
     return { defer: 'quiet_hours', until };
@@ -537,7 +558,19 @@ export function registerConsentRoutes(router, ctx) {
 
       const quietStart = normalizeHour(body.quiet_start);
       const quietEnd = normalizeHour(body.quiet_end);
-      const timezone = typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : 'UTC';
+      let timezone = 'UTC';
+      if (body.timezone !== undefined && body.timezone !== null) {
+        if (typeof body.timezone !== 'string') {
+          return jsonResponse({ error: INVALID_TZ_COPY }, 400);
+        }
+        const trimmedTz = body.timezone.trim();
+        if (trimmedTz) {
+          if (!isValidIanaTimezone(trimmedTz)) {
+            return jsonResponse({ error: INVALID_TZ_COPY }, 400);
+          }
+          timezone = trimmedTz;
+        }
+      }
       const now = new Date().toISOString();
       const consentText = consentLanguage(channel);
 

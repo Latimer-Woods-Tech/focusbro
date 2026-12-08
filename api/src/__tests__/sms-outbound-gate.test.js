@@ -1992,6 +1992,36 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spyQuietMut)).toHaveLength(0);
     expect(sQuietMut).toMatchObject({ sent: 0, deferred: 1 });
 
+    // (b2) ONLY contact_consent.timezone mutates (quiet_start & quiet_end remain identical NULL) AFTER post-meter SELECT before pre-fetch latch -> isolates COALESCE(TRIM(c.timezone), '') = ? in pre-fetch latch!
+    db.sqlite.exec(`DELETE FROM sms_send_counters;
+      DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', quiet_start = NULL, quiet_end = NULL, timezone = 'UTC', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_tz_only_mut_before_latch', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');`);
+    const tzOnlyMutSched = makeMutateAfterPostMeterSelectDb(() => {
+      db.sqlite.exec(`UPDATE contact_consent SET timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+    });
+    const spyTzOnlySched = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyTzOnlySched);
+    const sTzOnlySched = await runDueCheckins({ DB: tzOnlyMutSched.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(tzOnlyMutSched.didFire()).toBe(true);
+    expect(telnyxCalls(spyTzOnlySched)).toHaveLength(0);
+    expect(sTzOnlySched).toMatchObject({ sent: 0, deferred: 1 });
+
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET status = 'granted', phone = '+15557650001', quiet_start = NULL, quiet_end = NULL, timezone = 'UTC', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_esc_tz_only_mut_before_latch', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const tzOnlyMutEsc = makeMutateAfterPostMeterSelectDb(() => {
+      db.sqlite.exec(`UPDATE contact_consent SET timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+    });
+    const spyTzOnlyEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyTzOnlyEsc);
+    const sTzOnlyEsc = await runEscalations({ DB: tzOnlyMutEsc.db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(tzOnlyMutEsc.didFire()).toBe(true);
+    expect(telnyxCalls(spyTzOnlyEsc)).toHaveLength(0);
+    expect(sTzOnlyEsc).toMatchObject({ escalated: 0, deferred: 1 });
+
     // (c) Wall clock crosses 21:00 night boundary (and quiet_start) DURING the pre-fetch latch UPDATE await -> synchronous post-latch clock check defers with 0 Telnyx calls!
     const preNightNow = '2026-07-06T20:59:58.000Z';
     db.sqlite.exec(`DELETE FROM commitment_checkins;
@@ -2182,5 +2212,242 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spyRec3)).toHaveLength(0);
     expect(sRec3.sent).toBe(0);
     expect(db.sqlite.prepare(`SELECT status FROM commitment_checkins WHERE id = 'ci_rec_due_meter'`).get().status).toBe('kept');
+  });
+
+  it('P1: enforces escalation ceiling != "none" across claim, post-meter SELECT, and atomic pre-fetch escalation latch', async () => {
+    seedCm(db, { id: 'ci_ceil_preclaim', ch: 'push', status: 'sent', start: '2026-07-06T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+
+    // (a) Ceiling flipped to 'none' right after runEscalations scan query (before claim UPDATE) -> claim blocks BEFORE metering!
+    let meterPreClaim = 0;
+    const ceilPreClaimDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        if (/FROM commitment_checkins c[\s\S]*escalated_at IS NULL/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async all() {
+                  const res = await bound.all();
+                  db.sqlite.exec(`INSERT INTO escalation_prefs (user_id, ceiling) VALUES ('u1', 'none')
+                    ON CONFLICT(user_id) DO UPDATE SET ceiling = 'none'`);
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) meterPreClaim++;
+        return db.batch(stmts);
+      },
+    };
+    const spyCeil1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyCeil1);
+    const sCeil1 = await runEscalations({ DB: ceilPreClaimDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterPreClaim).toBe(0);
+    expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_ceil_preclaim'`).get().escalated_at).toBeNull();
+    expect(telnyxCalls(spyCeil1)).toHaveLength(0);
+    expect(sCeil1.escalated).toBe(0);
+
+    // (b) Ceiling flipped to 'none' during reserveSmsSegments -> post-meter SELECT blocks with 0 Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE escalation_prefs SET ceiling = 'text' WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_ceil_meter', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    let meterDuring = 0;
+    const ceilDuringMeterDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          meterDuring++;
+          db.sqlite.exec(`UPDATE escalation_prefs SET ceiling = 'none' WHERE user_id = 'u1'`);
+        }
+        return res;
+      },
+    };
+    const spyCeil2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyCeil2);
+    const sCeil2 = await runEscalations({ DB: ceilDuringMeterDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(meterDuring).toBe(1);
+    expect(telnyxCalls(spyCeil2)).toHaveLength(0);
+    expect(sCeil2.escalated).toBe(0);
+
+    // (c) Ceiling flipped to 'none' AFTER post-meter SELECT and BEFORE pre-fetch escalation latch UPDATE -> pre-fetch latch blocks with 0 Telnyx calls!
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE escalation_prefs SET ceiling = 'text' WHERE user_id = 'u1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_ceil_postselect', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    let ceilFlippedBeforeLatch = false;
+    const ceilBeforeLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/LEFT JOIN contact_consent/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  const res = await bound.first();
+                  if (!ceilFlippedBeforeLatch) {
+                    ceilFlippedBeforeLatch = true;
+                    db.sqlite.exec(`UPDATE escalation_prefs SET ceiling = 'none' WHERE user_id = 'u1'`);
+                  }
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+    const spyCeil3 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyCeil3);
+    const sCeil3 = await runEscalations({ DB: ceilBeforeLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(ceilFlippedBeforeLatch).toBe(true);
+    expect(telnyxCalls(spyCeil3)).toHaveLength(0);
+    expect(sCeil3.escalated).toBe(0);
+  });
+
+  it('P1: recovers active recurring commitment series on next healthy tick when post-latch quiet-hours rollback or post-send materialization fails', async () => {
+    db.sqlite.exec(`INSERT INTO commitments (id, user_id, title, start_at, channel, recurrence, local_time, timezone, status)
+      VALUES ('cm_rec_heal', 'u1', 'evening journal', '2026-07-06T19:55:00.000Z', 'text', 'daily', '19:55', 'UTC', 'active');
+      UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_rec_rollback_fail', 'cm_rec_heal', 'u1', '2026-07-06T19:55:00.000Z', 'text', 'pending');`);
+
+    // Tick 1: starts at 19:59:58Z; during preLatch await, clock crosses into 20:00:03Z quiet hours AND D1 fails the rollback UPDATE!
+    const preQuietTick = '2026-07-06T19:59:58.000Z';
+    let clockMsVal = Date.parse(preQuietTick);
+    let rollbackFailed = false;
+    const failRollbackDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'sent'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  const res = await bound.run();
+                  clockMsVal += 5000; // 19:59:58Z -> 20:00:03Z quiet hours!
+                  return res;
+                },
+              };
+            },
+          };
+        }
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'pending', delivered_at = NULL/i.test(sql)) {
+          return {
+            bind() {
+              return {
+                async run() {
+                  rollbackFailed = true;
+                  throw new Error('rollback_d1_write_boom');
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const spyTick1 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyTick1);
+    await runDueCheckins(
+      { DB: failRollbackDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: preQuietTick, clockMs: () => clockMsVal },
+    );
+    expect(rollbackFailed).toBe(true);
+    expect(telnyxCalls(spyTick1)).toHaveLength(0);
+
+    // Tick 2 (next healthy D1 tick at 20:01:00Z): sends ZERO night/duplicate SMS AND self-heals the active recurring series by materializing tomorrow's 19:55Z pending occurrence!
+    const spyTick2 = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyTick2);
+    const sHeal = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T20:01:00.000Z' });
+    expect(telnyxCalls(spyTick2)).toHaveLength(0);
+    expect(sHeal.materialized).toBe(1);
+    const openRows = db.sqlite.prepare(`SELECT status, scheduled_for FROM commitment_checkins WHERE commitment_id = 'cm_rec_heal' AND status = 'pending'`).all();
+    expect(openRows).toEqual([{ status: 'pending', scheduled_for: '2026-07-07T19:55:00.000Z' }]);
+  });
+
+  it('P1: rejects invalid IANA timezones on POST /api/consent (400) and fails closed (0 Telnyx calls) on stored invalid consent or commitment timezone', async () => {
+    const handlers = {};
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    // (a) POST /api/consent rejects invalid IANA timezone with 400 and does NOT overwrite contact_consent.timezone
+    const badRes = await handlers['POST /api/consent'](new Request('https://focusbro.net/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text', phone: '+15557650001', agree: true, quiet_start: 22, quiet_end: 8, timezone: 'Invalid/Zone' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) });
+    expect(badRes.status).toBe(400);
+    expect(db.sqlite.prepare(`SELECT timezone FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().timezone).toBe('UTC');
+
+    // (b) Pre-existing stored invalid timezone on contact_consent with 22:00-08:00 quiet hours at 16:00 UTC (01:00 Tokyo!) -> fails closed across evaluateContactGate, runDueCheckins, and runEscalations (0 Telnyx calls!)
+    seedCm(db, { id: 'ci_bad_tz_due', start: '2026-07-06T15:59:00.000Z', sched: '2026-07-06T15:59:00.000Z' });
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_bad_tz_esc', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');
+      UPDATE contact_consent SET quiet_start = 22, quiet_end = 8, timezone = 'Invalid/Zone' WHERE user_id = 'u1' AND channel = 'text';`);
+
+    const gateOut = await evaluateContactGate({ DB: db }, { userId: 'u1', channel: 'text', nowISO: DAYTIME });
+    expect(gateOut.skip).toBe('invalid_timezone');
+
+    const spyBadConsentTz = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyBadConsentTz);
+    const sBadDue = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    const sBadEsc = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyBadConsentTz)).toHaveLength(0);
+    expect(sBadDue.sent).toBe(0);
+    expect(sBadEsc.escalated).toBe(0);
+
+    // (c) Pre-existing stored invalid timezone on commitments row -> fails closed on BOTH runDueCheckins and runEscalations (0 Telnyx calls!)
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET quiet_start = 22, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      UPDATE commitments SET timezone = 'Mars/Phobos' WHERE id = 'cm1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_bad_cm_tz_due', 'cm1', 'u1', '2026-07-06T15:59:00.000Z', 'text', 'pending');
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_bad_cm_tz_esc', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const spyBadCmTz = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyBadCmTz);
+    const sBadCmDue = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    const sBadCmEsc = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyBadCmTz)).toHaveLength(0);
+    expect(sBadCmDue.sent).toBe(0);
+    expect(sBadCmEsc.escalated).toBe(0);
   });
 });

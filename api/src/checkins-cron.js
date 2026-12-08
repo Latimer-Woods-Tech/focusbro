@@ -25,7 +25,7 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, isWithinQuietHours, localHour, nextInstantWhere } from './consent.js';
+import { evaluateContactGate, isValidIanaTimezone, isWithinQuietHours, localHour, nextInstantWhere } from './consent.js';
 import { hasVerifiedTextChannel } from './phone-verify.js';
 import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
@@ -557,7 +557,15 @@ async function deliverText(env, row, message, opts = {}) {
                    AND ck.status = 'sent' AND ck.responded_at IS NULL AND ck.escalated_at = ?
               )
               ELSE 1
-            END AS occurrence_ok
+            END AS occurrence_ok,
+            CASE WHEN ? = 'escalation'
+                 THEN COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = u.id), 'text')
+                 ELSE 'text'
+            END AS escalation_ceiling,
+            CASE WHEN ? = 'escalation'
+                 THEN EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = u.id AND pp.status = 'paid' AND pp.refunded_at IS NULL)
+                 ELSE 1
+            END AS escalation_pro_ok
        FROM users u
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
@@ -565,6 +573,8 @@ async function deliverText(env, row, message, opts = {}) {
     commitmentId, commitmentId,
     latchMode, checkinId, claimLeaseUntil,
     latchMode, checkinId, claimedEscalatedAt,
+    latchMode,
+    latchMode,
     row.user_id,
   ).first();
 
@@ -594,13 +604,31 @@ async function deliverText(env, row, message, opts = {}) {
         },
       };
     }
+    const rawSchedCommitmentTz = (row && row.commitment_timezone != null) ? String(row.commitment_timezone).trim() : '';
+    const rawSchedRowTz = (row && row.timezone != null) ? String(row.timezone).trim() : '';
+    const rawConsentTz = (state.consent_timezone != null) ? String(state.consent_timezone).trim() : '';
+    if (
+      (rawConsentTz && !isValidIanaTimezone(rawConsentTz))
+      || (rawSchedCommitmentTz && !isValidIanaTimezone(rawSchedCommitmentTz))
+      || (rawSchedRowTz && !isValidIanaTimezone(rawSchedRowTz))
+    ) {
+      return { blocked: { status: 'skipped', detail: 'invalid_timezone', fallbackToPush: !opts.isEscalation } };
+    }
     if (commitmentId && state.commitment_status !== 'active') {
       return { blocked: { status: 'skipped', detail: 'commitment_inactive' } };
+    }
+    if (latchMode === 'escalation') {
+      if (state.escalation_ceiling === 'none') {
+        return { blocked: { status: 'skipped', detail: 'ceiling_none' } };
+      }
+      if (Number(state.escalation_pro_ok) !== 1) {
+        return { blocked: { status: 'skipped', detail: 'not_pro' } };
+      }
     }
     if (latchMode && Number(state.occurrence_ok) !== 1) {
       return { blocked: { status: 'superseded', detail: 'occurrence_answered_or_lost' } };
     }
-    const pinnedConsentTz = (state.consent_timezone && String(state.consent_timezone).trim()) || '';
+    const pinnedConsentTz = rawConsentTz;
     const recipientTz = pinnedConsentTz || scheduledTz;
     const nightOpts = {
       scheduledISO: row && row.scheduled_for,
@@ -665,7 +693,9 @@ async function deliverText(env, row, message, opts = {}) {
           `UPDATE commitment_checkins
               SET escalated_at = ?
             WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND escalated_at = ?
-              ${consentAndParentExistsSql}`
+              ${consentAndParentExistsSql}
+              AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'
+              AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
         ).bind(claimedEscalatedAt, checkinId, claimedEscalatedAt, ...consentBinds).run();
       }
     } catch {
@@ -702,14 +732,20 @@ async function deliverText(env, row, message, opts = {}) {
   if (postLatchDeferredUntil !== null) {
     let preLatchRollbackChanged = false;
     if (preLatchedAt) {
+      const runRollback = () => env.DB.prepare(
+        `UPDATE commitment_checkins
+            SET status = 'pending', delivered_at = NULL, attempts = CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END, next_attempt_at = ?, lease_until = NULL
+          WHERE id = ? AND status = 'sent' AND delivered_at = ? AND responded_at IS NULL`
+      ).bind(postLatchDeferredUntil || null, checkinId, preLatchedAt).run();
       try {
-        const rb = await env.DB.prepare(
-          `UPDATE commitment_checkins
-              SET status = 'pending', delivered_at = NULL, attempts = CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END, next_attempt_at = ?, lease_until = NULL
-            WHERE id = ? AND status = 'sent' AND delivered_at = ? AND responded_at IS NULL`
-        ).bind(postLatchDeferredUntil || null, checkinId, preLatchedAt).run();
+        const rb = await runRollback();
         preLatchRollbackChanged = changed(rb);
-      } catch { /* best-effort rollback before any fetch */ }
+      } catch {
+        try {
+          const rbRetry = await runRollback();
+          preLatchRollbackChanged = changed(rbRetry);
+        } catch { /* recovered on next healthy tick by recurring-series reconciliation */ }
+      }
     }
     return {
       status: 'deferred',
@@ -781,14 +817,68 @@ export async function runDueCheckins(rawEnv, opts = {}) {
   // mid-send. Return it to the queue so it is not stranded (it may have gone out
   // once; at-least-once beats never). A NULL lease on a 'sending' row is treated
   // as expired for the same reason.
+  let hasOrphanRecurring = false;
   try {
-    const swept = await env.DB.prepare(
+    const sweepStmt = env.DB.prepare(
       `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = NULL, last_error = 'lease_expired'
         WHERE status = 'sending' AND (lease_until IS NULL OR lease_until < ?)`
-    ).bind(now).run();
-    summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+    ).bind(now);
+    const orphanProbeStmt = env.DB.prepare(
+      `UPDATE commitments SET updated_at = updated_at
+        WHERE id IN (
+          SELECT m.id FROM commitments m
+           WHERE m.status = 'active'
+             AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
+             AND EXISTS (SELECT 1 FROM commitment_checkins prev WHERE prev.commitment_id = m.id)
+             AND NOT EXISTS (
+               SELECT 1 FROM commitment_checkins open_ck
+                WHERE open_ck.commitment_id = m.id
+                  AND open_ck.status IN ('pending', 'sending', 'awaiting_time')
+             )
+           LIMIT 1
+        )`
+    );
+    if (typeof env.DB.batch === 'function') {
+      const [swept, orphanProbe] = await env.DB.batch([sweepStmt, orphanProbeStmt]);
+      summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+      hasOrphanRecurring = changed(orphanProbe);
+    } else {
+      const swept = await sweepStmt.run();
+      summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+      hasOrphanRecurring = changed(await orphanProbeStmt.run());
+    }
   } catch (err) {
     console.error('[checkins-cron] lease sweep failed:', safeErrorCategory(err));
+  }
+
+  // Self-heal active recurring commitments whose prior occurrence reached a terminal/pre-latched
+  // state while a post-latch rollback or materialization D1 write failed, so no recurring series stalls.
+  if (hasOrphanRecurring) {
+    try {
+      const orphans = await env.DB.prepare(
+        `SELECT m.id AS commitment_id, m.user_id, m.channel, m.recurrence, m.timezone, m.local_time, m.status AS commitment_status
+           FROM commitments m
+          WHERE m.status = 'active'
+            AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
+            AND EXISTS (SELECT 1 FROM commitment_checkins prev WHERE prev.commitment_id = m.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM commitment_checkins open_ck
+               WHERE open_ck.commitment_id = m.id
+                 AND open_ck.status IN ('pending', 'sending', 'awaiting_time')
+            )
+          LIMIT ?`
+      ).bind(Math.min(limit, 25)).all();
+      for (const orphanRow of (orphans && orphans.results) || []) {
+        if (!budget.hasRoom('delivery')) break;
+        try {
+          if (await materializeNextOccurrence(env, orphanRow, now)) summary.materialized++;
+        } catch (err) {
+          console.error('[checkins-cron] recurring self-heal failed:', safeErrorCategory(err));
+        }
+      }
+    } catch (err) {
+      console.error('[checkins-cron] recurring orphan scan failed:', safeErrorCategory(err));
+    }
   }
 
   // FBQ-06: a held row (next_attempt_at in the future) is outside the scan, and
@@ -915,6 +1005,12 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // ring that wakes anyone. Read the SAME recipient clock the TCPA gate uses.
     // Checked AFTER the stale retire above, so a genuinely stale (>24h) night
     // check-in is parked no-shame, not deferred toward forever.
+    if (!outcome && row.channel === 'text') {
+      const rawRowTz = row.timezone === null || row.timezone === undefined ? '' : String(row.timezone).trim();
+      if (rawRowTz && !isValidIanaTimezone(rawRowTz)) {
+        row = { ...row, channel: 'push' };
+      }
+    }
     if (!outcome && row.channel === 'text') {
       const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
       row = { ...row, _initialGuardTz: guardTz };
@@ -1226,22 +1322,31 @@ export async function runEscalations(rawEnv, opts = {}) {
 
     let outcome = null;
     let claimedBeforeSend = false;
+    const rawCommitmentTz = row.commitment_timezone === null || row.commitment_timezone === undefined
+      ? ''
+      : String(row.commitment_timezone).trim();
     if (row.ceiling === 'none') {
       outcome = { status: 'skipped', detail: 'ceiling_none' };
     } else if (!Number(row.is_pro)) {
       outcome = { status: 'skipped', detail: 'not_pro' };
+    } else if (rawCommitmentTz && !isValidIanaTimezone(rawCommitmentTz)) {
+      outcome = { status: 'skipped', detail: 'invalid_timezone' };
     } else {
       const guardTz = await nightGuardTimezone(env, row.user_id, row.commitment_timezone);
-      if (!withinUnscheduledDaytime(now, guardTz)) {
+      if (guardTz && !isValidIanaTimezone(String(guardTz).trim())) {
+        outcome = { status: 'skipped', detail: 'invalid_timezone' };
+      } else if (!withinUnscheduledDaytime(now, guardTz)) {
         await holdEscalation(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
         summary.deferred++; continue;
       }
 
-      let gate;
-      try {
-        gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now });
-      } catch (err) {
-        gate = { skip: (err && err.message) || 'consent_gate_error' };
+      let gate = outcome ? { skip: outcome.detail } : null;
+      if (!gate) {
+        try {
+          gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now });
+        } catch (err) {
+          gate = { skip: (err && err.message) || 'consent_gate_error' };
+        }
       }
       if (gate.defer) { await holdEscalation(env, row.checkin_id, gate.until); summary.deferred++; continue; }
 
@@ -1253,7 +1358,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         let claim = null;
         try {
           claim = await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
+            `UPDATE commitment_checkins SET escalated_at = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`
           ).bind(now, row.checkin_id).run();
         } catch (err) {
           console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
