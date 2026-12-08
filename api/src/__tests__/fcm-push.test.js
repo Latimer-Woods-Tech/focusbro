@@ -1666,30 +1666,22 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       )).status
     ).toBe(200);
 
-    // Intercept D1 right when INSERT INTO mobile_push_tokens is prepared (AFTER requireUser auth already passed!)
-    // and delete victim's account before the INSERT .run() executes!
-    const origPrepare = env.DB.prepare.bind(env.DB);
+    // Intercept atomic env.DB.batch([upsertStmt, trimStmt]) right after requireUser auth already passed,
+    // and delete victim's account before the batch executes!
+    const origBatch = env.DB.batch.bind(env.DB);
+    let batchCalledCount = 0;
     let intercepted = false;
     const racingEnv = {
       ...env,
       DB: {
         ...env.DB,
-        prepare(sql) {
-          const stmt = origPrepare(sql);
-          if (!intercepted && sql.includes('INSERT INTO mobile_push_tokens')) {
+        async batch(stmts) {
+          batchCalledCount += 1;
+          if (!intercepted) {
             intercepted = true;
-            const origBind = stmt.bind.bind(stmt);
-            stmt.bind = (...args) => {
-              const bound = origBind(...args);
-              const origRun = bound.run.bind(bound);
-              bound.run = async () => {
-                await deleteAccount(env, victim.userId);
-                return origRun();
-              };
-              return bound;
-            };
+            await deleteAccount(env, victim.userId);
           }
-          return stmt;
+          return origBatch(stmts);
         },
       },
     };
@@ -1704,6 +1696,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       CTX
     );
     expect(freshRes.status).toBe(401);
+    expect(batchCalledCount).toBe(1); // Proves upsert + trim execute via single atomic env.DB.batch!
     expect(
       env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(victim.userId).n
     ).toBe(0);
@@ -1715,22 +1708,12 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       ...env,
       DB: {
         ...env.DB,
-        prepare(sql) {
-          const stmt = origPrepare(sql);
-          if (!conflictIntercepted && sql.includes('INSERT INTO mobile_push_tokens')) {
+        async batch(stmts) {
+          if (!conflictIntercepted) {
             conflictIntercepted = true;
-            const origBind = stmt.bind.bind(stmt);
-            stmt.bind = (...args) => {
-              const bound = origBind(...args);
-              const origRun = bound.run.bind(bound);
-              bound.run = async () => {
-                env.DB.sqlite.prepare('DELETE FROM sessions WHERE user_id = ?').run(victim2.userId);
-                return origRun();
-              };
-              return bound;
-            };
+            env.DB.sqlite.prepare('DELETE FROM sessions WHERE user_id = ?').run(victim2.userId);
           }
-          return stmt;
+          return origBatch(stmts);
         },
       },
     };
@@ -1750,5 +1733,78 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(
       env.DB.sqlite.prepare('SELECT user_id FROM mobile_push_tokens WHERE token = ?').get(sharedToken).user_id
     ).toBe(other.userId);
+  });
+
+  it('P1: POST /auth/logout ignores stalled request body streams (< 200ms) and bounds stalled D1 mobile_push_tokens DELETE promises with LOGOUT_PUSH_PURGE_TIMEOUT_MS', async () => {
+    const env = makeEnv();
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. Stalled never-closing ReadableStream request body on POST /auth/logout MUST NOT be read!
+    const s1 = await createGuestSession(env);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: s1.cookie,
+          body: { platform: 'android', token: 'fcm_logout_stalled_body_tok_11111111111' },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    const stalledBodyReq = new Request(ORIGIN + '/auth/logout', {
+      method: 'POST',
+      headers: {
+        Cookie: s1.cookie,
+        Origin: ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: new ReadableStream({ start() { /* never closes */ } }),
+      duplex: 'half',
+    });
+
+    const bodyStart = Date.now();
+    const logoutRes1 = await worker.fetch(stalledBodyReq, env, CTX);
+    expect(Date.now() - bodyStart).toBeLessThan(200);
+    expect(logoutRes1.status).toBe(200);
+    expect(logoutRes1.headers.get('Set-Cookie')).toMatch(/__Host-focusbro_session=;.*Max-Age=0/);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(s1.userId).n
+    ).toBe(0);
+
+    // 2. Stalled D1 DELETE FROM mobile_push_tokens promise resolves 200 + Set-Cookie within LOGOUT_PUSH_PURGE_TIMEOUT_MS (< 200ms)
+    const s2 = await createGuestSession(env);
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    const hungDeleteEnv = {
+      ...env,
+      LOGOUT_PUSH_PURGE_TIMEOUT_MS: 25,
+      DB: {
+        ...env.DB,
+        prepare(sql) {
+          if (sql.includes('DELETE FROM mobile_push_tokens')) {
+            return {
+              bind() {
+                return {
+                  run: () => new Promise(() => { /* never resolves */ }),
+                };
+              },
+            };
+          }
+          return origPrepare(sql);
+        },
+      },
+    };
+
+    errSpy.mockClear();
+    const d1Start = Date.now();
+    const logoutRes2 = await worker.fetch(
+      makeReq('POST', '/auth/logout', { cookie: s2.cookie }),
+      hungDeleteEnv,
+      CTX
+    );
+    expect(Date.now() - d1Start).toBeLessThan(200);
+    expect(logoutRes2.status).toBe(200);
+    expect(logoutRes2.headers.get('Set-Cookie')).toMatch(/__Host-focusbro_session=;.*Max-Age=0/);
+    expect(errSpy).toHaveBeenCalledWith('[push] logout token purge failed:', 'Error');
   });
 });

@@ -358,7 +358,7 @@ describe('background soundscape + keep-awake', () => {
 });
 
 describe('cross-device mobile push registration consumer (/api/push/device)', () => {
-  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true } = {}) {
+  function bootWithPush({ receive = 'granted', platform = 'android', withPlugin = true, initialStorage = {}, initialDeleteStatus = 200 } = {}) {
     const base = boot({ native: false });
     const doc = makeDoc();
     const listeners = {};
@@ -386,7 +386,7 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     const App = { addListener: on('App') };
     const calls = [];
     let stallDeletePush = false;
-    let deletePushStatus = 200;
+    let deletePushStatus = initialDeleteStatus;
     let commitmentsStatus = 200;
     const fetch = vi.fn((input, init = {}) => {
       const url = typeof input === 'string' ? input : input.url;
@@ -403,9 +403,16 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ commitments: [] }) });
     });
     const winListeners = {};
+    const localStorage = {
+      s: { ...initialStorage },
+      getItem(k) { return this.s[k] ?? null; },
+      setItem(k, v) { this.s[k] = String(v); },
+      removeItem(k) { delete this.s[k]; },
+    };
     const win = {
       ...base.win,
       document: doc,
+      localStorage,
       fetch,
       addEventListener(t, fn) { (winListeners[t] = winListeners[t] || []).push(fn); },
       dispatchWin(t, detail) { (winListeners[t] || []).forEach((fn) => fn({ type: t, detail })); },
@@ -583,6 +590,48 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     await b.win.FocusBroNative.sync();
     await new Promise((r) => setTimeout(r, 0));
     expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
+  });
+
+  it('P1: cold WebView reopen (in-memory lastRegisteredToken === null) with fb_push_reg==="1" and denied OS permission fires DELETE /api/push/device, retains flag on 500, and clears on 200 without ever storing raw token', async () => {
+    // 1. Verify successful registration writes ONLY boolean marker '1', never raw token
+    const reg = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+    const secretTok = 'fcm_cold_reopen_secret_token_1234567890abcdef';
+    reg.listeners['PN:registration']({ value: secretTok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reg.win.localStorage.getItem('fb_push_reg')).toBe('1');
+    expect(JSON.stringify(reg.win.localStorage.s)).not.toContain(secretTok);
+
+    // 2. Cold WebView reopen with fresh JS memory (lastRegisteredToken is null), fb_push_reg='1', and OS permission now 'denied'
+    // First boot attempt fails DELETE with 500 -> fb_push_reg MUST stay '1' for retry, then succeeds on next sync()!
+    const coldFail = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+      initialDeleteStatus: 500,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldFail.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldFail.win.localStorage.getItem('fb_push_reg')).toBe('1');
+
+    coldFail.calls.length = 0;
+    coldFail.setDeletePushStatus(200);
+    await coldFail.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coldFail.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
+    expect(coldFail.win.localStorage.getItem('fb_push_reg')).toBeNull();
+
+    // 3. Fresh cold WebView reopen where DELETE succeeds (200) -> fires DELETE /api/push/device with {} on boot and clears fb_push_reg!
+    const coldOk = bootWithPush({
+      receive: 'denied',
+      platform: 'android',
+      initialStorage: { fb_push_reg: '1' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const bootDeletes = coldOk.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(bootDeletes).toHaveLength(1);
+    expect(bootDeletes[0].body).toEqual({});
+    expect(coldOk.win.localStorage.getItem('fb_push_reg')).toBeNull();
   });
 
   it('refuses POST /api/push/device on delayed registration or focusbro:push-token when checkPermissions is denied or PushNotifications is missing', async () => {

@@ -166,7 +166,7 @@ export function registerPushRoutes(router, ctx) {
     const nowISO = new Date().toISOString();
 
     try {
-      const upsertRes = await env.DB.prepare(
+      const upsertStmt = env.DB.prepare(
         `INSERT INTO mobile_push_tokens (user_id, token, platform, session_hash, created_at, updated_at)
          SELECT ?, ?, ?, ?, datetime(?), datetime(?)
           WHERE EXISTS (
@@ -206,16 +206,9 @@ export function registerPushRoutes(router, ctx) {
         auth.userId,
         sessionHash,
         nowISO
-      ).run();
+      );
 
-      const changes = upsertRes && upsertRes.meta && typeof upsertRes.meta.changes === 'number'
-        ? upsertRes.meta.changes
-        : null;
-      if (changes === 0) {
-        return jsonResponse({ error: 'Invalid token' }, 401);
-      }
-
-      await env.DB.prepare(
+      const trimStmt = env.DB.prepare(
         `DELETE FROM mobile_push_tokens
           WHERE user_id = ?
             AND id NOT IN (
@@ -223,7 +216,23 @@ export function registerPushRoutes(router, ctx) {
                WHERE user_id = ?
                ORDER BY (token = ?) DESC, updated_at DESC, id DESC
                LIMIT ${MAX_MOBILE_DEVICES_PER_USER})`
-      ).bind(auth.userId, auth.userId, deviceToken).run();
+      ).bind(auth.userId, auth.userId, deviceToken);
+
+      let upsertRes;
+      if (typeof env.DB.batch === 'function') {
+        const batchResults = await env.DB.batch([upsertStmt, trimStmt]);
+        upsertRes = Array.isArray(batchResults) ? batchResults[0] : null;
+      } else {
+        upsertRes = await upsertStmt.run();
+        await trimStmt.run();
+      }
+
+      const changes = upsertRes && upsertRes.meta && typeof upsertRes.meta.changes === 'number'
+        ? upsertRes.meta.changes
+        : null;
+      if (changes === 0) {
+        return jsonResponse({ error: 'Invalid token' }, 401);
+      }
     } catch {
       return jsonResponse({ error: 'Failed to register device' }, 500);
     }

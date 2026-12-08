@@ -1488,12 +1488,14 @@ function isMissingMobilePushTableError(err) {
 const LOGOUT_PUSH_PURGE_TIMEOUT_MS = 2000;
 
 async function purgeMobilePushTokensOnLogout(env, sql, binds) {
+  const customMs = Number(env && env.LOGOUT_PUSH_PURGE_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(customMs) && customMs > 0 ? customMs : LOGOUT_PUSH_PURGE_TIMEOUT_MS;
   let timer;
   try {
     const delRes = await Promise.race([
       env.DB.prepare(sql).bind(...binds).run(),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('logout_push_purge_timeout')), LOGOUT_PUSH_PURGE_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new Error('logout_push_purge_timeout')), timeoutMs);
       }),
     ]);
     if (!delRes || delRes.success === false) {
@@ -1564,23 +1566,12 @@ router.post('/auth/logout', async (request, env) => {
         expiredSessionCookie()
       );
     }
-    let logoutBody = null;
-    try { logoutBody = await request.json(); } catch { logoutBody = null; }
-    const rawDeviceToken = typeof logoutBody?.token === 'string' ? logoutBody.token.trim() : '';
     const tokHash = await hashSessionCredential(auth.token);
-    if (rawDeviceToken) {
-      await purgeMobilePushTokensOnLogout(
-        env,
-        'DELETE FROM mobile_push_tokens WHERE user_id = ? AND (session_hash = ? OR token = ?)',
-        [auth.payload.sub, tokHash, rawDeviceToken]
-      );
-    } else {
-      await purgeMobilePushTokensOnLogout(
-        env,
-        'DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_hash = ?',
-        [auth.payload.sub, tokHash]
-      );
-    }
+    await purgeMobilePushTokensOnLogout(
+      env,
+      'DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_hash = ?',
+      [auth.payload.sub, tokHash]
+    );
     return responseWithCookie(jsonResponse({ success: true }, 200), expiredSessionCookie());
   } catch (error) {
     console.error('[AUTH] Logout error:', safeErrorCategory(error));
