@@ -2872,25 +2872,23 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const suspendAfterPreLatchCommitDb = {
       prepare(sql) {
         const stmt = db.prepare(sql);
-        if (/UPDATE commitment_checkins[\s\S]*WHERE id = \? AND status = 'sending' AND lease_until = \? AND responded_at IS NULL[\s\S]*AND EXISTS/i.test(sql)) {
-          return {
-            bind(...args) {
-              const bound = stmt.bind(...args);
-              return {
-                ...bound,
-                async run() {
-                  const res = await bound.run(); // D1 commits the in-flight send latch!
-                  notifyPreLatchCommitted();
-                  await preLatchReturnBarrier; // RPC response is still in flight back to the Worker!
-                  return res;
-                },
-              };
-            },
-          };
-        }
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
         return stmt;
       },
-      batch: (stmts) => db.batch(stmts),
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyPreLatchCommitted();
+          await preLatchReturnBarrier; // D1 committed the batch; RPC response is still in flight back to the Worker!
+        }
+        return res;
+      },
     };
 
     const telnyxEvents = [];
@@ -2907,7 +2905,10 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
 
     // 1. Start cron delivery; wait until D1 has committed preLatch while Worker awaits RPC return
     const cronPromise = runDueCheckins({ DB: suspendAfterPreLatchCommitDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
-    await preLatchCommitted;
+    await Promise.race([
+      preLatchCommitted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('cron preLatch never inserted inflight_user')), 400)),
+    ]);
 
     // 2. Fire concurrent web opt-out POST /api/consent/opt-out while preLatch RPC response is in flight!
     let optOutFinished = false;
@@ -2972,25 +2973,23 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const stalledLatchDb = {
       prepare(sql) {
         const stmt = db.prepare(sql);
-        if (/UPDATE commitment_checkins[\s\S]*SET last_error = \?[\s\S]*WHERE id = \? AND status = 'sending'/i.test(sql)) {
-          return {
-            bind(...args) {
-              const bound = stmt.bind(...args);
-              return {
-                ...bound,
-                async run() {
-                  const res = await bound.run(); // marker committed in D1 at simNowMs!
-                  notifyLatchCommitted();
-                  await stalledLatchBarrier; // D1 RPC response stalls!
-                  return res;
-                },
-              };
-            },
-          };
-        }
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
         return stmt;
       },
-      batch: (stmts) => db.batch(stmts),
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyLatchCommitted();
+          await stalledLatchBarrier; // D1 committed the marker; RPC response stalls!
+        }
+        return res;
+      },
     };
 
     const spyExpired = vi.fn(async () => ({ ok: true, status: 200 }));
@@ -3000,7 +2999,10 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       { DB: stalledLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: clockFn },
       { now: DAYTIME, clockMs: clockFn },
     );
-    await latchCommitted;
+    await Promise.race([
+      latchCommitted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('cron preLatch never inserted inflight_user')), 400)),
+    ]);
 
     let optOutReturned = false;
     const optOutPromise = handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
@@ -3030,22 +3032,78 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       status: 'pending', delivered_at: null, last_error: 'dispatch_lease_expired',
     });
 
-    // (b) When preLatch returns within budget (+2s elapsed), fetch receives a bounded remaining-budget AbortSignal
+    // (b) Dynamic remaining-budget fetch timeout proof (P2):
+    // Advance dispatch clock by +9,000ms during preLatch -> out of 15,000ms window minus 1,000ms safety margin,
+    // remaining fetchTimeoutMs MUST equal 5,000ms (NOT 10,000ms or 14,000ms): still pending at +4,900ms, aborted at +5,100ms!
     db.sqlite.exec(`DELETE FROM sms_send_counters;
       DELETE FROM commitment_checkins;
       UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text';
       INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
         VALUES ('ci_signal_budget', 'cm1', 'u1', '2026-07-06T15:59:30.000Z', 'text', 'pending');`);
-    let budgetClockMs = Date.parse(DAYTIME);
-    const spySignal = vi.fn(async () => ({ ok: true, status: 200 }));
-    vi.stubGlobal('fetch', spySignal);
-    await runDueCheckins(
-      { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => budgetClockMs },
-      { now: DAYTIME, clockMs: () => budgetClockMs },
-    );
-    const calls = telnyxCalls(spySignal);
-    expect(calls).toHaveLength(1);
-    expect(calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    vi.useFakeTimers();
+    try {
+      let budgetClockMs = Date.parse(DAYTIME);
+      const dynamicBudgetDb = {
+        prepare(sql) {
+          const stmt = db.prepare(sql);
+          Object.defineProperty(stmt, '_sql', { value: sql });
+          const origBind = stmt.bind.bind(stmt);
+          stmt.bind = (...args) => {
+            const bound = origBind(...args);
+            Object.defineProperty(bound, '_sql', { value: sql });
+            return bound;
+          };
+          return stmt;
+        },
+        async batch(stmts) {
+          const res = await db.batch(stmts);
+          if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+            budgetClockMs += 9_000; // 9s elapsed during preLatch -> remaining fetch budget = 15s - 9s - 1s = 5,000ms!
+          }
+          return res;
+        },
+      };
+
+      let signalAborted = false;
+      let notifyFetchEntered;
+      const fetchEntered = new Promise((r) => { notifyFetchEntered = r; });
+      const spySignal = vi.fn((url, init = {}) => {
+        if (!String(url).includes('telnyx.com')) return Promise.resolve({ ok: true, status: 200 });
+        notifyFetchEntered();
+        return new Promise((_, reject) => {
+          const sig = init.signal;
+          if (!sig) return;
+          if (sig.aborted) {
+            signalAborted = true;
+            reject(sig.reason || new Error('TimeoutError'));
+            return;
+          }
+          sig.addEventListener('abort', () => {
+            signalAborted = true;
+            reject(sig.reason || new Error('TimeoutError'));
+          }, { once: true });
+        });
+      });
+      vi.stubGlobal('fetch', spySignal);
+
+      const budgetCronPromise = runDueCheckins(
+        { DB: dynamicBudgetDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1', __smsClockMs: () => budgetClockMs },
+        { now: DAYTIME, clockMs: () => budgetClockMs },
+      );
+      await fetchEntered;
+      expect(signalAborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(signalAborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(signalAborted).toBe(true);
+      const sBudget = await budgetCronPromise;
+      expect(sBudget.sent).toBe(0);
+      expect(sBudget.retry).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('P1: consented conversational replies (sendSms) join the atomic inflight_user drain fence and abort without fetch if pre-fetch D1 latch stalls past expiry', async () => {
@@ -3310,5 +3368,359 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at FROM commitment_checkins WHERE id = 'ci_409_esc'`).get()).toEqual({
       escalated_at: '2026-07-07T11:02:00.000Z', escalation_sent_at: '2026-07-07T11:02:00.000Z',
     });
+  });
+
+  it('P1: snoozing or merging a check-in while an escalation preLatch response is stalled cannot erase the inflight_user marker in sms_send_counters', async () => {
+    const handlers = {};
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    seedCm(db, {
+      id: 'ci_esc_snooze_fence',
+      ch: 'push',
+      status: 'sent',
+      start: '2026-07-06T15:00:00.000Z',
+      sched: '2026-07-06T15:30:00.000Z',
+      delivered: '2026-07-06T15:30:00.000Z',
+    });
+    // Also seed an open twin at 16:30Z so we can exercise BOTH snooze ('moved') AND open-twin merge ('merged') clearing commitment_checkins.last_error!
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+      VALUES ('ci_esc_twin_target', 'cm1', 'u1', '2026-07-06T16:30:00.000Z', 'push', 'pending')`);
+
+    let notifyEscLatchCommitted;
+    const escLatchCommitted = new Promise((r) => { notifyEscLatchCommitted = r; });
+    let releaseEscLatchReturn;
+    const escLatchReturnBarrier = new Promise((r) => { releaseEscLatchReturn = r; });
+
+    let notifyEscFetchStarted;
+    const escFetchStarted = new Promise((r) => { notifyEscFetchStarted = r; });
+    let releaseEscFetch;
+    const escFetchBarrier = new Promise((r) => { releaseEscFetch = r; });
+
+    const stallEscLatchDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /'inflight_user'/i.test(String((st && st._sql) || '')))) {
+          notifyEscLatchCommitted();
+          await escLatchReturnBarrier;
+        }
+        return res;
+      },
+    };
+
+    const events = [];
+    const spyEsc = vi.fn(async (url) => {
+      if (String(url).includes('telnyx.com')) {
+        events.push('esc_fetch_started');
+        notifyEscFetchStarted();
+        await escFetchBarrier;
+        events.push('esc_fetch_finished');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyEsc);
+
+    const escPromise = runEscalations({ DB: stallEscLatchDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    await Promise.race([
+      escLatchCommitted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('escalation preLatch never wrote inflight_user')), 400)),
+    ]);
+
+    // While escalation preLatch RPC is stalled:
+    // 1) Snooze ('moved') overwrites commitment_checkins.last_error = NULL
+    const snoozed = await rependCheckin({ DB: db }, { checkinId: 'ci_esc_snooze_fence', userId: 'u1', scheduledFor: '2026-07-06T16:15:00.000Z' });
+    expect(snoozed).toBe('moved');
+    // 2) Merge onto ci_esc_twin_target ('merged') overwrites commitment_checkins.last_error = 'duplicate_occurrence'
+    const merged = await rependCheckin({ DB: db }, { checkinId: 'ci_esc_snooze_fence', userId: 'u1', scheduledFor: '2026-07-06T16:30:00.000Z' });
+    expect(merged).toBe('merged');
+    expect(db.sqlite.prepare(`SELECT last_error FROM commitment_checkins WHERE id = 'ci_esc_snooze_fence'`).get().last_error).toBe('duplicate_occurrence');
+
+    // Yet sms_send_counters STILL holds the live 'inflight_user' marker, so concurrent POST /api/consent/opt-out MUST block!
+    let optOutFinished = false;
+    const optOutPromise = handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text' }),
+    }), { DB: db, JWT_SECRET: 's'.repeat(40) }).then((res) => {
+      optOutFinished = true;
+      events.push('opt_out_returned');
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(optOutFinished).toBe(false);
+
+    // Resume stalled escalation preLatch -> fetch starts -> opt-out STILL blocked until fetch finishes and finally deletes 'inflight_user'!
+    releaseEscLatchReturn();
+    await escFetchStarted;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(optOutFinished).toBe(false);
+
+    releaseEscFetch();
+    const [, optOutRes] = await Promise.all([escPromise, optOutPromise]);
+    expect(optOutRes.status).toBe(200);
+    expect(events).toEqual(['esc_fetch_started', 'esc_fetch_finished', 'opt_out_returned']);
+    expect(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM sms_send_counters WHERE scope = 'inflight_user'`).get().n).toBe(0);
+  });
+
+  it('P1: drainInFlightSmsDispatches fails closed (HTTP 503) when D1 marker reads fail within the dispatch window and recovers cleanly on transient 1st-read error', async () => {
+    const handlers = {};
+    const router = { get: (p, h) => { handlers['GET ' + p] = h; }, post: (p, h) => { handlers['POST ' + p] = h; } };
+    registerConsentRoutes(router, {
+      getAuthToken: () => 'tok',
+      verifyToken: async () => ({ sub: 'u1' }),
+      jsonResponse: (b, s = 200) => new Response(JSON.stringify(b), { status: s }),
+      generateUUID: () => crypto.randomUUID(),
+    });
+
+    // Seed an active pre-revocation in-flight marker in sms_send_counters within its 15s window
+    const simNowMs = Date.parse(DAYTIME);
+    const activeUntilISO = new Date(simNowMs + 12_000).toISOString();
+    db.sqlite.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('inflight_user', 'u1', 'inflight:test-fail-closed', 1, ?)`
+    ).run(activeUntilISO);
+
+    // (a) Persistent D1 marker SELECT failure while revocation has committed and dispatch window is still open -> MUST return 503 (NEVER 200!), while D1 revocation stands!
+    const brokenDrainReadDb = {
+      prepare(sql) {
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind() {
+              return {
+                async first() { throw new Error('d1_marker_read_down'); },
+              };
+            },
+          };
+        }
+        return db.prepare(sql);
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const failClosedRes = await handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text' }),
+    }), { DB: brokenDrainReadDb, JWT_SECRET: 's'.repeat(40), __smsClockMs: () => simNowMs });
+
+    expect(failClosedRes.status).toBe(503);
+    const failClosedBody = await failClosedRes.json();
+    expect(failClosedBody).toMatchObject({ ok: false, error: 'opt_out_drain_unavailable' });
+    // Revocation itself already committed in D1 so no new preLatch can pass!
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+
+    // (b) Transient 1st marker-read error followed by healthy retry read -> waits for active marker to clear before returning 200!
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    let markerReadCalls = 0;
+    const transientReadErrDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async first() {
+                  markerReadCalls++;
+                  if (markerReadCalls === 1) throw new Error('transient_d1_read_blip');
+                  return bound.first();
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    let retryOptOutDone = false;
+    const retryOptOutPromise = handlers['POST /api/consent/opt-out'](new Request('https://focusbro.net/api/consent/opt-out', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'text' }),
+    }), { DB: transientReadErrDb, JWT_SECRET: 's'.repeat(40), __smsClockMs: () => simNowMs }).then((res) => {
+      retryOptOutDone = true;
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 90));
+    expect(markerReadCalls).toBeGreaterThanOrEqual(2);
+    expect(retryOptOutDone).toBe(false); // Still blocked on the live 'inflight_user' marker!
+
+    // Clear the in-flight marker (simulating fetch completion) -> opt-out now returns 200!
+    db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user'`);
+    const okAfterRetryRes = await retryOptOutPromise;
+    expect(okAfterRetryRes.status).toBe(200);
+  });
+
+  it('P1: freezes { key, from, to, text } in commitment_checkins.last_error during preLatch so uncertain timeout + post-send D1 failure + title edit before retry transmits ZERO duplicate SMS (scheduled & escalation)', async () => {
+    const seenKeys = new Map();
+    let transmitted = 0;
+    let simulateTimeoutOnCall = false;
+    const spyTelnyx = vi.fn(async (url, init = {}) => {
+      if (!String(url).includes('telnyx.com')) return { ok: true, status: 200 };
+      const idemKey = init.headers['Idempotency-Key'];
+      expect(idemKey).toMatch(/^fb-(?:sched|esc)-[0-9a-f]{48}$/);
+      const rawBody = String(init.body || '');
+      if (seenKeys.has(idemKey)) {
+        if (seenKeys.get(idemKey) !== rawBody) {
+          return { ok: false, status: 422, text: async () => '{"errors":[{"code":"idempotency_key_payload_mismatch"}]}' };
+        }
+      } else {
+        seenKeys.set(idemKey, rawBody);
+        transmitted++; // Telnyx server-side accepted & sent the message!
+      }
+      if (simulateTimeoutOnCall) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      return { ok: true, status: 200 };
+    });
+    vi.stubGlobal('fetch', spyTelnyx);
+
+    // (a) Escalation: Telnyx accepts follow-up #1 -> response times out AND post-fetch D1 latch write fails -> user edits commitment.title -> claim expires -> retry reuses frozen { key, text } so transmitted STAYS 1!
+    seedCm(db, {
+      id: 'ci_esc_frozen_title',
+      title: 'Draft Q4 taxes',
+      ch: 'push',
+      status: 'sent',
+      start: '2026-07-06T15:00:00.000Z',
+      sched: '2026-07-06T15:30:00.000Z',
+      delivered: '2026-07-06T15:30:00.000Z',
+    });
+
+    let failPostFetchWrites = false;
+    const failPostFetchD1 = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (failPostFetchWrites && /UPDATE commitment_checkins/i.test(sql)) {
+          return { bind() { return { async run() { throw new Error('post_timeout_d1_down'); } }; } };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    simulateTimeoutOnCall = true;
+    const spyEscTick1 = vi.fn(async (url, init) => {
+      const p = spyTelnyx(url, init);
+      if (String(url).includes('telnyx.com')) failPostFetchWrites = true;
+      return p;
+    });
+    vi.stubGlobal('fetch', spyEscTick1);
+
+    await runEscalations({ DB: failPostFetchD1, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(transmitted).toBe(1);
+    expect(db.sqlite.prepare(`SELECT escalated_at, last_error FROM commitment_checkins WHERE id = 'ci_esc_frozen_title'`).get().escalated_at).toBeNull();
+
+    // User edits commitment.title before lease expires!
+    db.sqlite.exec(`UPDATE commitments SET title = 'Completely edited tax title' WHERE id = 'cm1'`);
+
+    // After SEND_LEASE_MIN + 1m with healthy D1 & Telnyx: retry reuses frozen { key, text } -> transmitted STILL 1 (zero duplicate follow-up!) and escalated_at converges!
+    simulateTimeoutOnCall = false;
+    failPostFetchWrites = false;
+    vi.stubGlobal('fetch', spyTelnyx);
+    const afterEscLeaseISO = new Date(Date.parse(DAYTIME) + (SEND_LEASE_MIN + 1) * 60 * 1000).toISOString();
+    const sEscRecover = await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: afterEscLeaseISO });
+    expect(sEscRecover.escalated).toBe(1);
+    expect(transmitted).toBe(1);
+    expect(db.sqlite.prepare(`SELECT escalated_at, escalation_sent_at, last_error FROM commitment_checkins WHERE id = 'ci_esc_frozen_title'`).get()).toEqual({
+      escalated_at: afterEscLeaseISO, escalation_sent_at: afterEscLeaseISO, last_error: null,
+    });
+
+    // (b) Scheduled check-in: Telnyx accepts reminder -> response times out AND post-fetch D1 status write fails -> user edits commitment.title -> lease sweep reclaims row (preserving __sms_attempt__!) -> retry reuses frozen { key, text } so transmitted advances by ONLY 1 (to 2 total) and converges status='sent'!
+    db.sqlite.exec(`DELETE FROM sms_send_counters;
+      DELETE FROM commitment_checkins;
+      UPDATE commitments SET title = 'Morning stretch' WHERE id = 'cm1';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+        VALUES ('ci_sched_frozen_title', 'cm1', 'u1', '2026-07-06T16:00:00.000Z', 'text', 'pending');`);
+
+    simulateTimeoutOnCall = true;
+    failPostFetchWrites = false;
+    const spySchedTick1 = vi.fn(async (url, init) => {
+      const p = spyTelnyx(url, init);
+      if (String(url).includes('telnyx.com')) failPostFetchWrites = true;
+      return p;
+    });
+    vi.stubGlobal('fetch', spySchedTick1);
+
+    await runDueCheckins({ DB: failPostFetchD1, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: '2026-07-06T16:01:00.000Z' });
+    expect(transmitted).toBe(2);
+    expect(db.sqlite.prepare(`SELECT status, delivered_at FROM commitment_checkins WHERE id = 'ci_sched_frozen_title'`).get()).toEqual({
+      status: 'sending', delivered_at: null,
+    });
+
+    // User edits commitment.title while row is stranded in 'sending'
+    db.sqlite.exec(`UPDATE commitments SET title = 'Evening yoga instead' WHERE id = 'cm1'`);
+
+    // After SEND_LEASE_MIN + 1m: sweep reclaims row back to 'pending' while preserving frozen __sms_attempt__, and retry deduplicates at Telnyx (transmitted STAYS 2!)
+    simulateTimeoutOnCall = false;
+    failPostFetchWrites = false;
+    vi.stubGlobal('fetch', spyTelnyx);
+    const afterSchedLeaseISO = new Date(Date.parse('2026-07-06T16:01:00.000Z') + (SEND_LEASE_MIN + 1) * 60 * 1000).toISOString();
+    const sSchedRecover = await runDueCheckins({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: afterSchedLeaseISO });
+    expect(sSchedRecover.reclaimed).toBe(1);
+    expect(sSchedRecover.sent).toBe(1);
+    expect(transmitted).toBe(2);
+    expect(db.sqlite.prepare(`SELECT status, delivered_at, last_error FROM commitment_checkins WHERE id = 'ci_sched_frozen_title'`).get()).toEqual({
+      status: 'sent', delivered_at: afterSchedLeaseISO, last_error: null,
+    });
+  });
+
+  it('P2: rependCheckin bumps same-slot scheduled_for atomically inside SQL UPDATE even if a concurrent write lands right before UPDATE', async () => {
+    seedCm(db, { id: 'ci_atomic_repend_slot', start: '2026-07-06T15:00:00.000Z', sched: '2026-07-06T15:00:00.000Z' });
+    const targetSlot = '2026-07-07T09:00:00.000Z';
+
+    // Simulate a concurrent writer setting scheduled_for = targetSlot immediately before rependCheckin's UPDATE commitment_checkins runs
+    const concurrentSlotDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        if (/UPDATE commitment_checkins[\s\S]*SET status = 'pending', scheduled_for/i.test(sql)) {
+          return {
+            bind(...args) {
+              const bound = stmt.bind(...args);
+              return {
+                ...bound,
+                async run() {
+                  db.sqlite.prepare(`UPDATE commitment_checkins SET scheduled_for = ? WHERE id = 'ci_atomic_repend_slot'`).run(targetSlot);
+                  return bound.run();
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (stmts) => db.batch(stmts),
+    };
+
+    const res = await rependCheckin({ DB: concurrentSlotDb }, {
+      checkinId: 'ci_atomic_repend_slot',
+      userId: 'u1',
+      scheduledFor: targetSlot,
+    });
+    expect(res).toBe('moved');
+    const updated = db.sqlite.prepare(`SELECT scheduled_for, last_error FROM commitment_checkins WHERE id = 'ci_atomic_repend_slot'`).get();
+    expect(updated.scheduled_for).toBe('2026-07-07T09:00:00.001Z');
+    expect(updated.last_error).toBeNull();
   });
 });

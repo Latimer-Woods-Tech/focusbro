@@ -238,7 +238,8 @@ export const ON_OPEN_OCCURRENCE_CONFLICT =
   `ON CONFLICT(commitment_id, scheduled_for) WHERE status IN ('pending', 'sending') DO NOTHING`;
 
 const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
-          WHERE o.commitment_id = commitment_checkins.commitment_id AND o.scheduled_for = ?
+          WHERE o.commitment_id = commitment_checkins.commitment_id
+            AND o.scheduled_for = CASE WHEN commitment_checkins.scheduled_for = ?1 THEN ?4 ELSE ?1 END
             AND o.status IN ('pending', 'sending') AND o.id <> commitment_checkins.id)`;
 
 /**
@@ -250,36 +251,29 @@ const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
  * Never throws on the index. Returns 'moved' | 'merged' | 'none'.
  */
 export async function rependCheckin(env, { checkinId, userId, scheduledFor, requireVerifiedSmsPhone = null }) {
-  let nextScheduledFor = scheduledFor;
-  try {
-    const existing = await env.DB.prepare(
-      `SELECT scheduled_for FROM commitment_checkins WHERE id = ? AND user_id = ?`
-    ).bind(checkinId, userId).first();
-    if (existing && typeof existing.scheduled_for === 'string' && existing.scheduled_for === nextScheduledFor) {
-      const parsedMs = Date.parse(nextScheduledFor);
-      nextScheduledFor = Number.isFinite(parsedMs)
-        ? new Date(parsedMs + 1).toISOString()
-        : `${nextScheduledFor}#1`;
-    }
-  } catch { /* non-fatal on minimal fake-D1 doubles */ }
+  const parsedMs = Date.parse(scheduledFor);
+  const bumpedISO = Number.isFinite(parsedMs)
+    ? new Date(parsedMs + 1).toISOString()
+    : `${scheduledFor}#1`;
   const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
   const smsGuardSql = trimmedSmsPhone
-    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
+    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ?5 AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ?6 AND u.phone IS NOT NULL AND TRIM(u.phone) = ?7 AND u.phone_verified_at IS NOT NULL)`
     : '';
   const smsGuardBinds = trimmedSmsPhone ? [userId, trimmedSmsPhone, trimmedSmsPhone] : [];
   const moved = await env.DB.prepare(
     `UPDATE commitment_checkins
-        SET status = 'pending', scheduled_for = ?, attempts = 0, last_error = NULL, responded_at = NULL,
+        SET status = 'pending', scheduled_for = CASE WHEN scheduled_for = ?1 THEN ?4 ELSE ?1 END,
+            attempts = 0, last_error = NULL, responded_at = NULL,
             next_attempt_at = NULL, escalated_at = NULL, escalation_retry_after = NULL
-      WHERE id = ? AND user_id = ? AND NOT ${OPEN_TWIN_AT}${smsGuardSql}`
-  ).bind(nextScheduledFor, checkinId, userId, nextScheduledFor, ...smsGuardBinds).run();
+      WHERE id = ?2 AND user_id = ?3 AND NOT ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(scheduledFor, checkinId, userId, bumpedISO, ...smsGuardBinds).run();
   if (moved && moved.meta && moved.meta.changes > 0) return 'moved';
   const merged = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'skipped', last_error = 'duplicate_occurrence', lease_until = NULL,
             responded_at = datetime('now')
-      WHERE id = ? AND user_id = ? AND ${OPEN_TWIN_AT}${smsGuardSql}`
-  ).bind(checkinId, userId, nextScheduledFor, ...smsGuardBinds).run();
+      WHERE id = ?2 AND user_id = ?3 AND ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(scheduledFor, checkinId, userId, bumpedISO, ...smsGuardBinds).run();
   return merged && merged.meta && merged.meta.changes > 0 ? 'merged' : 'none';
 }
 

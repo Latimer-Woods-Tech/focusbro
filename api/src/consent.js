@@ -501,79 +501,92 @@ export function resolveSmsDispatchClock(env, opts) {
   return () => Date.now();
 }
 
+export function makeFetchTimeoutController(ms) {
+  if (typeof AbortController === 'undefined') return { signal: undefined, clear() {} };
+  const ctrl = new AbortController();
+  const safeMs = Math.max(1, Math.floor(Number(ms) || 10_000));
+  const timer = setTimeout(() => {
+    const err = typeof DOMException !== 'undefined'
+      ? new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      : new Error('TimeoutError');
+    ctrl.abort(err);
+  }, safeMs);
+  return {
+    signal: ctrl.signal,
+    clear() { clearTimeout(timer); },
+  };
+}
+
+export class OptOutDrainUnavailableError extends Error {
+  constructor(message = 'opt_out_drain_unavailable') {
+    super(message);
+    this.name = 'OptOutDrainUnavailableError';
+    this.code = 'opt_out_drain_unavailable';
+  }
+}
+
+export function isOptOutDrainUnavailableError(err) {
+  return Boolean(err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError'));
+}
+
 /**
  * Wait for any already-linearized in-flight Telnyx HTTP dispatch for `userId`
- * (`commitment_checkins.last_error LIKE '__sms%inflight__:%'` OR
- * `sms_send_counters.scope = 'inflight_user'`) to settle and clear its marker in
- * D1 before returning a web opt-out / preference-change response, ensuring
- * linearizable opt-out ordering across cron deliveries and conversational replies.
+ * (`sms_send_counters.scope = 'inflight_user'`, written atomically by scheduled
+ * cron, escalation cron, and `sendSms` conversational replies) to settle and
+ * clear its marker in D1 before returning a web opt-out / preference-change
+ * response. 100% fail-closed: never treats a failed D1 read as empty — only
+ * returns normally when a D1 read succeeds and finds 0 un-expired markers or
+ * when the worst-case pre-revocation dispatch window has elapsed; otherwise
+ * throws `OptOutDrainUnavailableError` so the route returns HTTP 503.
  */
 export async function drainInFlightSmsDispatches(env, userId, opts = {}) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !userId) return;
   const clockMs = resolveSmsDispatchClock(env, opts);
+  const drainStartMs = clockMs();
+  const worstCaseExpiryMs = drainStartMs + SMS_DISPATCH_WINDOW_MS;
+  const maxReadFailures = (opts && Number.isInteger(opts.maxReadFailures) && opts.maxReadFailures > 0)
+    ? opts.maxReadFailures
+    : 4;
   const hardCapMs = SMS_DISPATCH_WINDOW_MS + 1_000;
   const monoNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
     ? () => performance.now()
     : () => Date.now();
   const t0 = monoNow();
+  let consecutiveReadFailures = 0;
+
   while (monoNow() - t0 < hardCapMs) {
     const nowMs = clockMs();
-    let hasActive = false;
+    if (nowMs >= worstCaseExpiryMs) return;
+
+    let row = null;
     try {
       const st = env.DB.prepare(
-        `SELECT last_error FROM commitment_checkins
-          WHERE user_id = ?
-            AND (last_error LIKE '__sms_inflight__:%' OR last_error LIKE '__sms_esc_inflight__:%')`
+        `SELECT updated_at FROM sms_send_counters
+          WHERE scope = 'inflight_user' AND scope_key = ? AND updated_at > ?
+          ORDER BY updated_at DESC LIMIT 1`
       );
-      if (st && typeof st.bind === 'function') {
-        const bound = st.bind(userId);
-        let rows = [];
-        if (bound && typeof bound.all === 'function') {
-          const res = await bound.all();
-          rows = (res && Array.isArray(res.results)) ? res.results : [];
-        } else if (bound && typeof bound.first === 'function') {
-          const one = await bound.first();
-          if (one) rows = [one];
-        }
-        for (const r of rows) {
-          const marker = r && typeof r.last_error === 'string' ? r.last_error : '';
-          const colonIdx = marker.indexOf(':');
-          const untilISO = colonIdx >= 0 ? marker.slice(colonIdx + 1) : '';
-          const untilMs = Date.parse(untilISO);
-          if (!Number.isNaN(untilMs) && untilMs > nowMs) {
-            hasActive = true;
-            break;
-          }
-        }
-      }
+      const bound = st.bind(userId, new Date(nowMs).toISOString());
+      row = await bound.first();
+      consecutiveReadFailures = 0;
     } catch {
-      // non-fatal on minimal fake-D1 doubles
-    }
-
-    if (!hasActive) {
-      try {
-        const st2 = env.DB.prepare(
-          `SELECT updated_at FROM sms_send_counters
-            WHERE scope = 'inflight_user' AND scope_key = ? AND updated_at > ?
-            ORDER BY updated_at DESC LIMIT 1`
-        );
-        if (st2 && typeof st2.bind === 'function') {
-          const bound2 = st2.bind(userId, new Date(nowMs).toISOString());
-          if (bound2 && typeof bound2.first === 'function') {
-            const row2 = await bound2.first();
-            const untilMs2 = row2 && typeof row2.updated_at === 'string' ? Date.parse(row2.updated_at) : NaN;
-            if (!Number.isNaN(untilMs2) && untilMs2 > nowMs) {
-              hasActive = true;
-            }
-          }
-        }
-      } catch {
-        // non-fatal on minimal fake-D1 doubles
+      consecutiveReadFailures++;
+      if (clockMs() >= worstCaseExpiryMs) return;
+      if (consecutiveReadFailures >= maxReadFailures) {
+        throw new OptOutDrainUnavailableError();
       }
+      await new Promise((r) => setTimeout(r, Math.min(50 * consecutiveReadFailures, 150)));
+      continue;
     }
 
-    if (!hasActive) return;
+    const untilMs = row && typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : NaN;
+    if (!row || Number.isNaN(untilMs) || untilMs <= nowMs) {
+      return;
+    }
     await new Promise((r) => setTimeout(r, 20));
+  }
+
+  if (clockMs() < worstCaseExpiryMs) {
+    throw new OptOutDrainUnavailableError();
   }
 }
 
@@ -627,6 +640,7 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
           return false;
         }
       }
+      const timeoutCtrl = makeFetchTimeoutController(fetchTimeoutMs);
       const fetchInit = {
         method: 'POST',
         headers: {
@@ -635,10 +649,13 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
         },
         body: JSON.stringify({ from: fromOverride || env.TELNYX_FROM_NUMBER, to, text: outboundText }),
       };
-      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-        fetchInit.signal = AbortSignal.timeout(fetchTimeoutMs);
+      if (timeoutCtrl.signal) fetchInit.signal = timeoutCtrl.signal;
+      let res;
+      try {
+        res = await fetch('https://api.telnyx.com/v2/messages', fetchInit).catch(() => ({ ok: false }));
+      } finally {
+        timeoutCtrl.clear();
       }
-      const res = await fetch('https://api.telnyx.com/v2/messages', fetchInit).catch(() => ({ ok: false }));
       if (res && res.ok) return true;
       const status = Number(res && res.status) || 0;
       if (!isOtp && status >= 400 && status < 500 && res && typeof res.text === 'function') {
@@ -821,6 +838,9 @@ export function registerConsentRoutes(router, ctx) {
         verify_message: verified ? null : phoneVerifyCopy().prompt,
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[consent] grant error:', err && err.message);
       return jsonResponse({ error: 'Could not save that just now — try again in a moment.' }, 500);
     }
@@ -851,6 +871,9 @@ export function registerConsentRoutes(router, ctx) {
       await drainInFlightSmsDispatches(env, auth.userId);
       return jsonResponse({ ok: true, channel, status: 'revoked', message: optOutConfirmCopy() }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', revoked: true }, 503);
+      }
       console.error('[consent] opt-out error:', err && err.message);
       return jsonResponse({ error: 'Could not update that just now — try again in a moment.' }, 500);
     }
@@ -1369,6 +1392,9 @@ export function registerConsentRoutes(router, ctx) {
       const pro = await isProUser(env, auth.userId);
       return jsonResponse({ ok: true, ceiling, ...proCeilingView(ceiling, pro) }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[escalation] set error:', err && err.message);
       return jsonResponse({ error: 'Could not save that just now — try again.' }, 500);
     }

@@ -97,7 +97,7 @@ function makeDB(rows) {
           runs.push({ sql, params });
           // The re-arm UPDATE: move the selected row's scheduled_for + re-pend it.
           if (/UPDATE commitment_checkins/.test(sql)
-              && /SET status = 'pending', scheduled_for = \?/.test(sql)) {
+              && /SET status = 'pending', scheduled_for = (?:CASE\b[\s\S]*?END|\?)/.test(sql)) {
             const target = rows.find((r) => r.id === params[1]);
             if (target) {
               target.status = 'pending';
@@ -184,7 +184,7 @@ describe('/snooze endpoint re-arms the current occurrence, never a future one', 
     expect(rearmSelect).not.toMatch(/ORDER BY scheduled_for DESC/);
     // And behaviorally the row moved is today's (soonest) — what ASC yields.
     const update = db.runs.find((x) => /UPDATE commitment_checkins/.test(x.sql)
-      && /SET status = 'pending', scheduled_for = \?/.test(x.sql));
+      && /SET status = 'pending', scheduled_for = (?:CASE\b[\s\S]*?END|\?)/.test(x.sql));
     expect(update).toBeTruthy();
     expect(update.params[1]).toBe('ckA');
   });

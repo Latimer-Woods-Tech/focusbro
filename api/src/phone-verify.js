@@ -174,6 +174,9 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       }
       return jsonResponse({ ok: true, phone_verified: true, message: copy.verified }, 200);
     } catch (err) {
+      if (err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError')) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[phone-verify] verify error:', err && err.message);
       return jsonResponse({ error: copy.sendFailed }, 500);
     }
