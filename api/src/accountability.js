@@ -1412,7 +1412,10 @@ export function isDistressSignalingWord(title) {
     const stripThirdParty = (match, offset, str) => {
       const before = str.slice(0, offset);
       const after = str.slice(offset + match.length);
-      if (/\b(?:i\s+am|i'?m|i\s+feel\s+like)(?:\s+(?:a|an|the|just|kind\s+of|the\s+kind\s+of))?\s*$/.test(before)) {
+      if (/\b(?:i\s+(?:am|was|were|have\s+been|had\s+been|(?:have\s+|had\s+)?become|became|feel\s+like|felt\s+like|seem\s+like|sound\s+like|look\s+like|act\s+like|turned?\s+into|am\s+turning\s+into|ended\s+up(?:\s+as)?|hate\s+being|tired\s+of\s+being)|i'?m(?:\s+(?:becoming|turning\s+into|tired\s+of\s+being))?|i'?ve\s+(?:been|become))(?:\s+(?:just|now|still|already|slowly|really|like|into|as))*(?:\s+(?:a|an|the|that|this|just|kind\s+of|sort\s+of|type\s+of|the\s+(?:kind|sort|type)\s+of))?\s*$/.test(before)) {
+        return match;
+      }
+      if (/\b(?:someone|anyone|person|people|folks)\b/.test(match) && /\bi(?:'?m|'?ve|'?d|'?ll)?\b/.test(before) && !/\b(?:help(?:ing)?|call(?:ing)?|text(?:ing)?|visit(?:ing)?|support(?:ing)?|assist(?:ing)?|counsel(?:ing)?|treat(?:ing)?|coach(?:ing)?|mentor(?:ing)?|guid(?:e|ing)|sav(?:e|ing)|protect(?:ing)?|comfort(?:ing)?|consol(?:e|ing)|check(?:ing)?\s+on|talk(?:ing)?\s+(?:to|with)|speak(?:ing)?\s+(?:to|with)|listen(?:ing)?\s+to|reach(?:ing)?\s+out\s+to|car(?:e|ing)\s+for|pray(?:ing)?\s+for|worry(?:ing)?\s+about|writ(?:e|ing)\s+about|read(?:ing)?\s+about|learn(?:ing)?\s+about|research(?:ing)?|study(?:ing)?|interview(?:ing)?|know|knew|met|meet(?:ing)?|see(?:ing)?|saw|watch(?:ing)?|hear(?:d)?\s+about|why|how|when|where|whether|if)(?:\s+(?:my|a|an|the|this|that|our|their|some|any|other))?\s*$/.test(before)) {
         return match;
       }
       if (/^\s+and\s+so\s+(?:am|do)\s+i\b/.test(after)) {
