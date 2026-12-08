@@ -2,14 +2,22 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities to **security@latimer-woods-tech.com**.
+Please report suspected security vulnerabilities by email to **security@focusbro.net** (fallback: **security@latwoodtech.com**).
 
-Do not open a public GitHub issue for security vulnerabilities. We will acknowledge within 48 hours and provide a resolution timeline within 7 days.
+Do not open a public GitHub issue or pull request for security vulnerabilities.
 
 ## Scope
 
-This repository is part of the [Factory](https://github.com/Latimer-Woods-Tech/factory) shared infrastructure platform.
+This policy covers:
+- The FocusBro web application and APIs at `https://focusbro.net`
+- The FocusBro Android package `net.focusbro.app`
 
-## Disclosure Policy
+## Response Targets
 
-We follow coordinated disclosure. Please give us reasonable time to address vulnerabilities before public disclosure.
+- **Acknowledgement:** within 48 hours of receipt
+- **Triage:** within 7 calendar days. We share a fix timeline at triage.
+- **Coordinated verification:** we notify the reporter once a fix is live before public disclosure
+
+## Coordinated Disclosure & Good-Faith Safe Harbor
+
+We follow coordinated disclosure. If you conduct good-faith security research under this policy—avoiding privacy violations, service disruption, social engineering, or accessing/modifying another person's data, and giving us reasonable time to remediate before public disclosure—we consider your testing authorized, will not pursue legal action against you, and provide good-faith safe harbor.

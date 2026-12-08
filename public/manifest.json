@@ -1,7 +1,7 @@
 {
   "name": "FocusBro - Focus & Wellness",
   "short_name": "FocusBro",
-  "description": "ADHD-friendly focus management and wellness tools",
+  "description": "Focus timers, gentle check-ins, breathing paces, and ambient sound tools for steady follow-through.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

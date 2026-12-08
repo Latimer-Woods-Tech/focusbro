@@ -22,6 +22,28 @@ import { scanDesignLaw } from '../design-law.js';
 const ORIGIN = 'https://focusbro.net';
 const get = (path, env = { BUILD_SHA: 'build-a' }) => worker.fetch(new Request(ORIGIN + path), env, { waitUntil() {} });
 
+/** Browser-like Storage mock whose key indices shift when removeItem is called. */
+function makeStorage(seed = {}) {
+  const entries = Object.entries(seed).map(([k, v]) => [String(k), String(v)]);
+  return {
+    get length() { return entries.length; },
+    key(i) { return entries[i] ? entries[i][0] : null; },
+    getItem(k) {
+      const hit = entries.find(([ek]) => ek === k);
+      return hit ? hit[1] : null;
+    },
+    setItem(k, v) {
+      const hit = entries.find(([ek]) => ek === k);
+      if (hit) hit[1] = String(v);
+      else entries.push([String(k), String(v)]);
+    },
+    removeItem(k) {
+      const idx = entries.findIndex(([ek]) => ek === k);
+      if (idx >= 0) entries.splice(idx, 1);
+    },
+  };
+}
+
 /** The served /sw.js in a service-worker-shaped sandbox (Cache Storage in memory). */
 async function bootSw({ network = () => new Response('net'), seed = {} } = {}) {
   const src = await (await get('/sw.js')).text();
@@ -87,7 +109,7 @@ describe('the worker side', () => {
 });
 
 /** Run the served /sw-client.js against a stub window. */
-async function bootClient({ native = false, attr = false, ua = 'Mozilla/5.0', forgetOnly = false, sub = true, sw = true } = {}) {
+async function bootClient({ native = false, attr = false, ua = 'Mozilla/5.0', forgetOnly = false, sub = true, sw = true, localStorage = makeStorage() } = {}) {
   const res = await get('/sw-client.js');
   expect(res.status).toBe(200);
   const src = await res.text();
@@ -103,6 +125,7 @@ async function bootClient({ native = false, attr = false, ua = 'Mozilla/5.0', fo
     requestIdleCallback: (fn) => fn(),
     setTimeout, MessageChannel: class { constructor() { this.port1 = {}; this.port2 = this.port1; } },
     caches: { keys: async () => ['focusbro-build-a'], delete: vi.fn(async () => true) },
+    localStorage,
     sessionStorage: { removeItem: vi.fn() },
     fetch: vi.fn(async (url, init) => { calls.push([init.method, url, JSON.parse(init.body).endpoint]); return { ok: true }; }),
     FocusBroNative: native ? { clear: vi.fn(async () => {}) } : undefined,
@@ -148,6 +171,50 @@ describe('the page side (/sw-client.js)', () => {
     const { win } = await bootClient({ native: true, sw: false });
     await win.FocusBroSW.forget({});
     expect(win.FocusBroNative.clear).toHaveBeenCalled();
+  });
+
+  it('forget() wipes fb_* and focusbro_* local user data (notes, med dose, sleep, tasks, energy) while preserving unrelated keys (#462)', async () => {
+    const storage = makeStorage({
+      fb_notes: 'personal therapy notes',
+      fb_med_dose: '2026-10-08T08:00:00.000Z',
+      fb_sleep: '[{"hours":7.5}]',
+      fb_tasks: '[{"text":"call mom"}]',
+      fb_energy: '[4,3,5]',
+      fb_saved_mixes: '[{"name":"rain"}]',
+      fb_telemetry_queue: '[{"id":"1"}]',
+      focusbro_token: 'jwt-token',
+      focusbro_device_id: 'dev-1',
+      unrelated_pref: 'keep-me',
+      other_widget_state: 'untouched',
+    });
+    const { win } = await bootClient({ localStorage: storage });
+    await win.FocusBroSW.forget({});
+
+    for (const wiped of [
+      'fb_notes',
+      'fb_med_dose',
+      'fb_sleep',
+      'fb_tasks',
+      'fb_energy',
+      'fb_saved_mixes',
+      'fb_telemetry_queue',
+      'focusbro_token',
+      'focusbro_device_id',
+    ]) {
+      expect(storage.getItem(wiped), wiped).toBeNull();
+    }
+    expect(storage.getItem('unrelated_pref')).toBe('keep-me');
+    expect(storage.getItem('other_widget_state')).toBe('untouched');
+  });
+
+  it('forget() never throws when localStorage is unavailable or blocked (#462 negative)', async () => {
+    const throwingStorage = {
+      get length() { throw new Error('SecurityError: storage disabled'); },
+      key() { throw new Error('SecurityError'); },
+      removeItem() { throw new Error('SecurityError'); },
+    };
+    const { win } = await bootClient({ localStorage: throwingStorage });
+    await expect(win.FocusBroSW.forget({})).resolves.toBeUndefined();
   });
 });
 

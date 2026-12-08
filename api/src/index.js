@@ -2520,6 +2520,24 @@ registerAccountDeleteRoutes(router, { getAuthToken, verifyToken, jsonResponse, r
 // ── ANDROID APP LINKS (Digital Asset Links for net.focusbro.app) ──
 router.get('/.well-known/assetlinks.json', () => assetLinksResponse());
 
+// ── RFC 9116 SECURITY CONTACT (/.well-known/security.txt, #459) ──
+const SECURITY_TXT = [
+  'Contact: mailto:security@focusbro.net',
+  'Contact: mailto:security@latwoodtech.com',
+  'Expires: 2027-12-31T00:00:00.000Z',
+  'Preferred-Languages: en',
+  'Canonical: https://focusbro.net/.well-known/security.txt',
+  '',
+].join('\n');
+
+router.get('/.well-known/security.txt', () => new Response(SECURITY_TXT, {
+  status: 200,
+  headers: {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  },
+}));
+
 // ── GUIDE VIEW (content ledger §7: "content live ≠ content read") ──
 // The same guards as the landing visit: JSON only, small, same-origin. The slug
 // is validated against the guides that actually exist, so the ledger can never
@@ -2862,11 +2880,11 @@ router.get('/terms.html', async () => {
 <title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro." /></head>
 <body style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111827;">
 <nav><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a></nav>
-<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: October 7, 2026</p>
+<h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: December 8, 2026</p>
 <h2>Use of the service</h2><p>FocusBro is provided for lawful productivity and wellness support. You are responsible for how you use the app, your focus sessions, and any optional accountability check-ins you turn on.</p>
 <h2>No medical advice</h2><p>FocusBro is informational only. It is not medical, psychiatric, or crisis-care advice, and it does not diagnose or treat any condition. If you are in crisis, contact a local emergency service.</p>
 <h2>Optional text check-ins</h2><p>If you choose text check-ins and confirm your number, FocusBro sends a verification code, check-in reminders at the times you choose, and replies to your responses. Message frequency depends on the check-ins you set. Message and data rates may apply. Reply STOP to stop texts or HELP for help. You can also stop texts in your account. Text consent is optional and is not a condition of purchasing FocusBro Pro. For help, contact <a href="mailto:support@focusbro.net">support@focusbro.net</a>. See our <a href="/privacy.html">Privacy Policy</a>.</p>
-<h2>Advertising</h2><p>FocusBro may display third-party ads on its guide and content pages. Advertisers are responsible for their own products and claims.</p>
+<h2>Advertising</h2><p>FocusBro shows no ads and uses no advertising or tracking cookies.</p>
 <h2>Availability and warranties</h2><p>FocusBro is provided on an &quot;as is&quot; and &quot;as available&quot; basis without warranties of any kind.</p>
 <h2>Limitation of liability</h2><p>To the extent permitted by law, FocusBro and its operators are not liable for indirect or consequential damages resulting from use of the service.</p>
 <h2>Contact</h2><p>Questions about these terms: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
@@ -3026,9 +3044,9 @@ router.get('/favicon.ico', () => brandAssetResponse('mark.svg'));
 // ── MANIFEST.JSON (PWA Support) ──
 router.get('/manifest.json', async (_request, _env) => {
   const manifest = {
-    "name": "FocusBro - ADHD-Friendly Focus & Wellness",
+    "name": "FocusBro - Focus & Wellness",
     "short_name": "FocusBro",
-    "description": "Professional focus management with breathing, grounding, and mental wellness tools for ADHD.",
+    "description": "Focus timers, gentle check-ins, breathing paces, and ambient sound tools for steady follow-through.",
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
@@ -3282,29 +3300,121 @@ async function stampNativeApp(response, request) {
   }
 }
 
+// ── MINIMAL PII-SCRUBBED SENTRY ERROR REPORTER (FB-MR-05) ──
+// Fails open silently as a no-op when env.SENTRY_DSN is unset, invalid, or
+// unreachable. Redacts emails, phones, JWTs, and Bearer tokens, and never
+// attaches request bodies, query strings, cookies, or user commitment text.
+const SENTRY_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SENTRY_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const SENTRY_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SENTRY_PHONE_RE = /(?:\+\d{7,15}\b|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b)/g;
+
+export function scrubSentryPii(input) {
+  if (input === null || input === undefined) return '';
+  return String(input)
+    .replace(SENTRY_BEARER_RE, 'Bearer [REDACTED_TOKEN]')
+    .replace(SENTRY_JWT_RE, '[REDACTED_JWT]')
+    .replace(SENTRY_EMAIL_RE, '[REDACTED_EMAIL]')
+    .replace(SENTRY_PHONE_RE, '[REDACTED_PHONE]');
+}
+
+export function parseSentryDsn(dsn) {
+  if (typeof dsn !== 'string' || !dsn.trim()) return null;
+  let parsed;
+  try { parsed = new URL(dsn.trim()); } catch { return null; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const publicKey = decodeURIComponent(parsed.username || '').trim();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const projectId = segments.pop() || '';
+  if (!publicKey || !projectId || !/^[A-Za-z0-9_-]+$/.test(projectId)) return null;
+  const basePath = segments.length ? `/${segments.join('/')}` : '';
+  const endpoint = `${parsed.protocol}//${parsed.host}${basePath}/api/${projectId}/envelope/?sentry_key=${encodeURIComponent(publicKey)}&sentry_version=7`;
+  return {
+    endpoint,
+    publicKey,
+    projectId,
+    dsn: `${parsed.protocol}//${publicKey}@${parsed.host}${basePath}/${projectId}`,
+  };
+}
+
+export function reportErrorToSentry(err, env, ctx, meta = {}) {
+  const parsed = parseSentryDsn(env && env.SENTRY_DSN);
+  if (!parsed) return Promise.resolve(false);
+  try {
+    const eventId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().replace(/-/g, '')
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const sentAt = new Date().toISOString();
+    const type = scrubSentryPii((err && err.name) || 'Error').slice(0, 120);
+    const value = scrubSentryPii((err && err.message) || String(err || 'Unhandled error')).slice(0, 500);
+    const stack = (err && typeof err.stack === 'string') ? scrubSentryPii(err.stack).slice(0, 2000) : undefined;
+    let pathname;
+    if (meta && meta.request && meta.request.url) {
+      try { pathname = new URL(meta.request.url).pathname; } catch { pathname = undefined; }
+    }
+    const eventPayload = {
+      event_id: eventId,
+      timestamp: sentAt,
+      platform: 'javascript',
+      level: 'error',
+      release: String((env && env.BUILD_SHA) || 'development'),
+      tags: {
+        source: String((meta && meta.source) || 'worker'),
+        ...(pathname ? { pathname } : {}),
+        ...(meta && meta.request && meta.request.method ? { method: String(meta.request.method) } : {}),
+      },
+      exception: {
+        values: [{
+          type,
+          value,
+          ...(stack ? { stacktrace: { frames: [{ filename: 'worker', function: stack }] } } : {}),
+        }],
+      },
+    };
+    const envelope = `${JSON.stringify({ event_id: eventId, sent_at: sentAt, dsn: parsed.dsn })}\n${JSON.stringify({ type: 'event' })}\n${JSON.stringify(eventPayload)}`;
+    const work = fetch(parsed.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-sentry-envelope' },
+      body: envelope,
+    }).then((r) => Boolean(r && r.ok)).catch(() => false);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(work); } catch { /* ignore invalid ctx */ }
+    }
+    return work;
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
 export default {
-  async fetch(request, env, _ctx) {
+  async fetch(request, env, ctx) {
     const runtimeEnv = withJwtSecretFallback(env);
-    const httpsRedirect = redirectHttpToHttps(request);
-    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
+    try {
+      const httpsRedirect = redirectHttpToHttps(request);
+      if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
 
-    const csrfRejection = rejectCrossSiteCookieMutation(request);
-    if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
+      const csrfRejection = rejectCrossSiteCookieMutation(request);
+      if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
 
-    // ✅ BEST PRACTICE: Single unified router with all endpoints
-    // Call the router's fetch method which handles request routing
-    const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
-    const response = await router.fetch(routeRequest, runtimeEnv);
-    const stamped = await stampNativeApp(response, request);
-    const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
-    return withSecurityHeaders(finalResponse, request, runtimeEnv);
+      // ✅ BEST PRACTICE: Single unified router with all endpoints
+      // Call the router's fetch method which handles request routing
+      const routeRequest = request.method === 'HEAD' ? new Request(request, { method: 'GET' }) : request;
+      const response = await router.fetch(routeRequest, runtimeEnv);
+      const stamped = await stampNativeApp(response, request);
+      const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
+      return withSecurityHeaders(finalResponse, request, runtimeEnv);
+    } catch (err) {
+      console.error('[worker] unhandled fetch error:', scrubSentryPii(err && err.message));
+      await reportErrorToSentry(err, runtimeEnv, ctx, { source: 'fetch', request });
+      return withSecurityHeaders(jsonResponse({ error: 'Internal server error' }, 500), request, runtimeEnv);
+    }
   },
 
   // ── SCHEDULED: accountability check-in delivery (Contender #10 · R-205) ──
   // Runs on the wrangler cron trigger. Finds pending check-ins whose time has
   // come and delivers the warm, anti-shame nudge (push/text). Fully guarded:
   // an error here never affects the fetch path or the timer product.
-  async scheduled(event, env, _ctx) {
+  async scheduled(_event, env, ctx) {
     const nowISO = new Date().toISOString();
     try {
       const runtimeEnv = withJwtSecretFallback(env);
@@ -3364,7 +3474,8 @@ export default {
     } catch (err) {
       // Delivery itself broke (DB down, etc.) — no heartbeat is stamped, so
       // /health correctly goes stale and the external monitor fires.
-      console.error('[cron] check-in delivery failed:', err && err.message);
+      console.error('[cron] check-in delivery failed:', scrubSentryPii(err && err.message));
+      await reportErrorToSentry(err, env, ctx, { source: 'scheduled' });
     }
   }
 };

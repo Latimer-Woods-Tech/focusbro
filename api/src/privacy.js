@@ -16,7 +16,7 @@
 //   coach sharing ........ coach.js, coach_note_consent
 //   deletion ............. account-delete.js (/account/delete)
 
-export const PRIVACY_LAST_UPDATED = 'October 5, 2026';
+export const PRIVACY_LAST_UPDATED = 'December 8, 2026';
 
 /** [heading, html] pairs, in order. Headings are asserted by the tests. */
 export function privacySections() {
@@ -42,7 +42,9 @@ export function privacySections() {
       '<p>When you are signed in, we record what happens in the app (for example a word given, a check-in answered, a focus session finished) with your account id, in our own database. We use it to see whether FocusBro actually helps people follow through. It is not sent to any analytics company.</p>'
       + '<p>Aggregate campaign visit counts come from tagged links. We store the campaign labels, not a visitor ID, fingerprint, task, email, or contact information.</p>'],
     ['Hosting, analytics, and logs',
-      '<p>FocusBro runs on <strong>Cloudflare</strong>, which hosts the app and the database. Visit counts come from Cloudflare Web Analytics, which does not use cookies or identify you. Like most websites, requests may be logged briefly with IP address and browser type for security and reliability, and sign-in attempts are counted against your IP address for a short time to stop password guessing; those counters expire on their own.</p>'],
+      '<p>FocusBro runs on <strong>Cloudflare</strong>, which hosts the app and the database. Visit counts come from Cloudflare Web Analytics, which does not use cookies or identify you. Like most websites, requests may be logged briefly with IP address and browser type for security and reliability, and sign-in attempts are counted against your IP address for a short time to stop password guessing; those counters expire on their own.</p>'
+      + '<p>The web app loads typefaces from <strong>Google Fonts</strong> (<code>fonts.googleapis.com</code> and <code>fonts.gstatic.com</code>). When your browser fetches those font files, Google receives standard request metadata such as your IP address and request headers to serve them. FocusBro sets no tracking cookies through Google Fonts.</p>'
+      + '<p>When server error reporting is enabled, unhandled server errors send a scrubbed diagnostic report (error type, message, truncated stack trace, request method and path, and build release &mdash; with session tokens, email addresses, and phone numbers redacted before send) to <strong>Sentry</strong> so we can fix outages.</p>'],
     ['Cookies and ads',
       '<p>FocusBro shows no ads and uses no advertising or tracking cookies. The only cookie is the essential session cookie that keeps you signed in; it is not used for anything else.</p>'],
     ['How long we keep data',
