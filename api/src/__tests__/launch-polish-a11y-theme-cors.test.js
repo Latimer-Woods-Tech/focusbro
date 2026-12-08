@@ -192,6 +192,20 @@ describe('#471(b) — per-request dynamic CORS without Access-Control-Allow-Orig
     expect(wrapped.headers.get('Access-Control-Allow-Origin')).toBe('https://focusbro.net');
     expect(wrapped.headers.get('Vary')).toContain('Accept-Encoding');
     expect(wrapped.headers.get('Vary')).toContain('Origin');
+
+    // Non-/api/public/* routes MUST strip wildcard '*' even if an upstream response set it.
+    const strippedWildcard = withCorsHeaders(
+      new Response('{}', { headers: { 'Access-Control-Allow-Origin': '*' } }),
+      new Request('https://focusbro.net/api/commitments', { headers: { Origin: 'https://evil.example' } })
+    );
+    expect(strippedWildcard.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    // Intentional anonymous public figures under /api/public/* keep '*'.
+    const keptPublicWildcard = withCorsHeaders(
+      new Response('{}', { headers: { 'Access-Control-Allow-Origin': '*' } }),
+      new Request('https://focusbro.net/api/public/follow-through.json', { headers: { Origin: 'https://evil.example' } })
+    );
+    expect(keptPublicWildcard.headers.get('Access-Control-Allow-Origin')).toBe('*');
   });
 });
 
@@ -410,6 +424,30 @@ describe('#472(e) — signed-out /me/report and /coach/ zero-401 console hygiene
     );
     expect(allowedRes.headers.get('Access-Control-Allow-Origin')).toBe('https://www.focusbro.net');
     expect(allowedRes.headers.get('Vary') || '').toContain('Origin');
+
+    // ENV=development passes runtimeEnv to both GET and OPTIONS so localhost:8787 works locally while prod rejects it.
+    const prodLocalRes = await worker.fetch(
+      new Request('https://focusbro.net/health', { headers: { Origin: 'http://localhost:8787' } }),
+      { ...env, ENV: 'production' },
+      {},
+    );
+    expect(prodLocalRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    const devGetRes = await worker.fetch(
+      new Request('http://localhost:8787/health', { headers: { Origin: 'http://localhost:8787' } }),
+      { ...env, ENV: 'development' },
+      {},
+    );
+    expect(devGetRes.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:8787');
+    expect(devGetRes.headers.get('Vary') || '').toContain('Origin');
+
+    const devOptRes = await worker.fetch(
+      new Request('http://localhost:8787/api/commitments', { method: 'OPTIONS', headers: { Origin: 'http://localhost:8787' } }),
+      { ...env, ENV: 'development' },
+      {},
+    );
+    expect(devOptRes.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:8787');
+    expect(devOptRes.headers.get('Vary') || '').toContain('Origin');
 
     const coachRes = await worker.fetch(new Request('https://focusbro.net/coach/'), env, {});
     expect(coachRes.status).toBe(200);

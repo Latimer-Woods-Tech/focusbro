@@ -86,9 +86,20 @@ export function handleCORS(request = null, env = null) {
   });
 }
 
+function isPublicDatasetPath(request) {
+  if (!request || typeof request.url !== "string") return false;
+  try {
+    return new URL(request.url).pathname.startsWith("/api/public/");
+  } catch {
+    return false;
+  }
+}
+
 export function withCorsHeaders(response, request = null, env = null) {
   const headers = new Headers(response.headers);
-  if (headers.get("Access-Control-Allow-Origin") === "*") {
+  // Anonymous public research figures under /api/public/* intentionally carry '*';
+  // every non-/api/public/* route strips '*' and 'null' and enforces the origin allowlist.
+  if (headers.get("Access-Control-Allow-Origin") === "*" && isPublicDatasetPath(request)) {
     return response;
   }
   const dynamicCors = getCorsHeaders(request, env);

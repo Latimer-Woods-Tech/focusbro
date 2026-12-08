@@ -131,8 +131,8 @@ export function cspModeFor(url) {
 // One response boundary keeps pages, APIs, redirects, and fallbacks on the same
 // browser-security baseline. The CSP is the SAME string on every response; only
 // whether the browser enforces it or reports it depends on the surface.
-export function withSecurityHeaders(response, request) {
-  const corsWrapped = withCorsHeaders(response, request);
+export function withSecurityHeaders(response, request, env = null) {
+  const corsWrapped = withCorsHeaders(response, request, env);
   const headers = new Headers(corsWrapped.headers);
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   headers.set('X-Content-Type-Options', 'nosniff');
@@ -724,7 +724,7 @@ function rejectCrossSiteCookieMutation(request) {
 }
 
 // ── UTILITY: Handle CORS ──
-router.options('*', (request) => new Response(null, { headers: getCorsHeaders(request) }));
+router.options('*', (request, env) => new Response(null, { status: 204, headers: getCorsHeaders(request, env) }));
 
 // ── UTILITY: Secure Password Hashing (Web Crypto API) ──
 const PASSWORD_HASH_SCHEME = 'pbkdf2-sha256';
@@ -3699,10 +3699,10 @@ export default {
   async fetch(request, env, _ctx) {
     const runtimeEnv = withJwtSecretFallback(env);
     const httpsRedirect = redirectHttpToHttps(request);
-    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request);
+    if (httpsRedirect) return withSecurityHeaders(httpsRedirect, request, runtimeEnv);
 
     const csrfRejection = rejectCrossSiteCookieMutation(request);
-    if (csrfRejection) return withSecurityHeaders(csrfRejection, request);
+    if (csrfRejection) return withSecurityHeaders(csrfRejection, request, runtimeEnv);
 
     // ✅ BEST PRACTICE: Single unified router with all endpoints
     // Call the router's fetch method which handles request routing
@@ -3710,7 +3710,7 @@ export default {
     const response = await router.fetch(routeRequest, runtimeEnv);
     const stamped = await stampNativeApp(response, request);
     const finalResponse = request.method === 'HEAD' ? responseWithoutBody(stamped) : stamped;
-    return withSecurityHeaders(finalResponse, request);
+    return withSecurityHeaders(finalResponse, request, runtimeEnv);
   },
 
   // ── SCHEDULED: accountability check-in delivery (Contender #10 · R-205) ──
