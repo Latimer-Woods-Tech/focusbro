@@ -54,9 +54,10 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
   .pagenav { font-size: 14px; color: var(--text-muted); margin-bottom: 10px; }
   /* 44px height / >=28px width tap targets (FBQ-22 R6, WCAG 2.2 SC 2.5.8 #472c). */
   .pagenav a { color: var(--primary-light); display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 28px; padding: 8px 6px; }
-  .footnote a, footer a { display: inline-flex; align-items: center; min-height: 28px; min-width: 28px; padding: 4px 4px; }
-  .actions a, a.pro-buy, .rhythm-toggle { display: inline-flex; align-items: center; min-height: 28px; min-width: 28px; padding: 4px 6px; }
+  .footnote a, footer a { display: inline-flex; align-items: center; min-height: 36px; min-width: 36px; padding: 6px 6px; }
+  .actions a, a.pro-buy, .rhythm-toggle, .muted a { display: inline-flex; align-items: center; min-height: 36px; min-width: 36px; padding: 4px 6px; }
   input, select, button:not(.small) { min-height: 44px; }
+  input[type="checkbox"] { min-width: 32px; min-height: 32px; flex-shrink: 0; }
   .intro { color: var(--text-muted); margin-top: 0; }
   .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin: 12px 0; box-shadow: var(--shadow); }
   /* The word a tapped notification landed on — rung once, then it is just a card again. */
@@ -184,6 +185,8 @@ export function pageHead({ title, description, maxWidth = 720 }) {
 <meta name="robots" content="noindex, nofollow" />
 <title>${title}</title>
 <meta name="description" content="${description}" />
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="/manifest.json">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">

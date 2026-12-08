@@ -20,6 +20,7 @@
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="/manifest.json">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
@@ -2273,7 +2274,7 @@
     color: var(--on-accent) !important;
   }
   .btn-accent:hover, .btn-primary:hover, #pomoStartBtn:hover { background: var(--accent-fill-hover) !important; transform: none; box-shadow: none; }
-  .btn-sm { font-size: 12px; padding: 7px 12px; }
+  .btn-sm { font-size: 12px; padding: 7px 12px; min-height: 36px; min-width: 36px; }
 
   /* ── Inputs ── */
   input[type="text"], input[type="time"], input[type="number"], input:not([type]), textarea, select {
@@ -2393,7 +2394,7 @@
 
   /* ── Footer ── */
   .footer { border-top: 1px solid var(--border); color: var(--text-dim); }
-  .footer a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+  .footer a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; display: inline-flex; align-items: center; min-height: 36px; min-width: 36px; padding: 6px 6px; }
   .footer a:hover { color: var(--text); }
 
   ::-webkit-scrollbar-thumb { background: rgba(var(--line-rgb), 0.12); }
