@@ -99,7 +99,7 @@ function makeEscDB({ esc = [], phone = '+15550002222', consent = GRANTED, coach 
         async first() {
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
           if (/FROM coach_clients cc/.test(sql)) return resolveCoach(params[0]);
-          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && consent.phone) || null } : null;
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_phone: (consent && consent.phone) || null, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC' } : null;
           if (/FROM contact_consent/.test(sql)) return consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;

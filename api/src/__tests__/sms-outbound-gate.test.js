@@ -49,13 +49,14 @@ function parseTomlSections(toml) {
   return sections;
 }
 
-const SMS_ENABLED_ASSIGNMENT_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?:['"]1['"]|1\b|true\b)/i;
-const SMS_DISABLED_ASSIGNMENT_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*['"]0['"]/;
+const SMS_PROD_EXACT_STRING_ONE_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*['"]1['"](?:\s*[,}]|\s*$)/m;
+const SMS_PROD_NON_STRING_ONE_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?!['"]1['"](?:\s*[,}]|\s*$))[^,\s}]+/m;
+const SMS_NONPROD_ENABLED_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?:['"]1['"]|1\b|true\b|['"]true['"])/i;
 
 function findEnabledSmsSections(toml) {
   const enabled = [];
   for (const [name, lines] of parseTomlSections(toml).entries()) {
-    if (SMS_ENABLED_ASSIGNMENT_RE.test(lines.join('\n'))) {
+    if (SMS_NONPROD_ENABLED_RE.test(lines.join('\n'))) {
       enabled.push(name);
     }
   }
@@ -65,19 +66,27 @@ function findEnabledSmsSections(toml) {
 function isProductionOnlySmsToml(toml) {
   const sections = parseTomlSections(toml);
   const prodLines = [...(sections.get('env.production') || []), ...(sections.get('env.production.vars') || [])].join('\n');
-  if (!SMS_ENABLED_ASSIGNMENT_RE.test(prodLines) || SMS_DISABLED_ASSIGNMENT_RE.test(prodLines)) return false;
-  const enabled = findEnabledSmsSections(toml);
-  return enabled.length > 0 && enabled.every((s) => s === 'env.production' || s === 'env.production.vars');
+  if (!SMS_PROD_EXACT_STRING_ONE_RE.test(prodLines) || SMS_PROD_NON_STRING_ONE_RE.test(prodLines)) return false;
+  for (const [name, lines] of sections.entries()) {
+    if (name === 'env.production' || name === 'env.production.vars') continue;
+    if (SMS_NONPROD_ENABLED_RE.test(lines.join('\n'))) return false;
+  }
+  return true;
 }
 
 describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 / #443 MNO_PROVISIONED)', () => {
-  it('pins SMS_OUTBOUND_ENABLED = "1" only in [env.production] and rejects bare or quoted enablement in any other section', () => {
+  it('pins exact string SMS_OUTBOUND_ENABLED = "1" only in [env.production] and rejects non-string or non-prod enablement', () => {
     const toml = readFileSync(fileURLToPath(new URL('../../../wrangler.toml', import.meta.url)), 'utf8');
     expect(isProductionOnlySmsToml(toml)).toBe(true);
     expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production']);
     expect(findEnabledSmsSections('[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toEqual(['env.development']);
+    // Rejects non-string 1 or true in [env.production] (isSmsOutboundEnabled requires === "1")
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = true }')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = 1 }')).toBe(false);
+    // Rejects bare or quoted enablement in any non-production section
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { \'SMS_OUTBOUND_ENABLED\' = \'1\' }')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { SMS_OUTBOUND_ENABLED = true }')).toBe(false);
     expect(isProductionOnlySmsToml('[vars]\n"SMS_OUTBOUND_ENABLED" = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "0" }')).toBe(false);
   });
@@ -670,5 +679,118 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spyEsc)).toHaveLength(0);
     expect(esc.escalated).toBe(0);
     expect(esc.skipped).toBe(1);
+  });
+
+  it('P1: post-meter final read re-checks quiet hours and defers with ZERO Telnyx calls when quiet hours are saved during reserveSmsSegments', async () => {
+    seedCm(db, { id: 'ci_meter_quiet' });
+
+    const quietRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          // User saves quiet hours 09:00-20:00 UTC (covering DAYTIME = 16:00 UTC) while reserveSmsSegments is executing
+          db.sqlite.exec(`UPDATE contact_consent SET quiet_start = 9, quiet_end = 20, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text'`);
+        }
+        return res;
+      },
+    };
+
+    const spyDue = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyDue);
+    const sDue = await runDueCheckins({ DB: quietRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyDue)).toHaveLength(0);
+    expect(sDue).toMatchObject({ sent: 0, deferred: 1 });
+    const heldRow = db.sqlite.prepare(`SELECT status, next_attempt_at, lease_until FROM commitment_checkins WHERE id = 'ci_meter_quiet'`).get();
+    expect(heldRow).toEqual({ status: 'pending', next_attempt_at: '2026-07-06T20:00:00.000Z', lease_until: null });
+
+    // Same post-meter quiet-hours race on runEscalations: defers without latching escalated_at and makes ZERO Telnyx calls
+    db.sqlite.exec(`UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES ('ci_esc_quiet_race', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+    const spyEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc);
+    const sEsc = await runEscalations({ DB: quietRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyEsc)).toHaveLength(0);
+    expect(sEsc).toMatchObject({ escalated: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT escalated_at, escalation_retry_after FROM commitment_checkins WHERE id = 'ci_esc_quiet_race'`).get()).toEqual({
+      escalated_at: null, escalation_retry_after: '2026-07-06T20:00:00.000Z',
+    });
+  });
+
+  it('P1: sendSms re-verifies granted consent right after reserveSmsSegments so an interleaved STOP suppresses START confirmation and replies', async () => {
+    const postInbound = makeInboundPoster();
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = CURRENT_TIMESTAMP WHERE user_id = 'u1' AND channel = 'text'`);
+
+    const stopDuringSendDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          // Concurrent STOP commits while sendSms is awaiting reserveSmsSegments
+          db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = CURRENT_TIMESTAMP WHERE user_id = 'u1' AND channel = 'text'`);
+        }
+        return res;
+      },
+    };
+
+    const spyStart = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyStart);
+    const envRace = { DB: stopDuringSendDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+    const rStart = await postInbound(envRace, 'evt_start_stop_race', 'START', '+15557650001');
+    expect(rStart.status).toBe(200);
+    expect(telnyxCalls(spyStart)).toHaveLength(0);
+
+    // Conversational reply (DONE) interleaved with STOP during reserveSmsSegments also sends ZERO Telnyx calls
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'granted', phone = '+15557650001', revoked_at = NULL, revoke_source = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    seedCm(db, { id: 'ci_reply_stop_race', status: 'sent', start: '2026-07-06T15:00:00.000Z', delivered: '2026-07-06T15:00:00.000Z' });
+    const spyDone = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyDone);
+    const rDone = await postInbound(envRace, 'evt_done_stop_race', 'DONE', '+15557650001');
+    expect(rDone.status).toBe(200);
+    expect(telnyxCalls(spyDone)).toHaveLength(0);
+  });
+
+  it('P2: START requires matching non-null contact_consent.phone even when revoke_source is "sms" (not "phone_changed")', async () => {
+    const postInbound = makeInboundPoster();
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const envOn = { DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' };
+
+    // Case 1: revoke_source = 'sms', contact_consent.phone = '+15557650001', verified user phone = '+15557650002'
+    db.sqlite.exec(`UPDATE users SET phone = '+15557650002', phone_verified_at = CURRENT_TIMESTAMP WHERE id = 'u1';
+      UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = '+15557650001' WHERE user_id = 'u1' AND channel = 'text';`);
+    const r1 = await postInbound(envOn, 'evt_start_mismatch_sms', 'START', '+15557650002');
+    expect(r1.status).toBe(200);
+    expect((await r1.json()).action).not.toBe('opted_in');
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(telnyxCalls(spy)).toHaveLength(0);
+
+    // Case 2: revoke_source = 'sms', contact_consent.phone IS NULL
+    db.sqlite.exec(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', phone = NULL WHERE user_id = 'u1' AND channel = 'text'`);
+    const r2 = await postInbound(envOn, 'evt_start_null_sms', 'START', '+15557650002');
+    expect(r2.status).toBe(200);
+    expect((await r2.json()).action).not.toBe('opted_in');
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
+    expect(telnyxCalls(spy)).toHaveLength(0);
   });
 });

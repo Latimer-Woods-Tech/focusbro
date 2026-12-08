@@ -422,6 +422,19 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
     const cap = await reserveSmsSegments(env, { scopeKey: (opts && opts.scopeKey) || to, secondaryScopeKey: to, segments: isOtp ? Math.max(1, measureSmsSegments(outboundText).segments) : 1, nowISO: opts && opts.nowISO });
     if (!cap.allowed) return false;
 
+    if (!isOtp && !(opts && opts.allowWhenOutboundOff === true)) {
+      const trimmedTo = String(to).trim();
+      const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
+      const stillConsented = consentUserId
+        ? await env.DB.prepare(
+            `SELECT 1 AS ok FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' AND (phone IS NULL OR TRIM(phone) = ?) LIMIT 1`
+          ).bind(consentUserId, trimmedTo).first()
+        : await env.DB.prepare(
+            `SELECT 1 AS ok FROM contact_consent WHERE channel = 'text' AND status = 'granted' AND TRIM(phone) = ? LIMIT 1`
+          ).bind(trimmedTo).first();
+      if (!stillConsented) return false;
+    }
+
     const res = await fetch('https://api.telnyx.com/v2/messages', {
       method: 'POST',
       headers: {

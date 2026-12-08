@@ -25,7 +25,7 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
+import { evaluateContactGate, isWithinQuietHours, localHour, nextInstantWhere } from './consent.js';
 import { hasVerifiedTextChannel } from './phone-verify.js';
 import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
@@ -516,7 +516,8 @@ async function deliverText(env, row, message, opts = {}) {
 
   const fresh = await env.DB.prepare(
     `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
-            c.status AS consent_status, c.phone AS consent_phone
+            c.status AS consent_status, c.phone AS consent_phone,
+            c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone
        FROM users u
        LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
       WHERE u.id = ?`
@@ -532,6 +533,11 @@ async function deliverText(env, row, message, opts = {}) {
       detail: fresh.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
       fallbackToPush: true,
     };
+  }
+  const checkNowISO = opts.nowISO || new Date().toISOString();
+  if (isWithinQuietHours(checkNowISO, fresh.consent_timezone, fresh.quiet_start, fresh.quiet_end)) {
+    const until = nextInstantWhere(checkNowISO, (iso) => !isWithinQuietHours(iso, fresh.consent_timezone, fresh.quiet_start, fresh.quiet_end));
+    return { status: 'deferred', detail: 'quiet_hours', until };
   }
 
   spendFetch(env);
@@ -828,6 +834,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         if (!res) res = await upd.run();
         if (changed(nextRes)) summary.materialized++;
         if (changed(res)) { summary.sent++; leftPending = true; } else summary.superseded++;
+      } else if (outcome.status === 'deferred') {
+        const res = await env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET status = 'pending', next_attempt_at = ?, lease_until = NULL
+            WHERE id = ? AND ${ours.sql}`
+        ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
+        if (!changed(res)) summary.superseded++;
+        else { summary.deferred++; page.held++; }
       } else if (outcome.status === 'skipped') {
         // Terminal park, no shame, no retry storm: either no channel is available
         // for this user, or the moment aged out (detail 'stale'). Both leave the
@@ -1053,6 +1067,11 @@ export async function runEscalations(rawEnv, opts = {}) {
           outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now, expectedPhone: gate.verifiedPhone || null });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
+        }
+        if (outcome && outcome.status === 'deferred') {
+          await holdEscalation(env, row.checkin_id, outcome.until);
+          summary.deferred++;
+          continue;
         }
       }
     }
