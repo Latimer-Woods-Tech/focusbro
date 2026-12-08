@@ -204,6 +204,14 @@ public final class FileBackedRoutineKv: RoutineKeyValueStore {
 /// Single device-only copy of the routine and today's completion (iOS parity with Android `RoutineStore.java`).
 /// Completion is retained for TODAY ONLY (`yyyy-MM-dd`); any earlier or later stored date is dropped on read/write.
 /// `"Turn routine off"` (`disable()`) wipes every stored key and deletes the backing file.
+/// Tri-state session cookie reconciliation state so an unloaded cold-launch cookie store never triggers a false sign-out wipe,
+/// while an anonymous `/me/` visitor before their first word can configure a device routine that binds once signed in and wipes on sign-out.
+public enum SessionAuthState: Equatable {
+    case loading
+    case signedOut
+    case signedIn(String)
+}
+
 public final class RoutineStore {
 
     public static let suiteName = FileBackedRoutineKv.suiteName
@@ -256,24 +264,50 @@ public final class RoutineStore {
         kv.putAll(["uid": trimmed])
     }
 
-    /// Reconcile device-local routine storage against the authenticated `__Host-focusbro_session` account subject.
-    /// Wipes stored manual labels and routine state on sign-out (`nil`) or account switch (`existing != active`).
+    /// Reconcile device-local routine storage against the live `__Host-focusbro_session` state.
+    /// - `.loading`: cold-launch cookie read still in flight -> preserves store (`false`).
+    /// - `.signedOut`: wipes any account-bound routine (`boundAccount() != nil`) so Alice's manual labels never persist after sign-out;
+    ///   leaves an unbound pre-account device routine intact until an account signs in and binds it.
+    /// - `.signedIn(uid)`: wipes if bound to a different account (`existing != uid`); otherwise binds `uid`.
+    @discardableResult
+    public func reconcileSession(state: SessionAuthState) -> Bool {
+        switch state {
+        case .loading:
+            return false
+        case .signedOut:
+            if boundAccount() != nil {
+                disable()
+                return true
+            }
+            return false
+        case .signedIn(let rawId):
+            let active = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !active.isEmpty else {
+                if boundAccount() != nil {
+                    disable()
+                    return true
+                }
+                return false
+            }
+            if let existing = boundAccount(), existing != active {
+                disable()
+                return true
+            }
+            if kv.get("v") == Self.version && boundAccount() == nil {
+                kv.putAll(["uid": active])
+            }
+            return false
+        }
+    }
+
     @discardableResult
     public func reconcileSession(activeAccountId: String?) -> Bool {
-        let trimmed = activeAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let active = trimmed, !active.isEmpty else {
-            let hadData = kv.get("v") != nil || kv.get("uid") != nil
-            if hadData {
-                disable()
-            }
-            return hadData
+        if let raw = activeAccountId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return reconcileSession(state: .signedIn(raw))
         }
-        if let existing = boundAccount(), existing != active {
+        if boundAccount() != nil || kv.get("v") != nil {
             disable()
             return true
-        }
-        if kv.get("v") == Self.version && boundAccount() == nil {
-            kv.putAll(["uid": active])
         }
         return false
     }
@@ -380,26 +414,53 @@ public final class RoutineStore {
     }
 }
 
-/// One non-repeating local calendar fire date for the morning routine notification.
+/// One planned local calendar notification for the morning routine:
+/// either a single repeating daily trigger (`repeatsDaily == true`, 1 slot total, never expires)
+/// or a non-repeating dated trigger (`repeatsDaily == false`, used only when today was skipped/completed before wake time).
 public struct PlannedRoutineNotification: Equatable {
     public let identifier: String
-    public let year: Int
-    public let month: Int
-    public let day: Int
+    public let year: Int?
+    public let month: Int?
+    public let day: Int?
     public let hour: Int
     public let minute: Int
+    public let repeatsDaily: Bool
 
-    public init(identifier: String, year: Int, month: Int, day: Int, hour: Int, minute: Int) {
+    public init(
+        identifier: String,
+        year: Int?,
+        month: Int?,
+        day: Int?,
+        hour: Int,
+        minute: Int,
+        repeatsDaily: Bool = false
+    ) {
         self.identifier = identifier
         self.year = year
         self.month = month
         self.day = day
         self.hour = hour
         self.minute = minute
+        self.repeatsDaily = repeatsDaily
+    }
+
+    public static func repeatingDaily(identifier: String, hour: Int, minute: Int) -> PlannedRoutineNotification {
+        PlannedRoutineNotification(
+            identifier: identifier,
+            year: nil,
+            month: nil,
+            day: nil,
+            hour: hour,
+            minute: minute,
+            repeatsDaily: true
+        )
     }
 
     public var dateComponents: DateComponents {
-        DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+        if repeatsDaily {
+            return DateComponents(hour: hour, minute: minute)
+        }
+        return DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
     }
 }
 
@@ -468,29 +529,34 @@ public enum RoutineSessionPolicy {
     }
 }
 
-/// Pure, deterministic 4-day rolling notification planner (`60` check-ins + `4` routine slots <= iOS `64` limit).
-/// Schedules individual non-repeating calendar dates instead of a single `repeats: true` trigger
-/// so tapping "Skip this morning" or finishing all steps before wake time cancels today's pending
-/// notification even when FocusBro is backgrounded, while staying strictly within iOS's 64-request cap.
+/// Deterministic morning routine notification planner respecting iOS's 64-pending-notification limit (`60` check-ins + `<=4` routine slots):
+/// - Steady state (whenever today is not suppressed before wake time, OR today's wake time has already passed):
+///   schedules **1 single repeating daily calendar trigger** (`repeatsDaily: true`, 1 slot total, never expires).
+/// - Pre-wake suppression window (`now < today's hour:minute` AND today is skipped or all steps done):
+///   cancels the repeating daily trigger so today does not fire in the background, and queues `4` non-repeating slots (`tomorrow..today+4`);
+///   as soon as FocusBro runs at or after wake time, `sync` restores the 1-slot repeating daily trigger.
 public enum RoutineNotificationPlan {
 
     public static let identifierPrefix = "net.focusbro.app.focuslock.morning"
+    public static let dailyRepeatingIdentifier = "net.focusbro.app.focuslock.morning.daily"
     public static let iosPendingLimit = 64
     public static let checkinReservedBudget = 60
     public static let rollingWindowDays = 4
 
     public static func isRoutineIdentifier(_ identifier: String) -> Bool {
-        return identifier == identifierPrefix || identifier.hasPrefix("\(identifierPrefix).")
+        return identifier == identifierPrefix
+            || identifier == dailyRepeatingIdentifier
+            || identifier.hasPrefix("\(identifierPrefix).")
     }
 
-    /// Deterministic set of identifiers around `now` (including legacy prefix) for synchronous removal.
+    /// Deterministic set of identifiers around `now` (including legacy prefix and `.daily`) for synchronous removal.
     public static func windowIdentifiers(
         now: Date = Date(),
         calendar: Calendar = .current,
         pastDays: Int = 2,
         futureDays: Int = 45
     ) -> [String] {
-        var ids: [String] = [identifierPrefix]
+        var ids: [String] = [identifierPrefix, dailyRepeatingIdentifier]
         let startOfToday = calendar.startOfDay(for: now)
         guard pastDays >= 0, futureDays >= 0 else { return ids }
         for offset in (-pastDays)...futureDays {
@@ -505,48 +571,59 @@ public enum RoutineNotificationPlan {
         return ids
     }
 
-    /// Compute non-repeating local calendar notifications for `[today, today + daysAhead - 1]`.
-    /// Omits today (`offset == 0`) whenever the routine is skipped today, all steps are already done
-    /// today, or today's `hour:minute` is `<= now`.
+    public static func isPreWakeSuppressedWindow(
+        store: RoutineStore,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let routine = store.load() else { return false }
+        let todayKey = RoutineStore.todayString(now: now, calendar: calendar)
+        let done = store.doneToday(today: todayKey)
+        let allDoneToday = !done.isEmpty && done.allSatisfy { $0 }
+        let suppressToday = store.skippedToday(today: todayKey) || allDoneToday
+        guard suppressToday else { return false }
+        let startOfToday = calendar.startOfDay(for: now)
+        let comps = calendar.dateComponents([.year, .month, .day], from: startOfToday)
+        var fireComps = DateComponents()
+        fireComps.year = comps.year
+        fireComps.month = comps.month
+        fireComps.day = comps.day
+        fireComps.hour = routine.hour
+        fireComps.minute = routine.minute
+        fireComps.second = 0
+        guard let todayFire = calendar.date(from: fireComps) else { return false }
+        return todayFire > now
+    }
+
     public static func plannedNotifications(
         store: RoutineStore,
         now: Date = Date(),
         calendar: Calendar = .current,
         daysAhead: Int = rollingWindowDays
     ) -> [PlannedRoutineNotification] {
-        let boundedDays = min(daysAhead, rollingWindowDays)
-        guard let routine = store.load(), boundedDays > 0 else { return [] }
+        guard let routine = store.load(), daysAhead > 0 else { return [] }
+        if !isPreWakeSuppressedWindow(store: store, now: now, calendar: calendar) {
+            return [
+                PlannedRoutineNotification.repeatingDaily(
+                    identifier: dailyRepeatingIdentifier,
+                    hour: routine.hour,
+                    minute: routine.minute
+                )
+            ]
+        }
+
+        let boundedFutureDays = min(daysAhead, rollingWindowDays)
         let startOfToday = calendar.startOfDay(for: now)
-        let todayKey = RoutineStore.todayString(now: now, calendar: calendar)
-        let done = store.doneToday(today: todayKey)
-        let allDoneToday = !done.isEmpty && done.allSatisfy { $0 }
-        let suppressToday = store.skippedToday(today: todayKey) || allDoneToday
-
         var planned: [PlannedRoutineNotification] = []
-        planned.reserveCapacity(boundedDays)
+        planned.reserveCapacity(boundedFutureDays)
 
-        for offset in 0..<boundedDays {
+        for offset in 1...boundedFutureDays {
             guard let dayStart = calendar.date(byAdding: .day, value: offset, to: startOfToday) else {
                 continue
             }
             let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
             guard let year = comps.year, let month = comps.month, let day = comps.day else {
                 continue
-            }
-            if offset == 0 {
-                if suppressToday {
-                    continue
-                }
-                var todayFireComps = DateComponents()
-                todayFireComps.year = year
-                todayFireComps.month = month
-                todayFireComps.day = day
-                todayFireComps.hour = routine.hour
-                todayFireComps.minute = routine.minute
-                todayFireComps.second = 0
-                if let fireDate = calendar.date(from: todayFireComps), fireDate <= now {
-                    continue
-                }
             }
             let identifier = String(format: "%@.%04d-%02d-%02d", identifierPrefix, year, month, day)
             planned.append(
@@ -556,11 +633,211 @@ public enum RoutineNotificationPlan {
                     month: month,
                     day: day,
                     hour: routine.hour,
-                    minute: routine.minute
+                    minute: routine.minute,
+                    repeatsDaily: false
                 )
             )
         }
         return planned
+    }
+}
+
+public enum RoutineNotificationAuthStatus: Equatable {
+    case notDetermined
+    case authorized
+    case denied
+}
+
+/// Abstract notification center seam so production `RoutineNotificationCoordinator` cancellation and generation-fencing
+/// are executable and mutation-tested in `FocusLockSwiftTests` (Law 1).
+public protocol RoutineNotificationCenterClient: AnyObject {
+    func removePending(identifiers: [String])
+    func removeDelivered(identifiers: [String])
+    func checkAuthorization(completion: @escaping (RoutineNotificationAuthStatus) -> Void)
+    func requestAuthorization(completion: @escaping (Bool, String?) -> Void)
+    func fetchPendingIdentifiers(completion: @escaping ([String]) -> Void)
+    func addPlanned(_ item: PlannedRoutineNotification, useTimeSensitive: Bool, completion: @escaping (String?) -> Void)
+}
+
+/// Generation-serialized notification scheduler engine.
+/// Every `sync` or `cancel` advances `generation` synchronously so an in-flight async settings/pending callback
+/// from an earlier `sync` can never re-add notifications after `turnRoutineOff()`, `skipThisMorning()`, or sign-out.
+public final class RoutineNotificationCoordinator {
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    public private(set) var lastSchedulingFailed: Bool = false
+
+    public init() {}
+
+    private func advanceGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    public func currentGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    private func setLastFailed(_ failed: Bool) {
+        lock.lock()
+        lastSchedulingFailed = failed
+        lock.unlock()
+    }
+
+    public func cancel(
+        client: RoutineNotificationCenterClient,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) {
+        _ = advanceGeneration()
+        setLastFailed(false)
+        let windowIds = RoutineNotificationPlan.windowIdentifiers(now: now, calendar: calendar)
+        client.removePending(identifiers: windowIds)
+        client.removeDelivered(identifiers: windowIds)
+        client.fetchPendingIdentifiers { pendingIds in
+            let stale = pendingIds.filter { RoutineNotificationPlan.isRoutineIdentifier($0) }
+            if !stale.isEmpty {
+                client.removePending(identifiers: stale)
+            }
+        }
+    }
+
+    public func sync(
+        client: RoutineNotificationCenterClient,
+        store: RoutineStore,
+        now: @escaping () -> Date = { Date() },
+        calendar: Calendar = .current,
+        hasTimeSensitiveEntitlement: Bool = true,
+        onCompletion: ((Bool) -> Void)? = nil
+    ) {
+        let opGen = advanceGeneration()
+        let snapshotNow = now()
+        let windowIds = RoutineNotificationPlan.windowIdentifiers(now: snapshotNow, calendar: calendar)
+        client.removePending(identifiers: windowIds)
+        client.removeDelivered(identifiers: windowIds)
+
+        guard store.load() != nil else {
+            setLastFailed(false)
+            onCompletion?(true)
+            return
+        }
+
+        client.checkAuthorization { [weak self] status in
+            guard let self = self, self.currentGeneration() == opGen, store.load() != nil else {
+                onCompletion?(true)
+                return
+            }
+            switch status {
+            case .notDetermined:
+                client.requestAuthorization { [weak self] granted, _ in
+                    guard let self = self, self.currentGeneration() == opGen, store.load() != nil else {
+                        onCompletion?(true)
+                        return
+                    }
+                    guard granted else {
+                        self.setLastFailed(false)
+                        onCompletion?(true)
+                        return
+                    }
+                    self.scheduleAuthorized(
+                        opGen: opGen,
+                        client: client,
+                        store: store,
+                        now: now,
+                        calendar: calendar,
+                        useTimeSensitive: hasTimeSensitiveEntitlement,
+                        onCompletion: onCompletion
+                    )
+                }
+            case .authorized:
+                self.scheduleAuthorized(
+                    opGen: opGen,
+                    client: client,
+                    store: store,
+                    now: now,
+                    calendar: calendar,
+                    useTimeSensitive: hasTimeSensitiveEntitlement,
+                    onCompletion: onCompletion
+                )
+            case .denied:
+                self.setLastFailed(false)
+                onCompletion?(true)
+            }
+        }
+    }
+
+    private func scheduleAuthorized(
+        opGen: UInt64,
+        client: RoutineNotificationCenterClient,
+        store: RoutineStore,
+        now: @escaping () -> Date,
+        calendar: Calendar,
+        useTimeSensitive: Bool,
+        onCompletion: ((Bool) -> Void)?
+    ) {
+        client.fetchPendingIdentifiers { [weak self] pendingIds in
+            guard let self = self, self.currentGeneration() == opGen, store.load() != nil else {
+                onCompletion?(true)
+                return
+            }
+            let freshNow = now()
+            let freshWindowIds = RoutineNotificationPlan.windowIdentifiers(now: freshNow, calendar: calendar)
+            let staleRoutine = pendingIds.filter { RoutineNotificationPlan.isRoutineIdentifier($0) }
+            client.removePending(identifiers: Array(Set(freshWindowIds + staleRoutine)))
+
+            let freshPlan = RoutineNotificationPlan.plannedNotifications(
+                store: store,
+                now: freshNow,
+                calendar: calendar
+            )
+            guard !freshPlan.isEmpty else {
+                self.setLastFailed(false)
+                onCompletion?(true)
+                return
+            }
+
+            let nonRoutineCount = pendingIds.filter { !RoutineNotificationPlan.isRoutineIdentifier($0) }.count
+            let availableSlots = max(0, RoutineNotificationPlan.iosPendingLimit - nonRoutineCount)
+            let budgetedPlan = Array(freshPlan.prefix(availableSlots))
+
+            let stateLock = NSLock()
+            var anyFailed = budgetedPlan.count < freshPlan.count
+            var remaining = budgetedPlan.count
+            if remaining == 0 {
+                self.setLastFailed(anyFailed)
+                onCompletion?(!anyFailed)
+                return
+            }
+
+            for item in budgetedPlan {
+                guard self.currentGeneration() == opGen, store.load() != nil else {
+                    onCompletion?(true)
+                    return
+                }
+                client.addPlanned(item, useTimeSensitive: useTimeSensitive) { [weak self] errMsg in
+                    stateLock.lock()
+                    if errMsg != nil {
+                        anyFailed = true
+                    }
+                    remaining -= 1
+                    let done = remaining == 0
+                    let failed = anyFailed
+                    stateLock.unlock()
+
+                    if done {
+                        if let self = self, self.currentGeneration() == opGen {
+                            self.setLastFailed(failed)
+                        }
+                        onCompletion?(!failed)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -571,22 +848,29 @@ public final class RoutineViewModel: ObservableObject {
     @Published public private(set) var routine: Routine?
     @Published public private(set) var doneSteps: [Bool] = []
     @Published public private(set) var isSkippedToday: Bool = false
+    @Published public private(set) var isPreWakeWindowed: Bool = false
     @Published public private(set) var schedulingFailed: Bool = false
     @Published public var showingShortcutsGuide: Bool = false
 
     private let store: RoutineStore
     private let clock: () -> String
+    private let nowProvider: () -> Date
+    private let calendar: Calendar
     private let syncNotifications: (RoutineStore) -> Void
     private let cancelNotifications: () -> Void
 
     public init(
         store: RoutineStore,
         clock: @escaping () -> String,
+        nowProvider: @escaping () -> Date = { Date() },
+        calendar: Calendar = .current,
         syncNotifications: @escaping (RoutineStore) -> Void,
         cancelNotifications: @escaping () -> Void
     ) {
         self.store = store
         self.clock = clock
+        self.nowProvider = nowProvider
+        self.calendar = calendar
         self.syncNotifications = syncNotifications
         self.cancelNotifications = cancelNotifications
         reload()
@@ -599,9 +883,15 @@ public final class RoutineViewModel: ObservableObject {
         if loaded != nil {
             doneSteps = store.doneToday(today: today)
             isSkippedToday = store.skippedToday(today: today)
+            isPreWakeWindowed = RoutineNotificationPlan.isPreWakeSuppressedWindow(
+                store: store,
+                now: nowProvider(),
+                calendar: calendar
+            )
         } else {
             doneSteps = []
             isSkippedToday = false
+            isPreWakeWindowed = false
         }
     }
 

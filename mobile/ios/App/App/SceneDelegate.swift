@@ -33,10 +33,11 @@ final class RoutineNotificationDelegate: NSObject, UNUserNotificationCenterDeleg
     ) {
         if Self.isRoutineNotification(notification.request) {
             let today = RoutineStore.todayString()
-            guard store.load() != nil, store.boundAccount() != nil else {
+            guard store.load() != nil else {
                 completionHandler([])
                 return
             }
+            RoutineNotificationScheduler.sync(store: store)
             let done = store.doneToday(today: today)
             let allDone = !done.isEmpty && done.allSatisfy { $0 }
             if store.skippedToday(today: today) || allDone {
@@ -95,7 +96,7 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
     private var focusLockBridge: FocusLockBridge?
     private var notificationDelegate: RoutineNotificationDelegate?
     private weak var observedCookieStore: WKHTTPCookieStore?
-    private var cachedAccountId: String?
+    private var sessionState: SessionAuthState = .loading
     private var pendingRoutinePresentation = false
 
     deinit {
@@ -117,8 +118,8 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
                 onChange: { [weak self] in
                     self?.reconcileSessionFromCookieStore(andPresentRoutine: false)
                 },
-                activeAccountId: { [weak self] in
-                    self?.cachedAccountId
+                sessionState: { [weak self] in
+                    self?.sessionState ?? .loading
                 }
             )
         }
@@ -172,12 +173,6 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
 
     private func reconcileSessionFromCookieStore(andPresentRoutine shouldPresent: Bool) {
         guard let cookieStore = webView?.configuration.websiteDataStore.httpCookieStore else {
-            cachedAccountId = nil
-            _ = routineStore.reconcileSession(activeAccountId: nil)
-            RoutineNotificationScheduler.cancel()
-            if presentedViewController is RoutineHostingController {
-                dismiss(animated: true)
-            }
             return
         }
         cookieStore.getAllCookies { [weak self] cookies in
@@ -192,9 +187,10 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
                     )
                 }
                 let accountId = RoutineSessionPolicy.activeAccountId(from: descriptors)
-                self.cachedAccountId = accountId
-                let wiped = self.routineStore.reconcileSession(activeAccountId: accountId)
-                if wiped || accountId == nil {
+                let newState: SessionAuthState = accountId.map { .signedIn($0) } ?? .signedOut
+                self.sessionState = newState
+                let wiped = self.routineStore.reconcileSession(state: newState)
+                if wiped {
                     RoutineNotificationScheduler.cancel()
                     if self.presentedViewController is RoutineHostingController {
                         self.dismiss(animated: true)
@@ -206,9 +202,15 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
                 }
                 if self.routineStore.load() != nil {
                     RoutineNotificationScheduler.sync(store: self.routineStore)
+                } else {
+                    RoutineNotificationScheduler.cancel()
                 }
                 if shouldPresent {
-                    self.presentRoutineSheetIfNeeded()
+                    if accountId == nil && self.routineStore.load() == nil {
+                        self.openTodayListFromRoutine()
+                    } else {
+                        self.presentRoutineSheetIfNeeded()
+                    }
                 }
             }
         }
@@ -240,7 +242,7 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
     }
 
     private func openTodayListFromRoutine() {
-        dismiss(animated: true) { [weak self] in
+        let navigateToMe: () -> Void = { [weak self] in
             guard let webView = self?.webView else { return }
             let currentHost = webView.url?.host?.lowercased()
             let currentPath = webView.url?.path ?? ""
@@ -250,6 +252,11 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
             if let meURL = URL(string: "https://focusbro.net/me/") {
                 webView.load(URLRequest(url: meURL))
             }
+        }
+        if presentedViewController != nil {
+            dismiss(animated: true, completion: navigateToMe)
+        } else {
+            navigateToMe()
         }
     }
 }

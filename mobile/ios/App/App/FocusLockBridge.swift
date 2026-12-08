@@ -74,18 +74,18 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
     private let store: RoutineStore
     private let clock: () -> String
     private let onChange: (() -> Void)?
-    private let activeAccountId: (() -> String?)?
+    private let sessionState: (() -> SessionAuthState)?
 
     public init(
         store: RoutineStore,
         clock: @escaping () -> String = { RoutineStore.todayString() },
         onChange: (() -> Void)? = nil,
-        activeAccountId: (() -> String?)? = nil
+        sessionState: (() -> SessionAuthState)? = nil
     ) {
         self.store = store
         self.clock = clock
         self.onChange = onChange
-        self.activeAccountId = activeAccountId
+        self.sessionState = sessionState
         super.init()
     }
 
@@ -120,13 +120,13 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
         store: RoutineStore,
         clock: @escaping () -> String = { RoutineStore.todayString() },
         onChange: (() -> Void)? = nil,
-        activeAccountId: (() -> String?)? = nil
+        sessionState: (() -> SessionAuthState)? = nil
     ) -> FocusLockBridge {
         let bridge = FocusLockBridge(
             store: store,
             clock: clock,
             onChange: onChange,
-            activeAccountId: activeAccountId
+            sessionState: sessionState
         )
         let controller = webView.configuration.userContentController
         controller.removeScriptMessageHandler(forName: Self.objectName, contentWorld: .page)
@@ -145,22 +145,45 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
         didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
-        guard message.name == Self.objectName, Self.accept(frameInfo: message.frameInfo) else {
-            replyHandler(nil, nil)
-            return
+        let sec = message.frameInfo.securityOrigin
+        let normalizedOrigin = Self.originString(protocol: sec.`protocol`, host: sec.host, port: sec.port)
+        let reply = Self.processIncomingMessage(
+            messageName: message.name,
+            isMainFrame: message.frameInfo.isMainFrame,
+            sourceOrigin: normalizedOrigin,
+            body: message.body,
+            store: store,
+            clock: clock,
+            onChange: onChange,
+            sessionState: sessionState
+        )
+        replyHandler(reply, nil)
+    }
+
+    /// Entry point executed by `userContentController(_:didReceive:replyHandler:)` — directly unit-tested for Law 1 frame/origin rejection.
+    public static func processIncomingMessage(
+        messageName: String,
+        isMainFrame: Bool,
+        sourceOrigin: String?,
+        body: Any?,
+        store: RoutineStore,
+        clock: () -> String,
+        onChange: (() -> Void)? = nil,
+        sessionState: (() -> SessionAuthState)? = nil
+    ) -> String? {
+        guard messageName == Self.objectName, Self.accept(isMainFrame: isMainFrame, sourceOrigin: sourceOrigin) else {
+            return nil
         }
-        guard let rawBody = message.body as? String else {
-            replyHandler(Self.errorJSON("invalid"), nil)
-            return
+        guard let rawBody = body as? String else {
+            return errorJSON("invalid")
         }
-        let response = Self.handle(
+        return handle(
             rawBody,
             store: store,
             clock: clock,
             onChange: onChange,
-            activeAccountId: activeAccountId
+            sessionState: sessionState
         )
-        replyHandler(response, nil)
     }
 
     /// Handle one origin- and frame-verified JSON message string from `https://focusbro.net`.
@@ -169,7 +192,7 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
         store: RoutineStore,
         clock: () -> String,
         onChange: (() -> Void)? = nil,
-        activeAccountId: (() -> String?)? = nil
+        sessionState: (() -> SessionAuthState)? = nil
     ) -> String {
         guard let data = data else { return errorJSON("invalid") }
         guard data.utf8.count <= Self.maxMessageBytes else { return errorJSON("too-large") }
@@ -179,18 +202,10 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
             return errorJSON("invalid")
         }
 
-        if let accountProvider = activeAccountId {
-            let currentAccount = accountProvider()
-            let wiped = store.reconcileSession(activeAccountId: currentAccount)
-            if wiped {
+        if let stateProvider = sessionState {
+            let currentState = stateProvider()
+            if store.reconcileSession(state: currentState) {
                 onChange?()
-            }
-            if currentAccount == nil {
-                let opName = req["op"] as? String ?? ""
-                if opName == "status" {
-                    return "{\"available\":true,\"on\":false}"
-                }
-                return errorJSON("signed-out")
             }
         }
 
@@ -228,7 +243,7 @@ public final class FocusLockBridge: NSObject, WKScriptMessageHandlerWithReply {
             do {
                 let routine = try Routine.of(hour: hour, minute: minute, rawSteps: parsedSteps)
                 store.save(routine)
-                if let accountId = activeAccountId?() {
+                if case .signedIn(let accountId)? = sessionState?() {
                     store.bindAccount(accountId)
                 }
                 onChange?()

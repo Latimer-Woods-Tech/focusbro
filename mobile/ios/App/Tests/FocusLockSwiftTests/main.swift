@@ -172,7 +172,60 @@ runSuite("FileBackedRoutineKv enforces synchronous isExcludedFromBackup=true on 
 }
 
 // 3. Early skip before wake time cancels today's pending background notification while keeping tomorrow..N armed
-runSuite("Early skip at 06:00 cancels today's 07:00 pending background notification") {
+final class FakeNotificationCenterClient: RoutineNotificationCenterClient {
+    var pending: [String: PlannedRoutineNotification] = [:]
+    var nonRoutinePendingIds: Set<String> = []
+    var deliveredIds: Set<String> = []
+    var authStatus: RoutineNotificationAuthStatus = .authorized
+    var deferFetchPending: Bool = false
+    var queuedFetchCallbacks: [([String]) -> Void] = []
+    var nextAddError: String? = nil
+
+    func removePending(identifiers: [String]) {
+        for id in identifiers {
+            pending.removeValue(forKey: id)
+            nonRoutinePendingIds.remove(id)
+        }
+    }
+
+    func removeDelivered(identifiers: [String]) {
+        for id in identifiers {
+            deliveredIds.remove(id)
+        }
+    }
+
+    func checkAuthorization(completion: @escaping (RoutineNotificationAuthStatus) -> Void) {
+        completion(authStatus)
+    }
+
+    func requestAuthorization(completion: @escaping (Bool, String?) -> Void) {
+        completion(true, nil)
+    }
+
+    func fetchPendingIdentifiers(completion: @escaping ([String]) -> Void) {
+        let snapshot = Array(pending.keys) + Array(nonRoutinePendingIds)
+        if deferFetchPending {
+            queuedFetchCallbacks.append { [weak self] _ in
+                guard let self = self else { return }
+                let liveSnapshot = Array(self.pending.keys) + Array(self.nonRoutinePendingIds)
+                completion(liveSnapshot)
+            }
+        } else {
+            completion(snapshot)
+        }
+    }
+
+    func addPlanned(_ item: PlannedRoutineNotification, useTimeSensitive: Bool, completion: @escaping (String?) -> Void) {
+        if let err = nextAddError {
+            completion(err)
+            return
+        }
+        pending[item.identifier] = item
+        completion(nil)
+    }
+}
+
+runSuite("Steady-state daily repeating trigger (1 slot, never expires) + early skip at 06:00 queues 4 non-repeating future slots") {
     let kv = InMemoryKv()
     let store = RoutineStore(kv: kv)
     let routine = try Routine.of(
@@ -188,64 +241,61 @@ runSuite("Early skip at 06:00 cancels today's 07:00 pending background notificat
             && RoutineNotificationPlan.checkinReservedBudget + RoutineNotificationPlan.rollingWindowDays <= RoutineNotificationPlan.iosPendingLimit,
         "rollingWindowDays (4) + 60 check-ins stays strictly within iOS 64-notification ceiling"
     )
-    var scheduled = RoutineNotificationPlan.plannedNotifications(
+    let initialPlan = RoutineNotificationPlan.plannedNotifications(
         store: store,
         now: at0600,
-        calendar: utcCalendar,
-        daysAhead: 30
+        calendar: utcCalendar
     )
-    check(scheduled.count == 4, "before skip at 06:00, daysAhead:30 is clamped to 4 upcoming mornings (<= 64 total pending cap)")
     check(
-        scheduled.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-08",
-        "before skip at 06:00, today's 07:00 notification is armed"
+        initialPlan.count == 1
+            && initialPlan.first?.identifier == "net.focusbro.app.focuslock.morning.daily"
+            && initialPlan.first?.repeatsDaily == true,
+        "before skip at 06:00, uses 1 repeating daily calendar trigger (60 + 1 <= 64, never expires)"
     )
 
-    var syncCalls = 0
-    var cancelCalls = 0
+    let coordinator = RoutineNotificationCoordinator()
+    let fakeCenter = FakeNotificationCenterClient()
+    coordinator.sync(client: fakeCenter, store: store, now: { at0600 }, calendar: utcCalendar)
+    check(fakeCenter.pending.keys.sorted() == ["net.focusbro.app.focuslock.morning.daily"], "production coordinator arms .daily trigger")
+
     let viewModel = RoutineViewModel(
         store: store,
         clock: { "2026-12-08" },
+        nowProvider: { at0600 },
+        calendar: utcCalendar,
         syncNotifications: { updatedStore in
-            syncCalls += 1
-            scheduled = RoutineNotificationPlan.plannedNotifications(
-                store: updatedStore,
-                now: at0600,
-                calendar: utcCalendar,
-                daysAhead: 30
-            )
+            coordinator.sync(client: fakeCenter, store: updatedStore, now: { at0600 }, calendar: utcCalendar)
         },
         cancelNotifications: {
-            cancelCalls += 1
-            scheduled = []
+            coordinator.cancel(client: fakeCenter, now: at0600, calendar: utcCalendar)
         }
     )
+    check(viewModel.isPreWakeWindowed == false, "not pre-wake windowed before skip")
 
     // User taps "Skip this morning" at 06:00 and backgrounds the app
     viewModel.skipThisMorning()
 
     check(viewModel.isSkippedToday == true, "viewModel reflects skipped state")
-    check(syncCalls == 1, "skipThisMorning triggers immediate notification resync")
-    check(cancelCalls == 0, "skipThisMorning resyncs future days rather than disabling routine")
-    check(scheduled.count == 3, "today is removed while tomorrow..day+3 remain armed (3 slots)")
+    check(viewModel.isPreWakeWindowed == true, "viewModel enters pre-wake 4-morning window")
+    check(!fakeCenter.pending.keys.contains("net.focusbro.app.focuslock.morning.daily"), "coordinator removes .daily so 07:00 today cannot fire in background")
+    check(fakeCenter.pending.count == 4, "tomorrow..day+4 (4 non-repeating slots) armed in production coordinator")
     check(
-        !scheduled.contains(where: { $0.identifier == "net.focusbro.app.focuslock.morning.2026-12-08" }),
-        "today's 2026-12-08 07:00 notification is omitted so iOS will not deliver it in background"
-    )
-    check(
-        scheduled.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-09",
-        "tomorrow's 2026-12-09 07:00 notification remains armed"
+        !fakeCenter.pending.keys.contains("net.focusbro.app.focuslock.morning.2026-12-08")
+            && fakeCenter.pending.keys.contains("net.focusbro.app.focuslock.morning.2026-12-09"),
+        "today 2026-12-08 omitted while tomorrow 2026-12-09 is armed"
     )
 
     let clearWindow = RoutineNotificationPlan.windowIdentifiers(now: at0600, calendar: utcCalendar)
     check(
         clearWindow.contains("net.focusbro.app.focuslock.morning")
+            && clearWindow.contains("net.focusbro.app.focuslock.morning.daily")
             && clearWindow.contains("net.focusbro.app.focuslock.morning.2026-12-08"),
-        "synchronous removal window includes both legacy identifier and today's dated identifier"
+        "synchronous removal window includes legacy, .daily, and today's dated identifier"
     )
 }
 
-// 4. Completing all steps before wake time (web ticked + native manual step) also cancels today's pending notification
-runSuite("Completing all steps before 07:00 cancels today's pending notification; post-wake omits today") {
+// 4. Completing all steps before wake time + post-wake restoration of 1-slot infinite daily trigger + Law 1 generation fencing
+runSuite("Pre-wake completion, post-wake .daily restoration, and Law 1 delayed-callback opt-out fencing") {
     let kv = InMemoryKv()
     let store = RoutineStore(kv: kv)
     let routine = try Routine.of(
@@ -255,84 +305,76 @@ runSuite("Completing all steps before 07:00 cancels today's pending notification
     )
     store.save(routine)
 
+    let coordinator = RoutineNotificationCoordinator()
+    let fakeCenter = FakeNotificationCenterClient()
     let at0610 = utcDate(2026, 12, 8, 6, 10)
-    var scheduled = RoutineNotificationPlan.plannedNotifications(
-        store: store,
-        now: at0610,
-        calendar: utcCalendar,
-        daysAhead: 7
-    )
-    var bridgeOnChangeCalls = 0
+    coordinator.sync(client: fakeCenter, store: store, now: { at0610 }, calendar: utcCalendar)
 
-    // Step 1 of 2 completed from /me/ over FocusLockBridge
+    var bridgeOnChangeCalls = 0
     let tickReply = FocusLockBridge.handle(
         "{\"op\":\"ticked\"}",
         store: store,
         clock: { "2026-12-08" },
         onChange: {
             bridgeOnChangeCalls += 1
-            scheduled = RoutineNotificationPlan.plannedNotifications(
-                store: store,
-                now: at0610,
-                calendar: utcCalendar,
-                daysAhead: 7
-            )
+            coordinator.sync(client: fakeCenter, store: store, now: { at0610 }, calendar: utcCalendar)
         }
     )
-    check(tickReply.contains("\"on\":true"), "ticked returns active status")
-    check(bridgeOnChangeCalls == 1, "FocusLockBridge ticked invokes onChange to resync notifications")
-    check(
-        scheduled.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-08",
-        "1 of 2 steps done still keeps 07:00 reminder armed"
-    )
+    check(tickReply.contains("\"on\":true") && bridgeOnChangeCalls == 1, "FocusLockBridge ticked invokes onChange")
+    check(fakeCenter.pending.keys.contains("net.focusbro.app.focuslock.morning.daily"), "1 of 2 steps done still keeps 07:00 .daily reminder armed")
 
-    // Step 2 of 2 completed natively at 06:15
     let at0615 = utcDate(2026, 12, 8, 6, 15)
     let viewModel = RoutineViewModel(
         store: store,
         clock: { "2026-12-08" },
+        nowProvider: { at0615 },
+        calendar: utcCalendar,
         syncNotifications: { updatedStore in
-            scheduled = RoutineNotificationPlan.plannedNotifications(
-                store: updatedStore,
-                now: at0615,
-                calendar: utcCalendar,
-                daysAhead: 7
-            )
+            coordinator.sync(client: fakeCenter, store: updatedStore, now: { at0615 }, calendar: utcCalendar)
         },
         cancelNotifications: {
-            scheduled = []
+            coordinator.cancel(client: fakeCenter, now: at0615, calendar: utcCalendar)
         }
     )
     viewModel.markManualDone(at: 1)
     check(viewModel.allStepsDoneToday == true, "all steps done at 06:15")
+    check(!fakeCenter.pending.keys.contains("net.focusbro.app.focuslock.morning.daily") && fakeCenter.pending.count == 4, "pre-wake completion switches to 4 future slots")
+
+    // Reopening at 08:30 (post-wake!) restores the 1-slot infinite repeating daily trigger!
+    let sameDay0830 = utcDate(2026, 12, 8, 8, 30)
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar)
     check(
-        scheduled.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-09",
-        "once all steps are done at 06:15, today's 07:00 notification is cancelled"
+        fakeCenter.pending.keys.sorted() == ["net.focusbro.app.focuslock.morning.daily"],
+        "at 08:30 after 07:00 wake time, 1-slot infinite .daily trigger is restored"
     )
 
-    // Post-wake time on a fresh day omits today's already-passed 07:00 slot
-    let nextDay0830 = utcDate(2026, 12, 9, 8, 30)
-    let afterWakePlan = RoutineNotificationPlan.plannedNotifications(
-        store: store,
-        now: nextDay0830,
-        calendar: utcCalendar,
-        daysAhead: 7
-    )
-    check(
-        afterWakePlan.first?.identifier == "net.focusbro.app.focuslock.morning.2026-12-10",
-        "at 08:30 after 07:00 wake time, today is omitted and tomorrow 2026-12-10 is first"
-    )
-
-    // Turning routine off clears store, resets schedulingFailed, and cancels all notifications
-    viewModel.recordSchedulingResult(failed: true)
-    check(viewModel.schedulingFailed == true, "RoutineViewModel surfaces scheduling errors")
+    // Law 1 P1 race proof: delayed fetchPendingIdentifiers callback in flight across turnRoutineOff() MUST NOT rearm notifications
+    fakeCenter.deferFetchPending = true
+    coordinator.sync(client: fakeCenter, store: store, now: { sameDay0830 }, calendar: utcCalendar)
+    check(fakeCenter.queuedFetchCallbacks.count == 1, "sync pending lookup is held in flight")
     viewModel.turnRoutineOff()
-    check(viewModel.schedulingFailed == false, "turnRoutineOff clears schedulingFailed banner")
-    check(store.load() == nil && scheduled.isEmpty, "turnRoutineOff wipes store and clears scheduled notifications")
+    // Drain both the stale sync lookup and cancel's sweep lookup
+    let callbacks = fakeCenter.queuedFetchCallbacks
+    fakeCenter.queuedFetchCallbacks.removeAll()
+    fakeCenter.deferFetchPending = false
+    for cb in callbacks { cb([]) }
+    check(store.load() == nil && fakeCenter.pending.isEmpty, "stale async sync callback never rearms notifications after turnRoutineOff()")
+
+    // Law 1 64-notification budget & error flag proof: 62 existing check-ins leave only 2 slots for a 4-slot pre-wake skip
+    store.save(routine)
+    store.skipToday(today: "2026-12-08")
+    for idx in 0..<62 { fakeCenter.nonRoutinePendingIds.insert("checkin-\(idx)") }
+    var reportedOk: Bool? = nil
+    coordinator.sync(client: fakeCenter, store: store, now: { at0615 }, calendar: utcCalendar) { ok in
+        reportedOk = ok
+    }
+    check(fakeCenter.nonRoutinePendingIds.count == 62, "zero check-in reminders evicted")
+    check(fakeCenter.pending.count == 2, "clamped to 2 remaining iOS notification slots (62 + 2 == 64)")
+    check(reportedOk == false && coordinator.lastSchedulingFailed == true, "surfaces scheduling failure when 64-slot ceiling truncates plan")
 }
 
-// 4b. Session cookie ownership & sign-out wipe (prevents cross-user leakage of manual labels via Quick Action)
-runSuite("RoutineSessionPolicy & reconcileSession wipe manual labels on sign-out or account switch") {
+// 4b. Tri-state SessionAuthState (cold-launch .loading safe, anonymous /me/ safe, sign-out & account-switch wipe)
+runSuite("RoutineSessionPolicy & SessionAuthState preserve cold-launch/anonymous state and wipe account-bound labels on sign-out or switch") {
     func fakeJwt(sub: String, expEpoch: Int) -> String {
         let header = Data("{\"alg\":\"HS256\"}".utf8).base64EncodedString()
         let payload = Data("{\"sub\":\"\(sub)\",\"exp\":\(expEpoch)}".utf8)
@@ -347,31 +389,13 @@ runSuite("RoutineSessionPolicy & reconcileSession wipe manual labels on sign-out
     let futureExp = Int(now.timeIntervalSince1970) + 3600
     let pastExp = Int(now.timeIntervalSince1970) - 60
 
-    let aliceCookies = [
-        SessionCookieDescriptor(
-            domain: "focusbro.net",
-            name: "__Host-focusbro_session",
-            value: fakeJwt(sub: "user-alice", expEpoch: futureExp)
-        )
-    ]
-    let bobCookies = [
-        SessionCookieDescriptor(
-            domain: "focusbro.net",
-            name: "__Host-focusbro_session",
-            value: fakeJwt(sub: "user-bob", expEpoch: futureExp)
-        )
-    ]
-    let expiredCookies = [
-        SessionCookieDescriptor(
-            domain: "focusbro.net",
-            name: "__Host-focusbro_session",
-            value: fakeJwt(sub: "user-alice", expEpoch: pastExp)
-        )
-    ]
+    let aliceCookies = [SessionCookieDescriptor(domain: "focusbro.net", name: "__Host-focusbro_session", value: fakeJwt(sub: "user-alice", expEpoch: futureExp))]
+    let bobCookies = [SessionCookieDescriptor(domain: "focusbro.net", name: "__Host-focusbro_session", value: fakeJwt(sub: "user-bob", expEpoch: futureExp))]
+    let expiredCookies = [SessionCookieDescriptor(domain: "focusbro.net", name: "__Host-focusbro_session", value: fakeJwt(sub: "user-alice", expEpoch: pastExp))]
 
-    check(RoutineSessionPolicy.activeAccountId(from: aliceCookies, now: now) == "user-alice", "extracts Alice sub from valid __Host-focusbro_session")
-    check(RoutineSessionPolicy.activeAccountId(from: [], now: now) == nil, "returns nil when cookie is cleared on sign-out")
-    check(RoutineSessionPolicy.activeAccountId(from: expiredCookies, now: now) == nil, "returns nil when JWT exp has passed")
+    check(RoutineSessionPolicy.activeAccountId(from: aliceCookies, now: now) == "user-alice", "extracts Alice sub")
+    check(RoutineSessionPolicy.activeAccountId(from: [], now: now) == nil, "nil when signed out")
+    check(RoutineSessionPolicy.activeAccountId(from: expiredCookies, now: now) == nil, "nil when expired")
 
     let tempBase = FileManager.default.temporaryDirectory
         .appendingPathComponent("focuslock-session-test-\(UUID().uuidString)", isDirectory: true)
@@ -379,47 +403,46 @@ runSuite("RoutineSessionPolicy & reconcileSession wipe manual labels on sign-out
     let fileKv = FileBackedRoutineKv(baseDirectory: tempBase, purgeLegacyUserDefaultsSuite: false)
     let store = RoutineStore(kv: fileKv)
 
-    var activeAccount: String? = "user-alice"
-    let setReply = FocusLockBridge.handle(
+    // 1. Anonymous visitor on /me/ before first word (.signedOut, boundAccount == nil) CAN save a routine
+    var currentState: SessionAuthState = .signedOut
+    let anonReply = FocusLockBridge.handle(
         "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"today-list\"},{\"kind\":\"manual\",\"label\":\"Take morning medication\"}]}",
         store: store,
         clock: { "2026-12-08" },
-        activeAccountId: { activeAccount }
+        sessionState: { currentState }
     )
-    check(setReply.contains("\"on\":true"), "Alice saves routine while signed in")
-    check(store.boundAccount() == "user-alice", "routine bound to user-alice")
-    check(store.reconcileSession(activeAccountId: "user-alice") == false && store.load() != nil, "same user preserves routine")
+    check(anonReply.contains("\"on\":true") && store.boundAccount() == nil, "anonymous /me/ visitor saves routine cleanly")
 
-    // Alice signs out -> cookie cleared -> reconcileSession wipes routine.plist from disk
-    activeAccount = nil
-    check(store.reconcileSession(activeAccountId: nil) == true, "sign-out triggers wipe")
-    check(store.load() == nil && !FileManager.default.fileExists(atPath: fileKv.fileURL.path), "Alice's manual labels deleted from disk on sign-out")
-    let signedOutStatus = FocusLockBridge.handle(
+    // 2. Alice signs in (or saves first word minting guest session) -> routine binds to user-alice
+    currentState = .signedIn("user-alice")
+    check(store.reconcileSession(state: currentState) == false && store.boundAccount() == "user-alice", "binds to user-alice on sign-in")
+
+    // 3. Cold-launch .loading before getAllCookies returns NEVER wipes Alice's saved routine
+    currentState = .loading
+    let coldStatus = FocusLockBridge.handle(
         "{\"op\":\"status\"}",
         store: store,
         clock: { "2026-12-08" },
-        activeAccountId: { activeAccount }
+        sessionState: { currentState }
     )
-    check(signedOutStatus == "{\"available\":true,\"on\":false}", "signed-out status reports off")
-    let signedOutSet = FocusLockBridge.handle(
-        "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"today-list\"}]}",
-        store: store,
-        clock: { "2026-12-08" },
-        activeAccountId: { activeAccount }
-    )
-    check(signedOutSet == "{\"available\":true,\"error\":\"signed-out\"}", "signed-out setRoutine refused")
+    check(coldStatus.contains("\"on\":true") && store.load() != nil, "cold-launch .loading state preserves Alice's routine")
 
-    // Alice saves again, then Bob's session replaces Alice's without an intermediate empty state -> wiped
-    activeAccount = "user-alice"
+    // 4. Alice signs out (.signedOut while boundAccount == user-alice) -> wipes routine.plist from disk
+    currentState = .signedOut
+    check(store.reconcileSession(state: currentState) == true, "sign-out wipes account-bound routine")
+    check(store.load() == nil && !FileManager.default.fileExists(atPath: fileKv.fileURL.path), "Alice's manual labels deleted from disk on sign-out")
+
+    // 5. Alice saves while signed in, then Bob signs in -> wipes Alice's routine
+    currentState = .signedIn("user-alice")
     _ = FocusLockBridge.handle(
         "{\"op\":\"setRoutine\",\"hour\":7,\"minute\":0,\"steps\":[{\"kind\":\"manual\",\"label\":\"Alice private step\"}]}",
         store: store,
         clock: { "2026-12-08" },
-        activeAccountId: { activeAccount }
+        sessionState: { currentState }
     )
-    check(store.load()?.steps.first?.label == "Alice private step", "Alice routine saved")
-    let bobId = RoutineSessionPolicy.activeAccountId(from: bobCookies, now: now)
-    check(store.reconcileSession(activeAccountId: bobId) == true && store.load() == nil, "account switch to user-bob wipes Alice's routine")
+    check(store.boundAccount() == "user-alice", "bound to user-alice")
+    let bobId = RoutineSessionPolicy.activeAccountId(from: bobCookies, now: now)!
+    check(store.reconcileSession(state: .signedIn(bobId)) == true && store.load() == nil, "account switch to user-bob wipes Alice's routine")
 }
 
 // 5. FocusLockBridge security: origin/main-frame pinning, 4096 UTF-8 byte cap (including multibyte CJK), strict ints, and blocked native ops
@@ -457,6 +480,41 @@ runSuite("FocusLockBridge origin pinning, UTF-8 byte cap, boolean rejection, and
         clock: { "2026-12-08" }
     )
     check(setReply.contains("\"on\":true") && setReply.contains("\"hour\":6") && setReply.contains("\"minute\":45"), "setRoutine saves valid routine")
+
+    // Law 1 entry-point test on processIncomingMessage (used directly by userContentController(_:didReceive:replyHandler:))
+    check(
+        FocusLockBridge.processIncomingMessage(
+            messageName: "focusLockNative",
+            isMainFrame: false,
+            sourceOrigin: "https://focusbro.net",
+            body: "{\"op\":\"status\"}",
+            store: store,
+            clock: { "2026-12-08" }
+        ) == nil,
+        "processIncomingMessage rejects subframe messages with nil"
+    )
+    check(
+        FocusLockBridge.processIncomingMessage(
+            messageName: "focusLockNative",
+            isMainFrame: true,
+            sourceOrigin: "https://evil.example",
+            body: "{\"op\":\"status\"}",
+            store: store,
+            clock: { "2026-12-08" }
+        ) == nil,
+        "processIncomingMessage rejects cross-origin messages with nil"
+    )
+    check(
+        FocusLockBridge.processIncomingMessage(
+            messageName: "focusLockNative",
+            isMainFrame: true,
+            sourceOrigin: "https://focusbro.net",
+            body: "{\"op\":\"status\"}",
+            store: store,
+            clock: { "2026-12-08" }
+        )?.contains("\"on\":true") == true,
+        "processIncomingMessage accepts valid https://focusbro.net main-frame message"
+    )
 
     // Native-only mutations are unreachable from web messages
     for forbiddenOp in ["skipToday", "completeManual", "disable"] {

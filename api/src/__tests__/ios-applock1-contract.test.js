@@ -194,11 +194,11 @@ describe('iOS APP-LOCK1 Mechanism A — RoutineView.swift calm UI, Shortcuts gui
     expect(src).toContain('When My Wake-Up Alarm Goes Off');
     expect(src).toContain('Open FocusBro');
 
-    // Local notification scheduling uses non-repeating rolling triggers (so early skip cancels today in background) & Phase 2 FamilyControls note
+    // Local notification scheduling uses 1-slot repeating daily steady-state + 4-slot pre-wake skip window (<=64 iOS cap) via RoutineNotificationCoordinator & Phase 2 FamilyControls note
     expect(src).toContain('UNUserNotificationCenter');
     expect(src).toContain('UNCalendarNotificationTrigger');
-    expect(src).toContain('repeats: false');
-    expect(src).not.toContain('repeats: true');
+    expect(src).toContain('repeats: item.repeatsDaily');
+    expect(src).toContain('RoutineNotificationCoordinator');
     expect(src).toContain('FamilyControls');
 
     // Executable Swift unit test harness exists and is wired into macos-latest unsigned CI
