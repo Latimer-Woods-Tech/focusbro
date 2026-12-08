@@ -2252,7 +2252,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     const clockCrossEscDb = {
       prepare(sql) {
         const stmt = db.prepare(sql);
-        if (/UPDATE commitment_checkins[\s\S]*WHERE id = \? AND status = 'sent' AND responded_at IS NULL[\s\S]*escalation_retry_after = \?[\s\S]*AND EXISTS/i.test(sql)) {
+        if (/UPDATE commitment_checkins[\s\S]*WHERE id = \? AND delivered_at IS \? AND status = 'sent' AND responded_at IS NULL[\s\S]*escalation_retry_after = \?[\s\S]*AND EXISTS/i.test(sql)) {
           return {
             bind(...args) {
               const bound = stmt.bind(...args);
@@ -2837,7 +2837,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     let escPreLatchCalls = 0;
     const refundEscDuringMeterCountLatchDb = {
       prepare(sql) {
-        if (/UPDATE commitment_checkins[\s\S]*WHERE id = \? AND status = 'sent' AND responded_at IS NULL[\s\S]*escalation_retry_after = \?/i.test(sql)) {
+        if (/UPDATE commitment_checkins[\s\S]*WHERE id = \? AND delivered_at IS \? AND status = 'sent' AND responded_at IS NULL[\s\S]*escalation_retry_after = \?/i.test(sql)) {
           escPreLatchCalls++;
         }
         return refundDuringMeterDb.prepare(sql);
@@ -6720,6 +6720,9 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       `consent_text = '', consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
       `consent_text = '   ', consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
       `consent_version = '  ', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_text = char(9), consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_text = char(10) || char(13), consent_version = '${CONSENT_VERSION}', granted_at = '2026-07-01T00:00:00Z'`,
+      `consent_version = char(9) || ' ' || char(10), granted_at = '2026-07-01T00:00:00Z'`,
     ];
     for (const setSql of variants) {
       db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;
@@ -6737,9 +6740,10 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     }
   });
 
-  for (const [field, blankKind] of [['granted_at', 'null'], ['consent_version', 'empty'], ['consent_text', 'empty'], ['consent_version', 'spaces'], ['consent_text', 'spaces']]) {
+  const BLANK_SQL = { null: 'NULL', empty: "''", spaces: "'   '", tab: 'char(9)', newline: 'char(10)', mixed: "' ' || char(9) || char(10) || char(13) || char(11) || char(12) || ' '" };
+  for (const [field, blankKind] of [['granted_at', 'null'], ...['empty', 'spaces', 'tab', 'newline', 'mixed'].flatMap((k) => [['consent_version', k], ['consent_text', k]])]) {
     it(`P1: disclosure field ${field} blanked (${blankKind}) during metering is caught by the post-meter read, and blanked after the post-meter read is caught by the preLatch SQL (scheduled and escalation)`, async () => {
-      const blank = () => db.sqlite.exec(`UPDATE contact_consent SET ${field} = ${blankKind === 'null' ? 'NULL' : blankKind === 'spaces' ? "'   '" : "''"} WHERE user_id = 'u1' AND channel = 'text'`);
+      const blank = () => db.sqlite.exec(`UPDATE contact_consent SET ${field} = ${BLANK_SQL[blankKind]} WHERE user_id = 'u1' AND channel = 'text'`);
       const restore = () => db.sqlite.prepare(`UPDATE contact_consent SET granted_at = '2026-07-01T00:00:00Z', consent_version = ?, consent_text = ? WHERE user_id = 'u1' AND channel = 'text'`).run(CONSENT_VERSION, consentLanguage('text'));
       const reseedSched = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_due', ch: 'text' }); };
       const reseedEsc = () => { db.sqlite.exec(`DELETE FROM commitment_checkins; DELETE FROM commitments;`); seedCm(db, { id: 'ci_blank_esc', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' }); };
@@ -6963,15 +6967,92 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
   it('P1: START cannot restore a revoked row whose recorded disclosure is whitespace-only', async () => {
     const postInbound = makeInboundPoster();
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
-    for (const col of ['consent_text', 'consent_version']) {
+    for (const [col, blank] of ['consent_text', 'consent_version'].flatMap((c) => ['   ', '\t', '\n', ' \t\r\n\v\f '].map((b) => [c, b]))) {
       db.sqlite.prepare(`UPDATE contact_consent SET status = 'revoked', revoke_source = 'sms', revoked_at = '2026-01-01T00:00:00.000000000Z', granted_at = '2026-07-01T00:00:00Z', consent_text = ?, consent_version = ? WHERE user_id = 'u1' AND channel = 'text'`)
-        .run(col === 'consent_text' ? '   ' : consentLanguage('text'), col === 'consent_version' ? '  ' : CONSENT_VERSION);
+        .run(col === 'consent_text' ? blank : consentLanguage('text'), col === 'consent_version' ? blank : CONSENT_VERSION);
       const spy = vi.fn(async () => ({ ok: true, status: 200 }));
       vi.stubGlobal('fetch', spy);
-      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, `evt_ws_start_${col}`, 'START');
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, `evt_ws_start_${col}_${JSON.stringify(blank)}`, 'START');
       expect(await r.json(), col).toEqual({ ok: true, ignored: 'no_prior_consent' });
       expect(telnyxCalls(spy), col).toHaveLength(0);
       expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
     }
+  });
+
+  it('P1: STOP revokes and the replay marker commit in ONE batch: a failing marker statement rolls the revoke back and the retry revokes exactly once', async () => {
+    const postInbound = makeInboundPoster();
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    let failMarker = true;
+    const markerFailDb = {
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (failMarker && /UPDATE webhook_inbox SET last_error = \?/i.test(sql)) {
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async run() { throw new Error('marker_stmt_down'); } }; } };
+        }
+        return st;
+      },
+      batch: (x) => db.batch(x),
+    };
+    const state = () => db.sqlite.prepare(`SELECT status, revoked_at, revoke_source FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get();
+    const before = state();
+    const fences = () => db.sqlite.prepare(`SELECT COALESCE(SUM(segments), 0) AS n FROM sms_send_counters WHERE scope = 'opt_out_fence'`).get().n;
+    const r = await postInbound({ DB: markerFailDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_atomic', 'STOP', '+15557650001');
+    expect(r.status).toBeGreaterThanOrEqual(500);
+    expect(state()).toEqual(before);
+    expect(fences()).toBe(0);
+    expect(db.sqlite.prepare(`SELECT last_error FROM webhook_inbox WHERE event_id = 'evt_stop_atomic'`).get().last_error || '').not.toContain('revoke_committed:');
+    failMarker = false;
+    const ok = await postInbound({ DB: markerFailDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_atomic', 'STOP', '+15557650001');
+    expect(await ok.json()).toEqual({ ok: true, action: 'opted_out' });
+    expect(state().status).toBe('revoked');
+    expect(fences()).toBe(1);
+  });
+
+  it('P1: the STOP confirmation is guarded by the inbound phone at send time: a number transferred to another verified, consenting account during the drain gets no confirmation', async () => {
+    const postInbound = makeInboundPoster();
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    const transfer = () => db.sqlite.exec(`UPDATE users SET phone = NULL, phone_verified_at = NULL WHERE id = 'u1';
+      INSERT INTO users (id, email, password_hash, phone, phone_verified_at) VALUES ('u2', 'u2@example.com', 'x', '+15557650001', datetime('now'));
+      INSERT INTO contact_consent (id, user_id, channel, status, consent_version, consent_text, phone, granted_at) VALUES ('cc2', 'u2', 'text', 'granted', '${CONSENT_VERSION}', 'ok to text', '+15557650001', '2026-07-02T00:00:00Z')`);
+    const hooked = {
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (!/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) return st;
+        return { bind(...a) { const b = st.bind(...a); return { ...b, async first() { const r = await b.first(); transfer(); return r; } }; } };
+      },
+      batch: (x) => db.batch(x),
+    };
+    const r = await postInbound({ DB: hooked, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_transfer', 'STOP', '+15557650001');
+    expect(await r.json()).toEqual({ ok: true, ignored: 'stop_superseded' });
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u2' AND channel = 'text'`).get().status).toBe('granted');
+  });
+
+  it('P1: an escalation scanned for one delivery is never texted after the row was snoozed and re-delivered (claim and preLatch are pinned to the scanned delivered_at)', async () => {
+    seedCm(db, { id: 'ci_esc_pinned', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+    const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spy);
+    let swapped = false;
+    const stalledDb = {
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (!/FROM commitment_checkins c[\s\S]*escalated_at IS NULL/i.test(sql)) return st;
+        return { bind(...a) { const b = st.bind(...a); return { ...b, async all() {
+          const res = await b.all();
+          if (!swapped) { swapped = true; db.sqlite.exec(`UPDATE commitment_checkins SET delivered_at = '2026-07-06T15:50:00.000Z' WHERE id = 'ci_esc_pinned'`); }
+          return res;
+        } }; } };
+      },
+      batch: (x) => db.batch(x),
+    };
+    const sum = await runEscalations({ DB: stalledDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(swapped).toBe(true);
+    expect(telnyxCalls(spy)).toHaveLength(0);
+    expect(sum.escalated).toBe(0);
+    expect(db.sqlite.prepare(`SELECT status, delivered_at, escalated_at, escalation_retry_after, last_error FROM commitment_checkins WHERE id = 'ci_esc_pinned'`).get()).toEqual({
+      status: 'sent', delivered_at: '2026-07-06T15:50:00.000Z', escalated_at: null, escalation_retry_after: null, last_error: null,
+    });
   });
 });

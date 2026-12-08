@@ -25,7 +25,7 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, FOLLOWUP_CONSENT_MIN_VERSION, hasFollowupTextConsent, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, makeFetchTimeoutController, nextInstantWhere, revokeCarrierOptOutConsent, resolveSmsDispatchClock, SMS_DISPATCH_WINDOW_MS, SMS_DISPATCH_SAFETY_MARGIN_MS, SMS_MIN_FETCH_BUDGET_MS } from './consent.js';
+import { evaluateContactGate, hasRecordedDisclosure, hasRecordedDisclosureSql, FOLLOWUP_CONSENT_MIN_VERSION, hasFollowupTextConsent, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, makeFetchTimeoutController, nextInstantWhere, revokeCarrierOptOutConsent, resolveSmsDispatchClock, SMS_DISPATCH_WINDOW_MS, SMS_DISPATCH_SAFETY_MARGIN_MS, SMS_MIN_FETCH_BUDGET_MS } from './consent.js';
 import { hasVerifiedTextChannel } from './phone-verify.js';
 import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
@@ -637,7 +637,7 @@ async function deliverText(env, row, message, opts = {}) {
     if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
       return { blocked: { status: 'skipped', detail: 'phone_unverified', fallbackToPush: !opts.isEscalation } };
     }
-    if (state.consent_status !== 'granted' || !state.consent_granted_at || !String(state.consent_version || '').trim() || !String(state.consent_text || '').trim() || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
+    if (state.consent_status !== 'granted' || !hasRecordedDisclosure({ granted_at: state.consent_granted_at, consent_version: state.consent_version, consent_text: state.consent_text }) || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
       return {
         blocked: {
           status: 'skipped',
@@ -803,7 +803,7 @@ async function deliverText(env, row, message, opts = {}) {
             AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
             AND u.phone_verified_at IS NOT NULL
             AND c.status = 'granted'
-            AND c.granted_at IS NOT NULL AND TRIM(COALESCE(c.consent_version, '')) <> '' AND TRIM(COALESCE(c.consent_text, '')) <> ''
+            AND ${hasRecordedDisclosureSql('c')}
             AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
             AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
             AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
@@ -845,12 +845,12 @@ async function deliverText(env, row, message, opts = {}) {
             ${whereSql}`
         ).bind(attemptMarker, ...whereBinds);
       } else {
-        const whereSql = `WHERE id = ? AND status = 'sent' AND responded_at IS NULL
+        const whereSql = `WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL
               AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?
               AND COALESCE(commitment_checkins.last_error, '') = ?
               ${consentAndParentExistsSql}
               AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'`;
-        const whereBinds = [checkinId, escalationClaimUntil, rawLastError, ...consentBinds];
+        const whereBinds = [checkinId, (row && row.delivered_at) ?? null, escalationClaimUntil, rawLastError, ...consentBinds];
         insStmt = env.DB.prepare(
           `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
            SELECT 'inflight_user', commitment_checkins.user_id, ?, 1, ?
@@ -1684,8 +1684,8 @@ export async function runEscalations(rawEnv, opts = {}) {
         let claim = null;
         try {
           claim = await env.DB.prepare(
-            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AND EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = commitment_checkins.user_id AND cc.channel = 'text' AND cc.status = 'granted' AND (COALESCE(cc.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(cc.consent_text, '')) LIKE '%follow-up%'))`
-          ).bind(escClaimUntil, row.checkin_id, now).run();
+            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AND EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = commitment_checkins.user_id AND cc.channel = 'text' AND cc.status = 'granted' AND (COALESCE(cc.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(cc.consent_text, '')) LIKE '%follow-up%'))`
+          ).bind(escClaimUntil, row.checkin_id, row.delivered_at ?? null, now).run();
         } catch (err) {
           console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
           summary.failed++;

@@ -404,6 +404,23 @@ export function consentCopySurface() {
  *   - consent revoked (opted out) → {skip:'opted_out'}
  *   - inside recipient quiet hours → {defer:'quiet_hours'} (hold, retry later)
  */
+// ── RECORDED-DISCLOSURE PREDICATE (one definition, SQL + JS) ──
+// A consent counts as "recorded" only with a grant timestamp AND a non-blank disclosure text
+// AND a non-blank version. SQLite's one-argument TRIM strips spaces only, so blankness is
+// decided by trimming the full ASCII whitespace set explicitly.
+const DISCLOSURE_WHITESPACE_SQL = `' ' || char(9) || char(10) || char(11) || char(12) || char(13)`;
+const isBlankDisclosureSql = (expr) => `(LENGTH(TRIM(COALESCE(${expr}, ''), ${DISCLOSURE_WHITESPACE_SQL})) = 0)`;
+/** SQL fragment: the (optionally aliased) contact_consent row has a recorded disclosure. */
+export function hasRecordedDisclosureSql(alias = '') {
+  const p = alias ? `${alias}.` : '';
+  return `(${p}granted_at IS NOT NULL AND NOT ${isBlankDisclosureSql(`${p}consent_version`)} AND NOT ${isBlankDisclosureSql(`${p}consent_text`)})`;
+}
+const hasNonBlankDisclosureValue = (v) => /[^ \t\n\v\f\r]/.test(v === null || v === undefined ? '' : String(v));
+/** JS twin of hasRecordedDisclosureSql for a row with granted_at / consent_version / consent_text. */
+export function hasRecordedDisclosure(row) {
+  return Boolean(row && row.granted_at && hasNonBlankDisclosureValue(row.consent_version) && hasNonBlankDisclosureValue(row.consent_text));
+}
+
 export async function evaluateContactGate(env, { userId, channel, nowISO, requireFollowupDisclosure = false } = {}) {
   if (!CONSENT_CHANNELS.includes(channel)) return { allow: true };
 
@@ -420,7 +437,7 @@ export async function evaluateContactGate(env, { userId, channel, nowISO, requir
   }
   if (row.status !== 'granted') return { skip: 'no_consent' };
   // A grant with no recorded disclosure (STOP tombstone promoted, hand-written row) is never sendable.
-  if (!row.granted_at || !String(row.consent_version || '').trim() || !String(row.consent_text || '').trim()) return { skip: 'no_consent' };
+  if (!hasRecordedDisclosure(row)) return { skip: 'no_consent' };
   if (requireFollowupDisclosure && !hasFollowupTextConsent(row)) {
     return { skip: 'no_followup_consent' };
   }
@@ -607,12 +624,21 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
       const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
       dispatchNonce = `inflight:${crypto.randomUUID()}`;
-      const ph = g.holderIds.map(() => '?').join(',');
-      const contradictionSql = `SELECT 1 FROM contact_consent cc
-          WHERE cc.user_id IN (${ph}) AND cc.channel = 'text'
-            AND (cc.phone IS NULL OR TRIM(cc.phone) = '' OR TRIM(cc.phone) = ?)
-            AND (cc.status <> 'revoked' OR (? <> '' AND cc.revoked_at > ?))`;
-      const contradictionBinds = [...g.holderIds, g.phone, g.token || '', g.token || ''];
+      // Keyed on the inbound PHONE at insert time, never on a holder set captured earlier:
+      // the number may have moved to another account while the drain waited.
+      const contradictionSql = `SELECT 1
+          WHERE EXISTS (
+            SELECT 1 FROM contact_consent cc
+             WHERE cc.channel = 'text' AND cc.phone IS NOT NULL AND TRIM(cc.phone) = ?
+               AND (cc.status <> 'revoked' OR (? <> '' AND cc.revoked_at > ?))
+          )
+          OR EXISTS (
+            SELECT 1 FROM users vu
+             INNER JOIN contact_consent vc ON vc.user_id = vu.id AND vc.channel = 'text'
+             WHERE vu.phone IS NOT NULL AND TRIM(vu.phone) = ? AND vu.phone_verified_at IS NOT NULL
+               AND vc.status = 'granted'
+          )`;
+      const contradictionBinds = [g.phone, g.token || '', g.token || '', g.phone];
       const ins = await env.DB.prepare(
         `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
          SELECT 'inflight_user', u.id, ?, 1, ?
@@ -1287,14 +1313,23 @@ export function registerConsentRoutes(router, ctx) {
         const isReplay = Boolean(markerMatch);
         let committedToken = isReplay ? markerMatch[1] : '';
         if (!isReplay) {
+          // The revoke upserts and the replay marker for this event commit in ONE batch,
+          // so no failure can leave a committed revoke without its marker (or vice versa).
+          const prepared = [];
           for (const h of holders.results) {
-            const tok = await revokeConsent(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
-            if (typeof tok === 'string' && tok > committedToken) committedToken = tok;
+            const p = await prepareRevoke(env, { userId: h.id, channel: 'text', source: 'sms', inboundPhone: phone });
+            prepared.push(p);
+            if (p.revokedAt > committedToken) committedToken = p.revokedAt;
           }
-          // Durably record that the revoke committed before anything else can fail.
-          await env.DB.prepare(
+          const markerStmt = env.DB.prepare(
             `UPDATE webhook_inbox SET last_error = ? WHERE provider = 'telnyx' AND event_id = ? AND status = 'processing'`,
-          ).bind(`revoke_committed:${committedToken}`, eventId).run();
+          ).bind(`revoke_committed:${committedToken}`, eventId);
+          const stmts = [...prepared.map((p) => p.mainStmt), ...prepared.map((p) => p.fenceStmt), markerStmt];
+          if (typeof env.DB.batch === 'function') {
+            await env.DB.batch(stmts);
+          } else {
+            for (const st of stmts) await st.run();
+          }
         }
         try {
           for (const h of holders.results) {
@@ -1360,7 +1395,7 @@ export function registerConsentRoutes(router, ctx) {
               AND COALESCE(revoke_source, '') != 'phone_changed'
               AND phone IS NOT NULL AND TRIM(phone) = ?2
               AND revoked_at IS NOT NULL
-              AND granted_at IS NOT NULL AND TRIM(COALESCE(consent_text, '')) <> '' AND TRIM(COALESCE(consent_version, '')) <> ''
+              AND ${hasRecordedDisclosureSql()}
               AND (
                 CASE
                   WHEN TRIM(revoked_at) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]*Z'
@@ -1396,7 +1431,7 @@ export function registerConsentRoutes(router, ctx) {
           if (!(delLocked && delLocked.locked)) {
             // A STOP tombstone (no recorded disclosure) is never promotable by START:
             // the person must opt in through the app, where the disclosure is shown.
-            if (!curConsent.granted_at || !String(curConsent.consent_text || '').trim() || !String(curConsent.consent_version || '').trim()) {
+            if (!hasRecordedDisclosure(curConsent)) {
               return finish({ ok: true, ignored: 'no_prior_consent' });
             }
             return finish({ ok: true, ignored: 'start_before_revocation' });
@@ -1811,7 +1846,7 @@ export function registerConsentRoutes(router, ctx) {
   });
 
   /** Durably revoke a channel's consent with a unique `revoked_at` state token. */
-  async function revokeConsent(env, { userId, channel, source, inboundPhone = null }) {
+  async function prepareRevoke(env, { userId, channel, source, inboundPhone = null }) {
     const trimmedInbound = inboundPhone && typeof inboundPhone === 'string' ? inboundPhone.trim() : null;
     let existing = null;
     try {
@@ -1824,8 +1859,9 @@ export function registerConsentRoutes(router, ctx) {
     const revokedAt = nextRevokedAtISO(env, existing && existing.revoked_at);
     const rowId = typeof generateUUID === 'function' ? generateUUID() : crypto.randomUUID();
 
+    let mainStmt;
     if (source === 'sms' && trimmedInbound) {
-      await env.DB.prepare(
+      mainStmt = env.DB.prepare(
         `INSERT INTO contact_consent
            (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
          VALUES (?1, ?2, ?3, 'revoked', '', '', ?4, NULL, ?5, ?6, datetime('now'))
@@ -1840,9 +1876,9 @@ export function registerConsentRoutes(router, ctx) {
            END,
            updated_at = datetime('now')
          WHERE (contact_consent.phone IS NULL OR TRIM(contact_consent.phone) = '' OR TRIM(contact_consent.phone) = ?4)`
-      ).bind(rowId, userId, channel, trimmedInbound, revokedAt, source || 'sms').run();
+      ).bind(rowId, userId, channel, trimmedInbound, revokedAt, source || 'sms');
     } else {
-      await env.DB.prepare(
+      mainStmt = env.DB.prepare(
         `INSERT INTO contact_consent
            (id, user_id, channel, status, consent_text, consent_version, phone, granted_at, revoked_at, revoke_source, updated_at)
          VALUES (
@@ -1866,18 +1902,24 @@ export function registerConsentRoutes(router, ctx) {
              ELSE ?5
            END,
            updated_at = datetime('now')`
-      ).bind(rowId, userId, channel, revokedAt, source || 'user').run();
+      ).bind(rowId, userId, channel, revokedAt, source || 'user');
     }
 
-    try {
-      await env.DB.prepare(
-        `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
-         VALUES ('opt_out_fence', ?1, ?2, 1, ?3)
-         ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
-           SET segments = sms_send_counters.segments + 1,
-               updated_at = excluded.updated_at`,
-      ).bind(userId, channel, revokedAt).run();
-    } catch { /* minimal mock DBs without sms_send_counters */ }
+    const fenceStmt = env.DB.prepare(
+      `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+       VALUES ('opt_out_fence', ?1, ?2, 1, ?3)
+       ON CONFLICT(scope, scope_key, bucket_date) DO UPDATE
+         SET segments = sms_send_counters.segments + 1,
+             updated_at = excluded.updated_at`,
+    ).bind(userId, channel, revokedAt);
+    return { revokedAt, mainStmt, fenceStmt };
+  }
+
+  /** Durably revoke a channel's consent with a unique `revoked_at` state token. */
+  async function revokeConsent(env, args) {
+    const { revokedAt, mainStmt, fenceStmt } = await prepareRevoke(env, args);
+    await mainStmt.run();
+    try { await fenceStmt.run(); } catch { /* minimal mock DBs without sms_send_counters */ }
     return revokedAt;
   }
 }
