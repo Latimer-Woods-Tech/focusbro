@@ -28,7 +28,7 @@ const TELNYX_ENV = { TELNYX_API_KEY: 'k', SMS_OUTBOUND_ENABLED: '1', TELNYX_FROM
 // A text-consented client in America/New_York who NEVER set quiet hours
 // (quiet_start === quiet_end → the TCPA gate is a no-op — the whole point).
 const CONSENT_NO_QUIET = {
-  status: 'granted', quiet_start: null, quiet_end: null, timezone: 'America/New_York',
+  status: 'granted', phone: '+15557654321', quiet_start: null, quiet_end: null, timezone: 'America/New_York',
 };
 
 // One quiet, un-escalated push check-in whose commitment is in New York. Its
@@ -65,7 +65,7 @@ function makeDB(row) {
           if (/SELECT\s+timezone\s+FROM contact_consent/.test(sql)) {
             return { timezone: CONSENT_NO_QUIET.timezone };
           }
-          if (/LEFT JOIN contact_consent/.test(sql)) return { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00', consent_status: CONSENT_NO_QUIET.status, consent_phone: null, quiet_start: CONSENT_NO_QUIET.quiet_start, quiet_end: CONSENT_NO_QUIET.quiet_end, consent_timezone: CONSENT_NO_QUIET.timezone };
+          if (/LEFT JOIN contact_consent/.test(sql)) return { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00', consent_status: CONSENT_NO_QUIET.status, consent_phone: CONSENT_NO_QUIET.phone, quiet_start: CONSENT_NO_QUIET.quiet_start, quiet_end: CONSENT_NO_QUIET.quiet_end, consent_timezone: CONSENT_NO_QUIET.timezone };
           // evaluateContactGate's read.
           if (/FROM contact_consent/.test(sql)) return CONSENT_NO_QUIET;
           // deliverText's phone read.

@@ -284,7 +284,13 @@ export async function deliverCheckin(env, row) {
   if (channel === 'text') {
     const smsPrefix = buildSmsCheckinPrefix({ opener, title: row.title, persona, seed: row.checkin_id ?? row.commitment_id });
     const smsSuffix = smsReplyStopHint(smsPrefix, checkinReplyHint(persona, { title: row.title }));
-    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO, expectedPhone: row._verifiedPhone || null });
+    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, {
+      suffix: smsSuffix,
+      nowISO: row._nowISO,
+      expectedPhone: row._verifiedPhone || null,
+      clockMs: row._clockMs,
+      startedAtMs: row._startedAtMs,
+    });
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
       if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
@@ -490,6 +496,8 @@ async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
 }
 
 async function deliverText(env, row, message, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = (opts && Number.isFinite(opts.startedAtMs)) ? opts.startedAtMs : clockMs();
   if (!isSmsOutboundEnabled(env)) {
     const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER)) && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
     return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
@@ -527,16 +535,34 @@ async function deliverText(env, row, message, opts = {}) {
   if (!fresh || freshTo !== to || !hasVerifiedTextChannel(fresh) || (expectedPhone && freshTo !== expectedPhone)) {
     return { status: 'skipped', detail: 'phone_unverified', fallbackToPush: true };
   }
-  if (fresh.consent_status !== 'granted' || (freshConsentedPhone && freshConsentedPhone !== freshTo)) {
+  if (fresh.consent_status !== 'granted' || !freshConsentedPhone || freshConsentedPhone !== freshTo) {
     return {
       status: 'skipped',
       detail: fresh.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
       fallbackToPush: true,
     };
   }
-  const checkNowISO = opts.nowISO || new Date().toISOString();
-  if (isWithinQuietHours(checkNowISO, fresh.consent_timezone, fresh.quiet_start, fresh.quiet_end)) {
-    const until = nextInstantWhere(checkNowISO, (iso) => !isWithinQuietHours(iso, fresh.consent_timezone, fresh.quiet_start, fresh.quiet_end));
+  const baseNowISO = opts.nowISO || new Date().toISOString();
+  const baseNowMs = Date.parse(baseNowISO);
+  const elapsedMs = Math.max(0, clockMs() - startedAtMs);
+  const finalNowISO = Number.isNaN(baseNowMs) ? new Date().toISOString() : new Date(baseNowMs + elapsedMs).toISOString();
+  const effectiveTz = (fresh.consent_timezone && String(fresh.consent_timezone).trim())
+    || (row && (row.commitment_timezone || row.timezone))
+    || 'UTC';
+  if (opts && opts.isEscalation && !withinUnscheduledDaytime(finalNowISO, effectiveTz)) {
+    const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, effectiveTz));
+    return { status: 'deferred', detail: 'quiet_hours', until };
+  }
+  if (!(opts && opts.isEscalation) && row && row.scheduled_for) {
+    const schedHour = localHour(row.scheduled_for, effectiveTz);
+    const schedWasDaytime = schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
+    if (schedWasDaytime && !withinUnscheduledDaytime(finalNowISO, effectiveTz)) {
+      const until = nextInstantWhere(finalNowISO, (iso) => withinUnscheduledDaytime(iso, effectiveTz));
+      return { status: 'deferred', detail: 'quiet_hours', until };
+    }
+  }
+  if (isWithinQuietHours(finalNowISO, effectiveTz, fresh.quiet_start, fresh.quiet_end)) {
+    const until = nextInstantWhere(finalNowISO, (iso) => !isWithinQuietHours(iso, effectiveTz, fresh.quiet_start, fresh.quiet_end));
     return { status: 'deferred', detail: 'quiet_hours', until };
   }
 
@@ -574,6 +600,8 @@ async function deliverText(env, row, message, opts = {}) {
  * @returns {Promise<{scanned:number, sent:number, skipped:number, failed:number, retry:number, deferred:number, reclaimed:number, contended:number, superseded:number}>}
  */
 export async function runDueCheckins(rawEnv, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = clockMs();
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
   const now = opts.now || new Date().toISOString();
@@ -757,7 +785,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now });
+        outcome = await deliverCheckin(env, { ...row, _nowISO: now, _clockMs: clockMs, _startedAtMs: startedAtMs });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
       }
@@ -958,6 +986,8 @@ const ESCALATION_LIMIT = 50;
  * @returns {Promise<{scanned:number, escalated:number, deferred:number, skipped:number, failed:number}>}
  */
 export async function runEscalations(rawEnv, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = clockMs();
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
   const now = opts.now || new Date().toISOString();
@@ -1064,7 +1094,14 @@ export async function runEscalations(rawEnv, opts = {}) {
           // somehow absent — mirrors deliverCheckin's nudge seeding.
           const escPrefix = buildSmsCheckinPrefix({ opener: '', title: row.title, persona, seed: row.checkin_id ?? row.commitment_id, isEscalation: true });
           const escSuffix = smsReplyStopHint(escPrefix, checkinReplyHint(persona, { title: row.title }));
-          outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now, expectedPhone: gate.verifiedPhone || null });
+          outcome = await deliverText(env, row, escPrefix, {
+            suffix: escSuffix,
+            nowISO: now,
+            expectedPhone: gate.verifiedPhone || null,
+            isEscalation: true,
+            clockMs,
+            startedAtMs,
+          });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
         }

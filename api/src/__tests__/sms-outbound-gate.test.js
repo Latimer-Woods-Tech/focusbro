@@ -36,7 +36,7 @@ function parseTomlSections(toml) {
   const sections = new Map([['<root>', []]]);
   let current = '<root>';
   for (const rawLine of toml.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
+    const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
     const hdr = line.match(/^\[\[?([^\]]+?)\]\]?$/);
     if (hdr) {
@@ -49,42 +49,168 @@ function parseTomlSections(toml) {
   return sections;
 }
 
-const SMS_PROD_EXACT_STRING_ONE_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*['"]1['"](?:\s*[,}]|\s*$)/m;
-const SMS_PROD_NON_STRING_ONE_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?!['"]1['"](?:\s*[,}]|\s*$))[^,\s}]+/m;
-const SMS_NONPROD_ENABLED_RE = /(?:^|[{,\s])['"]?SMS_OUTBOUND_ENABLED['"]?\s*=\s*(?:['"]1['"]|1\b|true\b|['"]true['"])/i;
+function decodeTomlBasicString(inner) {
+  return inner.replace(/\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(["\\/bfnrt]))/g, (_m, u4, u8, esc) => {
+    if (u4) return String.fromCodePoint(parseInt(u4, 16));
+    if (u8) return String.fromCodePoint(parseInt(u8, 16));
+    const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+    return map[esc] ?? esc;
+  });
+}
 
-function findEnabledSmsSections(toml) {
-  const enabled = [];
-  for (const [name, lines] of parseTomlSections(toml).entries()) {
-    if (SMS_NONPROD_ENABLED_RE.test(lines.join('\n'))) {
-      enabled.push(name);
+function stripTomlComment(rawLine) {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (inDouble) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#') {
+      return rawLine.slice(0, i);
     }
   }
-  return enabled;
+  return rawLine;
+}
+
+function decodeTomlToken(tok) {
+  const t = tok.trim();
+  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+    return { isString: true, value: decodeTomlBasicString(t.slice(1, -1)) };
+  }
+  if (t.startsWith("'") && t.endsWith("'") && t.length >= 2) {
+    return { isString: true, value: t.slice(1, -1) };
+  }
+  return { isString: false, value: t };
+}
+
+function splitInlineAssignments(body) {
+  const parts = [];
+  let cur = '';
+  let inDouble = false;
+  let inSingle = false;
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (inDouble) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < body.length) cur += body[++i];
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true; cur += ch;
+    } else if (ch === "'") {
+      inSingle = true; cur += ch;
+    } else if (ch === '{' || ch === '[') {
+      depth++; cur += ch;
+    } else if (ch === '}' || ch === ']') {
+      depth--; cur += ch;
+    } else if (ch === ',' && depth === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function parseAssignmentPair(expr) {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (inDouble) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '=') {
+      return { key: decodeTomlToken(expr.slice(0, i)).value, rhs: expr.slice(i + 1).trim() };
+    }
+  }
+  return null;
+}
+
+function extractSmsOutboundBindings(toml) {
+  const bindings = [];
+  for (const [section, lines] of parseTomlSections(toml).entries()) {
+    const sectionIsVars = section === 'vars' || section.endsWith('.vars');
+    for (const raw of lines) {
+      const pair = parseAssignmentPair(stripTomlComment(raw).trim());
+      if (!pair) continue;
+      if (pair.key === 'vars' && pair.rhs.startsWith('{') && pair.rhs.endsWith('}')) {
+        for (const item of splitInlineAssignments(pair.rhs.slice(1, -1))) {
+          const inner = parseAssignmentPair(item);
+          if (inner && inner.key === 'SMS_OUTBOUND_ENABLED') {
+            bindings.push({ section, inVarsTable: true, ...decodeTomlToken(inner.rhs) });
+          }
+        }
+      } else if (pair.key === 'SMS_OUTBOUND_ENABLED') {
+        bindings.push({ section, inVarsTable: sectionIsVars, ...decodeTomlToken(pair.rhs) });
+      }
+    }
+  }
+  return bindings;
+}
+
+function findEnabledSmsSections(toml) {
+  const enabled = new Set();
+  for (const b of extractSmsOutboundBindings(toml)) {
+    if (/^(?:1|true)$/i.test(String(b.value).trim())) enabled.add(b.section);
+  }
+  return [...enabled];
 }
 
 function isProductionOnlySmsToml(toml) {
-  const sections = parseTomlSections(toml);
-  const prodLines = [...(sections.get('env.production') || []), ...(sections.get('env.production.vars') || [])].join('\n');
-  if (!SMS_PROD_EXACT_STRING_ONE_RE.test(prodLines) || SMS_PROD_NON_STRING_ONE_RE.test(prodLines)) return false;
-  for (const [name, lines] of sections.entries()) {
-    if (name === 'env.production' || name === 'env.production.vars') continue;
-    if (SMS_NONPROD_ENABLED_RE.test(lines.join('\n'))) return false;
-  }
-  return true;
+  const bindings = extractSmsOutboundBindings(toml);
+  const prodBindings = bindings.filter((b) => b.section === 'env.production' || b.section === 'env.production.vars');
+  if (prodBindings.length === 0) return false;
+  if (!prodBindings.every((b) => b.inVarsTable && b.isString && b.value === '1')) return false;
+  const nonProdBindings = bindings.filter((b) => b.section !== 'env.production' && b.section !== 'env.production.vars');
+  return nonProdBindings.every((b) => !/^(?:1|true)$/i.test(String(b.value).trim()));
 }
 
 describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 / #443 MNO_PROVISIONED)', () => {
-  it('pins exact string SMS_OUTBOUND_ENABLED = "1" only in [env.production] and rejects non-string or non-prod enablement', () => {
+  it('pins exact string SMS_OUTBOUND_ENABLED = "1" inside [env.production] vars only and decodes TOML unicode escapes', () => {
     const toml = readFileSync(fileURLToPath(new URL('../../../wrangler.toml', import.meta.url)), 'utf8');
+    const cleanSections = new Map();
+    for (const rawLine of toml.split(/\r?\n/)) {
+      const clean = stripTomlComment(rawLine).trim();
+      if (!clean) continue;
+      const hdr = clean.match(/^\[\[?([^\]]+?)\]\]?$/);
+      if (hdr) {
+        if (!cleanSections.has(hdr[1].trim())) cleanSections.set(hdr[1].trim(), []);
+      }
+    }
+    expect(cleanSections.has('env.production')).toBe(true);
     expect(isProductionOnlySmsToml(toml)).toBe(true);
     expect(findEnabledSmsSections('[vars]\nSMS_OUTBOUND_ENABLED = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toEqual(['vars', 'env.production']);
-    expect(findEnabledSmsSections('[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toEqual(['env.development']);
+    expect(findEnabledSmsSections('[env.development]\n"SMS_OUTBOUND_ENABLED" = "\\u0031"')).toEqual(['env.development']);
+    // Rejects top-level SMS_OUTBOUND_ENABLED = "1" placed directly under [env.production] outside vars
+    expect(isProductionOnlySmsToml('[env.production]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\nSMS_OUTBOUND_ENABLED = "1"')).toBe(false);
+    // Accepts [env.production.vars] table form as well as [env.production] vars = { ... }
+    expect(isProductionOnlySmsToml('[env.production.vars]\nSMS_OUTBOUND_ENABLED = "1"')).toBe(true);
     // Rejects non-string 1 or true in [env.production] (isSmsOutboundEnabled requires === "1")
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = true }')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = 1 }')).toBe(false);
-    // Rejects bare or quoted enablement in any non-production section
-    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\n"SMS_OUTBOUND_ENABLED" = "1"')).toBe(false);
+    // Rejects unicode-escaped "\u0031" / "\U00000031", quoted keys, and boolean/int in non-production sections
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\n"SMS_OUTBOUND_ENABLED" = "\\u0031"')).toBe(false);
+    expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { "\\u0053MS_OUTBOUND_ENABLED" = "\\U00000031" }')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { \'SMS_OUTBOUND_ENABLED\' = \'1\' }')).toBe(false);
     expect(isProductionOnlySmsToml('[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }\n[env.development]\nvars = { SMS_OUTBOUND_ENABLED = true }')).toBe(false);
     expect(isProductionOnlySmsToml('[vars]\n"SMS_OUTBOUND_ENABLED" = "1"\n[env.production]\nvars = { SMS_OUTBOUND_ENABLED = "1" }')).toBe(false);
@@ -792,5 +918,114 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect((await r2.json()).action).not.toBe('opted_in');
     expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u1' AND channel = 'text'`).get().status).toBe('revoked');
     expect(telnyxCalls(spy)).toHaveLength(0);
+  });
+
+  it('P1: advances post-meter quiet-hours clock by elapsed clockMs and re-checks escalation nighttime window on fresh consent_timezone', async () => {
+    // (a) Tick starts at 19:59:58Z before a 20:00-08:00 UTC quiet window; clockMs advances +5000ms during reserveSmsSegments -> 20:00:03Z -> deferred with ZERO Telnyx calls
+    db.sqlite.exec(`UPDATE contact_consent SET quiet_start = 20, quiet_end = 8, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text'`);
+    const preQuietNow = '2026-07-06T19:59:58.000Z';
+    seedCm(db, { id: 'ci_elapsed_quiet', start: '2026-07-06T19:59:00.000Z', sched: '2026-07-06T19:59:00.000Z' });
+
+    let fakeClockMs = Date.parse(preQuietNow);
+    const elapsedClockDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          fakeClockMs += 5000; // crosses 20:00:00Z into 20:00:03Z quiet hours!
+        }
+        return res;
+      },
+    };
+
+    const spyDue = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyDue);
+    const sDue = await runDueCheckins(
+      { DB: elapsedClockDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' },
+      { now: preQuietNow, clockMs: () => fakeClockMs },
+    );
+    expect(telnyxCalls(spyDue)).toHaveLength(0);
+    expect(sDue).toMatchObject({ sent: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT status, next_attempt_at FROM commitment_checkins WHERE id = 'ci_elapsed_quiet'`).get()).toEqual({
+      status: 'pending', next_attempt_at: '2026-07-07T08:00:00.000Z',
+    });
+
+    // (b) Escalation starts in daytime timezone (UTC 16:00) with quiet_start/quiet_end NULL;
+    // during reserveSmsSegments, contact_consent.timezone mutates to Asia/Tokyo (16:00Z = 01:00 JST, nighttime!) -> deferred with ZERO Telnyx calls
+    db.sqlite.exec(`DELETE FROM commitment_checkins;
+      UPDATE contact_consent SET quiet_start = NULL, quiet_end = NULL, timezone = 'UTC' WHERE user_id = 'u1' AND channel = 'text';
+      INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+        VALUES ('ci_esc_tz_race', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z');`);
+
+    const tzRaceDb = {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        Object.defineProperty(stmt, '_sql', { value: sql });
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args) => {
+          const bound = origBind(...args);
+          Object.defineProperty(bound, '_sql', { value: sql });
+          return bound;
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        const res = await db.batch(stmts);
+        if (stmts.some((st) => /sms_send_counters/i.test(String((st && st._sql) || '')))) {
+          db.sqlite.exec(`UPDATE contact_consent SET timezone = 'Asia/Tokyo' WHERE user_id = 'u1' AND channel = 'text'`);
+        }
+        return res;
+      },
+    };
+
+    const spyEsc = vi.fn(async () => ({ ok: true, status: 200 }));
+    vi.stubGlobal('fetch', spyEsc);
+    const sEsc = await runEscalations({ DB: tzRaceDb, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(telnyxCalls(spyEsc)).toHaveLength(0);
+    expect(sEsc).toMatchObject({ escalated: 0, deferred: 1 });
+    expect(db.sqlite.prepare(`SELECT escalated_at, escalation_retry_after FROM commitment_checkins WHERE id = 'ci_esc_tz_race'`).get()).toEqual({
+      escalated_at: null, escalation_retry_after: '2026-07-06T23:00:00.000Z',
+    });
+  });
+
+  it('P1: refuses SMS when contact_consent.phone is NULL or blank even if status is granted and users.phone is verified', async () => {
+    const keys = await realPushKeys();
+    db.sqlite.prepare(`INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth) VALUES ('ps1', 'u1', 'https://fcm.googleapis.com/fcm/send/sub1', ?, ?)`).run(keys.sub.p256dh, keys.sub.auth);
+    seedCm(db, { id: 'ci_null_consent_phone' });
+    db.sqlite.exec(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
+      VALUES ('ci_esc_null_phone', 'cm1', 'u1', '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`);
+
+    for (const badConsentPhone of [null, '   ']) {
+      db.sqlite.prepare(`UPDATE contact_consent SET status = 'granted', phone = ? WHERE user_id = 'u1' AND channel = 'text'`).run(badConsentPhone);
+      db.sqlite.exec(`UPDATE commitment_checkins SET status = 'pending', delivered_at = NULL, attempts = 0 WHERE id = 'ci_null_consent_phone';
+        UPDATE commitment_checkins SET escalated_at = NULL, escalation_sent_at = NULL WHERE id = 'ci_esc_null_phone';`);
+
+      expect(await evaluateContactGate({ DB: db }, { userId: 'u1', channel: 'text', nowISO: DAYTIME })).toEqual({
+        skip: 'no_consent', fallbackToPush: true,
+      });
+
+      const spy = vi.fn(async () => ({ ok: true, status: 201 }));
+      vi.stubGlobal('fetch', spy);
+      const envOn = { DB: db, ...TELNYX_BASE, ...keys.env, SMS_OUTBOUND_ENABLED: '1' };
+      const sDue = await runDueCheckins(envOn, { now: DAYTIME });
+      expect(telnyxCalls(spy)).toHaveLength(0);
+      expect(spy.mock.calls.filter(([u]) => String(u).includes('fcm.googleapis.com'))).toHaveLength(1);
+      expect(sDue.sent).toBe(1);
+
+      const sEsc = await runEscalations(envOn, { now: DAYTIME });
+      expect(telnyxCalls(spy)).toHaveLength(0);
+      expect(sEsc.escalated).toBe(0);
+      expect(sEsc.skipped).toBe(1);
+    }
   });
 });

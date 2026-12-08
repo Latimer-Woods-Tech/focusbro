@@ -357,7 +357,7 @@ export async function evaluateContactGate(env, { userId, channel, nowISO } = {})
   if (!hasVerifiedTextChannel(who)) return { skip: 'phone_unverified' };
   const verifiedPhone = String(who.phone).trim();
   const consentedPhone = row.phone && typeof row.phone === 'string' ? row.phone.trim() : '';
-  if (consentedPhone && consentedPhone !== verifiedPhone) {
+  if (!consentedPhone || consentedPhone !== verifiedPhone) {
     return { skip: 'no_consent', fallbackToPush: true };
   }
 
@@ -427,7 +427,7 @@ export async function sendSms(env, to, text, fromOverride, opts = {}) {
       const consentUserId = (opts && opts.userId) || (opts && opts.scopeKey && opts.scopeKey !== to ? opts.scopeKey : null);
       const stillConsented = consentUserId
         ? await env.DB.prepare(
-            `SELECT 1 AS ok FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' AND (phone IS NULL OR TRIM(phone) = ?) LIMIT 1`
+            `SELECT 1 AS ok FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' AND phone IS NOT NULL AND TRIM(phone) = ? LIMIT 1`
           ).bind(consentUserId, trimmedTo).first()
         : await env.DB.prepare(
             `SELECT 1 AS ok FROM contact_consent WHERE channel = 'text' AND status = 'granted' AND TRIM(phone) = ? LIMIT 1`

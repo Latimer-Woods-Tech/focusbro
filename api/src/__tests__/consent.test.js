@@ -148,12 +148,15 @@ describe('phone normalization', () => {
 
 // ── a tiny D1-shaped fake for the gate (returns an env with a DB) ──
 function gateDB(consentRow, user = { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00' }) {
+  const fullConsent = (consentRow && consentRow.status === 'granted' && !('phone' in consentRow))
+    ? { phone: user && user.phone, ...consentRow }
+    : consentRow;
   return {
     DB: {
       prepare(sql) {
         return {
           bind() { return this; },
-          async first() { return /FROM users/.test(sql) ? user : consentRow; }, // FBQ-12: verified number by default
+          async first() { return /FROM users/.test(sql) ? user : fullConsent; }, // FBQ-12: verified number by default
         };
       },
     },
