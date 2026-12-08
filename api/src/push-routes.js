@@ -15,7 +15,7 @@ import { isAllowedPushEndpoint } from './webpush.js';
 
 /** Max ACTIVE browser subscriptions per user; a newer one retires the oldest (FBQ-08 R2). */
 export const MAX_ACTIVE_SUBSCRIPTIONS = 5;
-/** Max registered mobile FCM tokens retained per user. */
+/** Max registered mobile FCM tokens retained per user (3 devices). */
 export const MAX_MOBILE_DEVICES_PER_USER = 3;
 export const MIN_DEVICE_TOKEN_LEN = 20;
 export const MAX_DEVICE_TOKEN_LEN = 4096;

@@ -386,12 +386,19 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     const App = { addListener: on('App') };
     const calls = [];
     let stallDeletePush = false;
+    let deletePushStatus = 200;
+    let commitmentsStatus = 200;
     const fetch = vi.fn((input, init = {}) => {
       const url = typeof input === 'string' ? input : input.url;
       const method = (init && init.method) || 'GET';
       calls.push({ url, method, body: init && init.body ? JSON.parse(init.body) : null });
-      if (stallDeletePush && method === 'DELETE' && url === '/api/push/device') {
-        return new Promise(() => { /* never resolves */ });
+      if (method === 'DELETE' && url === '/api/push/device') {
+        if (stallDeletePush) return new Promise(() => { /* never resolves */ });
+        if (deletePushStatus === 0) return Promise.reject(new Error('offline'));
+        return Promise.resolve({ ok: deletePushStatus >= 200 && deletePushStatus < 300, status: deletePushStatus, json: () => Promise.resolve({}) });
+      }
+      if (url === '/api/commitments') {
+        return Promise.resolve({ ok: commitmentsStatus >= 200 && commitmentsStatus < 300, status: commitmentsStatus, json: () => Promise.resolve({ commitments: [] }) });
       }
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ commitments: [] }) });
     });
@@ -419,6 +426,8 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       calls,
       listeners,
       setStallDeletePush(v) { stallDeletePush = v; },
+      setDeletePushStatus(s) { deletePushStatus = s; },
+      setCommitmentsStatus(s) { commitmentsStatus = s; },
     };
   }
 
@@ -526,9 +535,54 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     const start = Date.now();
     await b.win.FocusBroNative.clear();
     const logoutRes = await b.win.fetch('/auth/logout', { method: 'POST' });
+    const logoutAllRes = await b.win.fetch('/auth/logout-all', { method: 'POST' });
     expect(Date.now() - start).toBeLessThan(150);
     expect(logoutRes.ok).toBe(true);
+    expect(logoutAllRes.ok).toBe(true);
     expect(b.calls.some((c) => c.method === 'POST' && c.url === '/auth/logout')).toBe(true);
+    expect(b.calls.some((c) => c.method === 'POST' && c.url === '/auth/logout-all')).toBe(true);
+  });
+
+  it('P1: retains lastRegisteredToken when DELETE /api/push/device fails (500/offline) and retries on next resume/sync() even when /api/commitments returns 500', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tok = 'fcm_retry_revoke_android_token_1234567890';
+    b.listeners['PN:registration']({ value: tok });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'android', token: tok },
+    });
+
+    // OS permission flips to denied while both /api/commitments (500) and DELETE /api/push/device (500) fail on first sync()/resume
+    b.calls.length = 0;
+    b.PN.setReceive('denied');
+    b.setCommitmentsStatus(500);
+    b.setDeletePushStatus(500);
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const firstDeletes = b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(firstDeletes).toHaveLength(1);
+    expect(firstDeletes[0].body).toEqual({ token: tok });
+
+    // Second resume while /api/commitments STILL returns 500, but DELETE /api/push/device now succeeds (200) -> MUST retry and succeed!
+    b.calls.length = 0;
+    b.setDeletePushStatus(200);
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const secondDeletes = b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(secondDeletes).toHaveLength(1);
+    expect(secondDeletes[0].body).toEqual({ token: tok });
+
+    // Third resume after 200 success -> token cleared, zero further DELETE retries
+    b.calls.length = 0;
+    await b.win.FocusBroNative.sync();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
   });
 
   it('refuses POST /api/push/device on delayed registration or focusbro:push-token when checkPermissions is denied or PushNotifications is missing', async () => {

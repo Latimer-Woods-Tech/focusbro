@@ -653,9 +653,10 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens').get().n).toBe(0);
   });
 
-  it('P2: /auth/logout, /auth/logout-all, and /api/account/delete directly purge mobile_push_tokens and fail closed (500) on D1 delete errors', async () => {
-    const env = makeEnv();
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('P1 + P2: /auth/logout, /auth/logout-all, and /api/account/delete purge mobile_push_tokens and still clear session cookies (200) + block FCM if post-revocation token DELETE throws', async () => {
+    const { jsonString: fcmJson } = await makeRsaServiceAccount('focusbro-logout-cookie-safe');
+    const env = makeEnv({ FCM_SERVICE_ACCOUNT_JSON: fcmJson });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     // Multi-session user A + unrelated user B
     const userA1 = await registerEmailUser(env, 'multi@example.com');
@@ -679,25 +680,54 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userA1.userId).n
     ).toBe(2);
 
-    // If D1 fails while purging mobile_push_tokens, /auth/logout and /auth/logout-all fail closed with 500
+    // If D1 fails while purging mobile_push_tokens AFTER session revocation commits, /auth/logout and /auth/logout-all
+    // MUST still return 200 with Set-Cookie Max-Age=0, log a scrubbed error, and send zero FCM pushes!
     env.DB.sqlite.exec(
       "CREATE TRIGGER block_mpt_del BEFORE DELETE ON mobile_push_tokens BEGIN SELECT RAISE(ABORT, 'mpt_locked'); END;"
     );
+    errSpy.mockClear();
     const blockedLogout = await worker.fetch(
       makeReq('POST', '/auth/logout', { cookie: userA2.cookie, body: {} }),
       env,
       CTX
     );
-    expect(blockedLogout.status).toBe(500);
+    expect(blockedLogout.status).toBe(200);
+    expect(blockedLogout.headers.get('Set-Cookie')).toMatch(/__Host-focusbro_session=;.*Max-Age=0/);
+    expect(errSpy).toHaveBeenCalledWith('[push] logout token purge failed:', 'Error');
 
-    // Re-login a fresh session for userA so we can also prove /auth/logout-all fails closed with 500 when trigger is active
     const userA3 = await loginEmailUser(env, 'multi@example.com');
+    errSpy.mockClear();
     const blockedLogoutAll = await worker.fetch(
       makeReq('POST', '/auth/logout-all', { cookie: userA3.cookie, body: {} }),
       env,
       CTX
     );
-    expect(blockedLogoutAll.status).toBe(500);
+    expect(blockedLogoutAll.status).toBe(200);
+    expect(blockedLogoutAll.headers.get('Set-Cookie')).toMatch(/__Host-focusbro_session=;.*Max-Age=0/);
+    expect(errSpy).toHaveBeenCalledWith('[push] logout token purge failed:', 'Error');
+
+    // Even before trigger is dropped (2 orphaned rows still in mobile_push_tokens), revoked sessions block 100% of FCM delivery!
+    const nowBlocked = '2026-12-08T18:30:00.000Z';
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitments (id, user_id, title, start_at, status)
+         VALUES ('c-lo-blk', ?, 'breathe', '2026-12-08T18:20:00.000Z', 'active')`
+      )
+      .run(userA1.userId);
+    env.DB.sqlite
+      .prepare(
+        `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES ('ck-lo-blk', 'c-lo-blk', ?, '2026-12-08T18:25:00.000Z', 'push', 'pending')`
+      )
+      .run(userA1.userId);
+    const noFcmSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      throw new Error('Revoked session must send zero FCM pushes even when token delete failed');
+    });
+    const blockedCron = await runDueCheckins(env, { now: nowBlocked });
+    expect(blockedCron.skipped).toBe(1);
+    expect(noFcmSpy).not.toHaveBeenCalled();
+    noFcmSpy.mockRestore();
+
     env.DB.sqlite.exec('DROP TRIGGER block_mpt_del;');
 
     // Now with working D1, /auth/logout-all directly deletes ALL mobile_push_tokens rows for userA, leaving userB intact
