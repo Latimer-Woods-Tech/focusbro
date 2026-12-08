@@ -1394,9 +1394,10 @@ export function isDistressSignalingWord(title) {
     if (!norm) continue;
     norm = norm.replace(DISTRESS_STUDY_OBJECT_EXCLUSION, (match, offset, str) => {
       const before = str.slice(0, offset);
-      const after = str.slice(offset + match.length);
-      if (/\bmy\s*$/.test(before)) return match;
-      if (/^\s*(?:i\s+(?:have|had|feel|felt|am|get|experience)|myself|about\s+me|for\s+me|is\s+about\s+me)\b/.test(after)) {
+      const after = str.slice(offset + match.length)
+        .replace(/^\s*(?:for|in)\s+my\s+(?:class|classes|course|courses|exam|exams|test|tests|homework|assignment|assignments|degree|school|patients?|clients?|students?)\b/, ' ');
+      if (/\b(?:my\s*$|my\s+(?:diary|journal|notes?|life)\b|myself\b|about\s+me\b)/.test(before)) return match;
+      if (/\b(?:i|i'?m|i'?ve|i'?d|i'?ll|me|my|myself)\b/.test(after)) {
         return match;
       }
       return ' ';

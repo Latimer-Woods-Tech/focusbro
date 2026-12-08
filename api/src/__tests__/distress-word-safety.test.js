@@ -155,6 +155,9 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       "I don't want to live in this world anymore",
       "I don't want to live with this pain",
       'report on suicidal thoughts to my therapist',
+      'write an essay about suicidal thoughts that I have',
+      'read an article on self-harm because I am struggling',
+      'my diary is a book about suicidal thoughts',
     ];
     for (const phrase of distressInputs) {
       expect(isDistressSignalingWord(phrase), `expected true for: ${phrase}`).toBe(true);
@@ -187,6 +190,7 @@ describe('isDistressSignalingWord — high-precision acute hopelessness / self-h
       'read about self-harm recovery',
       'read an article about self-harm',
       'I need to read an article about self-harm',
+      'I need to read an article about self-harm for my class',
       'I have to write a paper on suicide prevention for class',
       'research why people want to die',
       'call my friend who is thinking about suicide',
