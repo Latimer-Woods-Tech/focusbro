@@ -4840,7 +4840,7 @@ function parseMixParam(soundList) {
 // The link for what is playing right now. A preset shares as the preset (its
 // levels are the app's); anything else shares as the layers with their levels,
 // omitting a level of 1. Always the branded origin — a link that opens on
-// someone else's phone must never carry a workers.dev host.
+// someone else's phone must never carry a preview or staging host.
 const SHARE_ORIGIN = 'https://focusbro.net';
 function shareMixUrl() {
   const names = Object.keys(activeSounds);

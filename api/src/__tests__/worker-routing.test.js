@@ -72,7 +72,10 @@ describe('Worker routing', () => {
     }
     for (const path of reported) {
       const r = await call('GET', path);
-      expect(r.headers.get('Content-Security-Policy'), path).toBeNull();
+      const enforcedCsp = r.headers.get('Content-Security-Policy');
+      expect(enforcedCsp, path).toContain("default-src 'self'");
+      expect(enforcedCsp, path).toContain("frame-ancestors 'none'");
+      expect(enforcedCsp, path).toContain("object-src 'none'");
       expect(r.headers.get('Content-Security-Policy-Report-Only'), path).toContain("default-src 'self'");
     }
     // the mode is decided by the normalised path alone; a path that merely
@@ -81,6 +84,14 @@ describe('Worker routing', () => {
     expect(cspModeFor('https://focusbro.net/guidesx')).toBe('report-only');
     expect(cspModeFor('https://focusbro.net/guides/../me/')).toBe('report-only');
     expect(cspModeFor('not a url')).toBe('report-only');
+  });
+
+  it('never leaks a workers.dev host reference in the rendered app shell HTML (NO-WORKERS-DEV1)', async () => {
+    const r = await call('GET', '/');
+    expect(r.status).toBe(200);
+    expect(r.headers.get('Content-Security-Policy')).toContain("default-src 'self'");
+    const html = await r.text();
+    expect(html.toLowerCase()).not.toContain('workers.dev');
   });
 
   it('uses an AA-contrast action color on the accountability CTA, in both themes', async () => {
