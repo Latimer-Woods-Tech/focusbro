@@ -121,6 +121,25 @@ const CONTENT_SECURITY_POLICY = [
   "form-action 'self'",
 ].join('; ');
 
+// Enforced baseline CSP for the legacy app shell (/) and signed-in surfaces
+// until Stage 3 extracts inline scripts. Allows the app shell's inline scripts
+// and Google Fonts while still enforcing framing, object, base-uri, form-action,
+// and host restrictions. The strict CONTENT_SECURITY_POLICY above is sent
+// alongside it as Report-Only so Stage 3 regressions remain visible.
+const APP_SHELL_CSP = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  `script-src 'self' 'unsafe-inline' ${ANALYTICS_SCRIPT_HOSTS}`,
+  "frame-src 'none'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "img-src 'self' data:",
+  "font-src 'self' https://fonts.gstatic.com",
+  `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS}`,
+  "form-action 'self'",
+].join('; ');
+
 // Where the policy is ENFORCED versus only reported. The guides layer and the
 // Index run no inline script — every script there is first-party under
 // /guides/*.js — so on those surfaces a violation is a bug, and the browser
@@ -148,7 +167,12 @@ export function withSecurityHeaders(response, request, env = null) {
   headers.delete('Content-Security-Policy');
   headers.delete('Content-Security-Policy-Report-Only');
   const mode = cspModeFor(request && request.url);
-  headers.set(mode === 'enforce' ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only', CONTENT_SECURITY_POLICY);
+  if (mode === 'enforce') {
+    headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  } else {
+    headers.set('Content-Security-Policy', APP_SHELL_CSP);
+    headers.set('Content-Security-Policy-Report-Only', CONTENT_SECURITY_POLICY);
+  }
   return new Response(corsWrapped.body, {
     status: corsWrapped.status,
     statusText: corsWrapped.statusText,
