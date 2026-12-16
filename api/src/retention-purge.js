@@ -44,7 +44,7 @@ const changes = (r) => (r && r.meta && Number.isFinite(r.meta.changes) ? r.meta.
  * @returns {Promise<{sessions:number, tokens:number, analytics:number, calls:number}>}
  */
 export async function runRetentionPurge(env, { batch = PURGE_BATCH } = {}) {
-  const out = { sessions: 0, tokens: 0, analytics: 0, calls: 0 };
+  const out = { sessions: 0, tokens: 0, mobile_push_tokens: 0, analytics: 0, calls: 0 };
   const del = async (sql, ...binds) => {
     out.calls++;
     return changes(await env.DB.prepare(sql).bind(...binds).run());
@@ -57,6 +57,26 @@ export async function runRetentionPurge(env, { batch = PURGE_BATCH } = {}) {
     `DELETE FROM auth_action_tokens WHERE id IN (
        SELECT id FROM auth_action_tokens WHERE expires_at < datetime('now', ?1) LIMIT ?2)`,
     TOKEN_GRACE, batch);
+  try {
+    out.mobile_push_tokens = await del(
+      `DELETE FROM mobile_push_tokens WHERE id IN (
+         SELECT m.id FROM mobile_push_tokens m
+          WHERE m.session_id IS NULL
+             OR NOT EXISTS (
+                  SELECT 1 FROM sessions s
+                   WHERE s.user_id = m.user_id
+                     AND s.id = m.session_id
+                     AND s.is_active = 1
+                     AND s.revoked_at IS NULL
+                     AND (s.expires_at IS NULL OR s.expires_at >= datetime('now', ?1))
+                )
+          LIMIT ?2)`,
+      SESSION_GRACE, batch);
+  } catch (err) {
+    if (!String((err && err.message) || '').includes('no such table: mobile_push_tokens')) {
+      throw err;
+    }
+  }
   const days = analyticsRetentionDays(env);
   if (days !== null) {
     out.analytics = await del(
