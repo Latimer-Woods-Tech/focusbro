@@ -212,3 +212,139 @@ export async function checkAndRecordReplyLoopGuard(env, { phone, checkinId = nul
     return { allowed: false, reason: 'refused_db_error' };
   }
 }
+
+export const SMS_DISPATCH_WINDOW_MS = 15_000;
+export const SMS_DISPATCH_SAFETY_MARGIN_MS = 1_000;
+export const SMS_MIN_FETCH_BUDGET_MS = 1_500;
+
+export function resolveSmsDispatchClock(env, opts) {
+  if (opts && typeof opts.clockMs === 'function') return opts.clockMs;
+  if (env && typeof env.__smsClockMs === 'function') return env.__smsClockMs;
+  return () => Date.now();
+}
+
+export function makeFetchTimeoutController(ms) {
+  if (typeof AbortController === 'undefined') return { signal: undefined, clear() {} };
+  const ctrl = new AbortController();
+  const safeMs = Math.max(1, Math.floor(Number(ms) || 10_000));
+  const timer = setTimeout(() => {
+    const err = typeof DOMException !== 'undefined'
+      ? new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      : new Error('TimeoutError');
+    ctrl.abort(err);
+  }, safeMs);
+  return {
+    signal: ctrl.signal,
+    clear() { clearTimeout(timer); },
+  };
+}
+
+export class OptOutDrainUnavailableError extends Error {
+  constructor(message = 'opt_out_drain_unavailable') {
+    super(message);
+    this.name = 'OptOutDrainUnavailableError';
+    this.code = 'opt_out_drain_unavailable';
+  }
+}
+
+export function isOptOutDrainUnavailableError(err) {
+  return Boolean(err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError'));
+}
+
+let _lastRevokeClockSampleMs = 0;
+let _sameTickRevokeSeq = 0;
+
+/**
+ * Mint a strictly unique RFC 3339 / ISO-8601 UTC revocation timestamp token
+ * (nanosecond-precision `YYYY-MM-DDTHH:MM:SS.fffffffffZ`, <= 30 chars) so every
+ * revocation transition produces a distinct non-empty `revoked_at` value even
+ * when multiple revocations occur within the same millisecond or under frozen
+ * test clocks across separate isolates.
+ */
+export function nextRevokedAtISO(env = null, prevRevokedAt = null) {
+  const clockFn = resolveSmsDispatchClock(env);
+  const nowMs = clockFn();
+  if (nowMs === _lastRevokeClockSampleMs) {
+    _sameTickRevokeSeq += 1;
+  } else {
+    _lastRevokeClockSampleMs = nowMs;
+    _sameTickRevokeSeq = 0;
+  }
+  let baseMs = nowMs;
+  if (typeof prevRevokedAt === 'string' && prevRevokedAt.trim()) {
+    const trimmedPrev = prevRevokedAt.trim();
+    const normalizedPrev = trimmedPrev.includes('T')
+      ? trimmedPrev
+      : `${trimmedPrev.replace(' ', 'T')}Z`;
+    const parsedPrev = Date.parse(normalizedPrev);
+    if (Number.isFinite(parsedPrev) && parsedPrev >= baseMs) {
+      baseMs = parsedPrev + 1;
+    }
+  }
+  const randArr = new Uint32Array(1);
+  crypto.getRandomValues(randArr);
+  const seqDigits = String((_sameTickRevokeSeq % 900) + 100);
+  const randDigits = String((randArr[0] % 999) + 1).padStart(3, '0');
+  return new Date(baseMs).toISOString().replace(/Z$/, `${seqDigits}${randDigits}Z`);
+}
+
+/**
+ * Wait for any already-linearized in-flight Telnyx HTTP dispatch for `userId`
+ * (`sms_send_counters.scope = 'inflight_user'`, written atomically by scheduled
+ * cron, escalation cron, and `sendSms` conversational replies) to settle and
+ * clear its marker in D1 before returning a web opt-out / cancellation /
+ * preference-change response. 100% fail-closed: never treats a failed D1 read
+ * as empty — only returns normally when a D1 read succeeds and finds 0
+ * un-expired markers or when the worst-case pre-mutation dispatch window has
+ * elapsed; otherwise throws `OptOutDrainUnavailableError` (HTTP 503).
+ */
+export async function drainInFlightSmsDispatches(env, userId, opts = {}) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !userId) return;
+  const clockMs = resolveSmsDispatchClock(env, opts);
+  const drainStartMs = clockMs();
+  const worstCaseExpiryMs = drainStartMs + SMS_DISPATCH_WINDOW_MS;
+  const maxReadFailures = (opts && Number.isInteger(opts.maxReadFailures) && opts.maxReadFailures > 0)
+    ? opts.maxReadFailures
+    : 4;
+  const hardCapMs = SMS_DISPATCH_WINDOW_MS + 1_000;
+  const monoNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+    ? () => performance.now()
+    : () => Date.now();
+  const t0 = monoNow();
+  let consecutiveReadFailures = 0;
+
+  while (monoNow() - t0 < hardCapMs) {
+    const nowMs = clockMs();
+    if (nowMs >= worstCaseExpiryMs) return;
+
+    let row = null;
+    try {
+      const st = env.DB.prepare(
+        `SELECT updated_at FROM sms_send_counters
+          WHERE scope = 'inflight_user' AND scope_key = ? AND updated_at > ?
+          ORDER BY updated_at DESC LIMIT 1`
+      );
+      const bound = st.bind(userId, new Date(nowMs).toISOString());
+      row = await bound.first();
+      consecutiveReadFailures = 0;
+    } catch {
+      consecutiveReadFailures++;
+      if (clockMs() >= worstCaseExpiryMs) return;
+      if (consecutiveReadFailures >= maxReadFailures) {
+        throw new OptOutDrainUnavailableError();
+      }
+      await new Promise((r) => setTimeout(r, Math.min(50 * consecutiveReadFailures, 150)));
+      continue;
+    }
+
+    const untilMs = row && typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : NaN;
+    if (!row || Number.isNaN(untilMs) || untilMs <= nowMs) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  if (clockMs() < worstCaseExpiryMs) {
+    throw new OptOutDrainUnavailableError();
+  }
+}

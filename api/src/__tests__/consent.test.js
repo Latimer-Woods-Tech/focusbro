@@ -120,9 +120,12 @@ describe('one-word keywords (CTIA)', () => {
     expect(isHelpKeyword('INFO')).toBe(true);
     expect(isHelpKeyword('helpme')).toBe(false);
   });
-  it('honors START / HELP wrapped in punctuation too', () => {
-    for (const w of ['START!', 'yes.', 'UNSTOP.', 'opt-in!']) {
+  it('honors START / HELP wrapped in punctuation too (never bare conversational YES)', () => {
+    for (const w of ['START!', 'OPTIN', 'UNSTOP.', 'opt-in!']) {
       expect(isStartKeyword(w), w).toBe(true);
+    }
+    for (const w of ['yes', 'YES', 'yes.', 'YES!']) {
+      expect(isStartKeyword(w), `conversational ${w} must never trigger opt-in`).toBe(false);
     }
     for (const w of ['HELP!', 'info.', 'help?']) {
       expect(isHelpKeyword(w), w).toBe(true);
@@ -148,12 +151,15 @@ describe('phone normalization', () => {
 
 // ── a tiny D1-shaped fake for the gate (returns an env with a DB) ──
 function gateDB(consentRow, user = { phone: '+15557654321', phone_verified_at: '2026-10-05 00:00:00' }) {
+  const fullConsent = (consentRow && consentRow.status === 'granted' && !('phone' in consentRow))
+    ? { phone: user && user.phone, ...consentRow }
+    : consentRow;
   return {
     DB: {
       prepare(sql) {
         return {
           bind() { return this; },
-          async first() { return /FROM users/.test(sql) ? user : consentRow; }, // FBQ-12: verified number by default
+          async first() { return /FROM users/.test(sql) ? user : fullConsent; }, // FBQ-12: verified number by default
         };
       },
     },
@@ -175,13 +181,13 @@ describe('evaluateContactGate (delivery gate)', () => {
   });
   it('allows granted text outside quiet hours', async () => {
     const g = await evaluateContactGate(
-      gateDB({ status: 'granted', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
+      gateDB({ status: 'granted', consent_version: 'v1', consent_text: 'ok', granted_at: '2026-07-01T00:00:00Z', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
       { userId: 'u', channel: 'text', nowISO: '2026-07-06T14:00:00Z' });
     expect(g).toEqual({ allow: true });
   });
   it('defers granted text inside quiet hours', async () => {
     const g = await evaluateContactGate(
-      gateDB({ status: 'granted', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
+      gateDB({ status: 'granted', consent_version: 'v1', consent_text: 'ok', granted_at: '2026-07-01T00:00:00Z', quiet_start: 22, quiet_end: 8, timezone: 'UTC' }),
       { userId: 'u', channel: 'text', nowISO: '2026-07-06T02:00:00Z' });
     // `until` is the instant the window ends (FBQ-06): 08:00 UTC.
     expect(g).toEqual({ defer: 'quiet_hours', until: '2026-07-06T08:00:00.000Z' });

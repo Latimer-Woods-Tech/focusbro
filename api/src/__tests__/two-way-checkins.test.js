@@ -550,7 +550,7 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
         bind(...a) { params = a; return stmt; },
         async first() {
           // FBQ-12: the verified holder's text consent is granted in these fixtures.
-          if (/FROM contact_consent WHERE user_id = \? AND channel = 'text' AND status = 'granted'/.test(sql)) return { ok: 1 };
+          if (/FROM contact_consent(?:\s+c\s+INNER JOIN users u ON u\.id = c\.user_id)? WHERE (?:c\.)?user_id = \? AND (?:c\.)?channel = 'text' AND (?:c\.)?status = 'granted'/.test(sql)) return { ok: 1 };
           if (/FROM users WHERE phone/.test(sql)) {
             if (failUserLookup) throw new Error('transient D1 failure');
             return user;
@@ -566,7 +566,7 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
           if (/INSERT INTO webhook_inbox/.test(sql)) {
             return { success: true, meta: { changes: duplicate ? 0 : 1 } };
           }
-          if (/event_id = \? AND status = 'failed'/.test(sql)) {
+          if (/event_id = \?\s+AND \(status = 'failed'/.test(sql)) {
             return { success: true, meta: { changes: retryFailed ? 1 : 0 } };
           }
           // START re-grant only "changes" a row when the user was opted out.
@@ -1820,7 +1820,7 @@ function makeWindowDB({ open, user = { id: 'u1' } } = {}) {
         bind(...a) { params = a; return stmt; },
         async first() {
           // FBQ-12: the verified holder's text consent is granted in these fixtures.
-          if (/FROM contact_consent WHERE user_id = \? AND channel = 'text' AND status = 'granted'/.test(sql)) return { ok: 1 };
+          if (/FROM contact_consent(?:\s+c\s+INNER JOIN users u ON u\.id = c\.user_id)? WHERE (?:c\.)?user_id = \? AND (?:c\.)?channel = 'text' AND (?:c\.)?status = 'granted'/.test(sql)) return { ok: 1 };
           if (/FROM users WHERE phone/.test(sql)) return user;
           if (/FROM commitment_checkins c\s+JOIN commitments m/.test(sql)) {
             // Simulate the real WHERE: a delivered-pending row is only visible
@@ -1838,7 +1838,7 @@ function makeWindowDB({ open, user = { id: 'u1' } } = {}) {
         async run() {
           runs.push({ sql, params });
           if (/INSERT INTO webhook_inbox/.test(sql)) return { success: true, meta: { changes: 1 } };
-          if (/event_id = \? AND status = 'failed'/.test(sql)) return { success: true, meta: { changes: 0 } };
+          if (/event_id = \?\s+AND \(status = 'failed'/.test(sql)) return { success: true, meta: { changes: 0 } };
           if (/UPDATE contact_consent[\s\S]*status = 'revoked'/.test(sql)) return { success: true, meta: { changes: 0 } };
           return { success: true, meta: { changes: 1 } };
         },
@@ -1909,7 +1909,7 @@ describe('a reply inside a "help me start" / snooze wait window is honored (R-28
           bind() { return stmt; },
           async first() {
             // FBQ-12: the verified holder's text consent is granted in these fixtures.
-            if (/FROM contact_consent WHERE user_id = \? AND channel = 'text' AND status = 'granted'/.test(sql)) return { ok: 1 };
+            if (/FROM contact_consent(?:\s+c\s+INNER JOIN users u ON u\.id = c\.user_id)? WHERE (?:c\.)?user_id = \? AND (?:c\.)?channel = 'text' AND (?:c\.)?status = 'granted'/.test(sql)) return { ok: 1 };
             if (/FROM users WHERE phone/.test(sql)) return { id: 'u1' };
             return null;
           },
@@ -1955,7 +1955,7 @@ function makeGuardFaithfulDB(open) {
         bind(...a) { params = a; return stmt; },
         async first() {
           // FBQ-12: the verified holder's text consent is granted in these fixtures.
-          if (/FROM contact_consent WHERE user_id = \? AND channel = 'text' AND status = 'granted'/.test(sql)) return { ok: 1 };
+          if (/FROM contact_consent(?:\s+c\s+INNER JOIN users u ON u\.id = c\.user_id)? WHERE (?:c\.)?user_id = \? AND (?:c\.)?channel = 'text' AND (?:c\.)?status = 'granted'/.test(sql)) return { ok: 1 };
           if (/FROM users WHERE phone/.test(sql)) return { id: 'u1' };
           if (/FROM commitment_checkins c\s+JOIN commitments m/.test(sql)) {
             const guarded = /m\.status\s*=\s*'active'/.test(sql);
