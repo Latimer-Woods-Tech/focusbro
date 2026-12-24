@@ -114,9 +114,9 @@ const CONTENT_SECURITY_POLICY = [
   // injection class this policy exists to stop; script-src stays strict, with
   // no 'unsafe-inline' and no 'unsafe-eval', which is what makes enforcing
   // worth anything.
-  "style-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "img-src 'self' data:",
-  "font-src 'self'",
+  "font-src 'self' https://fonts.gstatic.com",
   `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS}`,
   "form-action 'self'",
 ].join('; ');
@@ -136,6 +136,8 @@ const APP_SHELL_CSP = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "img-src 'self' data:",
   "font-src 'self' https://fonts.gstatic.com",
+  "media-src 'self' data: blob:",
+  "worker-src 'self'",
   `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS}`,
   "form-action 'self'",
 ].join('; ');

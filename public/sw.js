@@ -13,7 +13,7 @@ const STATIC_ASSETS = ['/', '/index.html', '/manifest.json'];
 const CACHE_FIRST = /^\/(audio\/|icon-192\.(png|svg)$|icon-512\.png$|mark\.svg$|og\.png$)/;
 // Never stored, never answered from cache: account data, sessions, token links,
 // health, the worker itself. /api/ and /sync/ answer a JSON 503 when offline.
-const NEVER_CACHE = /^\/(api\/|sync\/|auth\/|health$|sw\.js$|reset-password|verify-email)/;
+const NEVER_CACHE = /^\/(api\/|sync\/|auth\/|pro(?:\/|$)|coach(?:\/|$)|account\/|notifications\/|vapid\/|health$|sw\.js$|reset-password|verify-email)/;
 const OFFLINE_JSON = /^\/(api|sync)\//;
 // /me/ is served no-store and shows a signed-in list, so it is never cached:
 // offline, a navigation there gets this page, not a copy of someone's list.
@@ -27,7 +27,14 @@ const OFFLINE_ME = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(STATIC_ASSETS)
+      .then(cache => Promise.all(STATIC_ASSETS.map(path => {
+        // Absolute URL: a relative path is not a valid Request URL outside a real worker scope.
+        const asset = new URL(path, self.location.origin).href;
+        return fetch(new Request(asset, { cache: 'no-cache' })).then(res => {
+          if (!res.ok) throw new Error(path + ' ' + res.status);
+          return cache.put(asset, res);
+        });
+      }))
         .catch(err => {
           // ✅ LOGGING: SW cache failures (e.g., assets unavailable during install)
           console.warn('[SW] Cache install failed:', err.message, '— Will retry on next update');
@@ -175,8 +182,9 @@ self.addEventListener('fetch', (event) => {
     );
   }
 
+  const isHtml = request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html';
   event.respondWith(
-    fetch(request)
+    (isHtml ? fetch(request, { cache: 'no-cache' }) : fetch(request))
       .then(response => {
         keep(request, response);
         return response;
