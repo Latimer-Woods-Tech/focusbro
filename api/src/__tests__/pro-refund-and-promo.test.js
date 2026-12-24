@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import worker from '../index.js';
 import { DatabaseSync, makeMigratedD1, makeKV } from './helpers/real-d1.js';
+import { consentLanguage } from '../consent.js';
 
 const suite = DatabaseSync ? describe : describe.skip;
 const ORIGIN = 'https://focusbro.net';
@@ -193,16 +194,32 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
-  it('#443: proFeatureList()[0] has exact truthful carrier-approval title & desc, and active/note copy aligns cleanly', () => {
+  it('FOCUSBRO-SMS-LIVE1 (#443): proFeatureList()[0] and active/note copy reflect live 10DLC Pro SMS with exact caps and opt-in disclosure', () => {
     const first = proFeatureList()[0];
-    expect(first.title).toBe('Check-ins by text (not available yet)');
+    expect(first.title).toBe('Check-ins by text');
     expect(first.desc).toBe(
-      'We\u2019re waiting on carrier approval and don\u2019t have a date yet. When it\u2019s live, Pro will include your scheduled check-ins by text, plus one follow-up if you don\u2019t reply to one. Texts start only after you turn them on, with a limit of 5 a day and 60 in any 30 days.'
+      'Your scheduled check-ins arrive by text at the times you choose. If you don\u2019t reply to a push check-in, one follow-up text can follow. Texts start only after you verify your number and turn them on, with a limit of 5 a day and 60 in any 30 days.'
     );
-    expect(proActiveCopy()).toMatch(/carrier approval/i);
-    expect(proCeilingNoteCopy()).toMatch(/carrier approval/i);
-    expect(proChannelNoteCopy()).toMatch(/carrier approval/i);
-    for (const s of proCopySurface()) expect(scanDesignLaw(s), s).toEqual([]);
+    expect(proActiveCopy()).toBe(
+      'You\u2019re Pro. Your full weekly report and saved mixes are ready now, and text check-ins (with one follow-up text if you don\u2019t reply to a push check-in) are ready whenever you verify your number and turn them on.'
+    );
+    expect(consentLanguage('text')).toContain('follow-up text if a push check-in goes unanswered');
+    expect(proCeilingNoteCopy()).toBe(
+      'Text follow-ups are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'
+    );
+    expect(proChannelNoteCopy()).toBe(
+      'Text check-ins are part of Pro once your phone number is verified and text check-ins are turned on, up to 5 texts a day and 60 in any 30 days.'
+    );
+    for (const s of [first.desc, proCeilingNoteCopy(), proChannelNoteCopy()]) {
+      expect(s).toMatch(/5 (?:texts )?a day/);
+      expect(s).toMatch(/60 in any 30 days/);
+      expect(s).toMatch(/verif(?:y|ied)/i);
+      expect(s).toMatch(/turn(?:ed)? (?:them |text check-ins )?on/i);
+    }
+    for (const s of proCopySurface()) {
+      expect(s).not.toMatch(/not available yet|waiting on carrier approval|until texts go live/i);
+      expect(scanDesignLaw(s), s).toEqual([]);
+    }
   });
 
   it('#466: cron refund recheck examines at most 2 due rows per tick, revokes full refunds without a /pro/ visit, and stops text follow-ups', async () => {
@@ -214,7 +231,7 @@ suite('TB-1a (#443, #466, #467) — truthful /pro/ SMS copy, cron refund recheck
       Object.assign(stripe.state.sessions[`cs_test_${i}`], { status: 'complete', payment_status: 'paid' });
       expect((await status(env, g.cookie)).pro).toBe(true);
       env.DB.sqlite.prepare("UPDATE users SET phone = ?, phone_verified_at = datetime('now') WHERE id = ?").run(`+1555765000${i}`, g.userId);
-      env.DB.sqlite.prepare("INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z')").run('cc' + i, g.userId, `+1555765000${i}`);
+      env.DB.sqlite.prepare("INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, timezone, granted_at, consent_text) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', ?, 'UTC', '2026-07-01T00:00:00Z', 'ok to text')").run('cc' + i, g.userId, `+1555765000${i}`);
       env.DB.sqlite.prepare("INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'start taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')").run('cm' + i, g.userId);
       env.DB.sqlite.prepare("INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')").run('ci' + i, 'cm' + i, g.userId);
       env.DB.sqlite.prepare('UPDATE pro_purchases SET refund_checked_at = ? WHERE user_id = ?').run('2026-07-04T00:00:00.000Z', g.userId);

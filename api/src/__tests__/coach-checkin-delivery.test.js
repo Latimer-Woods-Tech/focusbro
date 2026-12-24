@@ -74,9 +74,10 @@ function makeDB({ links = [], operators = [], configs = [], phone = '+1555765432
           return { results: [] };
         },
         async first() {
+          if (/LEFT JOIN contact_consent/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00', consent_status: consent ? consent.status : null, consent_text: (consent && 'consent_text' in consent) ? consent.consent_text : 'I agree to receive text check-ins', consent_granted_at: (consent && 'granted_at' in consent) ? consent.granted_at : (consent ? '2026-07-01T00:00:00Z' : null), consent_version: (consent && 'consent_version' in consent) ? consent.consent_version : '2026-12-08.1', consent_phone: (consent && 'phone' in consent) ? consent.phone : phone, quiet_start: consent ? consent.quiet_start : null, quiet_end: consent ? consent.quiet_end : null, consent_timezone: (consent && consent.timezone) || 'UTC', commitment_status: 'active', occurrence_ok: 1, escalation_ceiling: 'text', escalation_pro_ok: 1, pro_ok: 1 } : null;
           if (/FROM pro_purchases/.test(sql)) return { paid_at: '2026-07-01T00:00:00Z' }; // the text rung is Pro (pro.js)
           if (/FROM coach_clients cc/.test(sql)) return resolveCoach(params[0]);
-          if (/FROM contact_consent/.test(sql)) return consent;
+          if (/FROM contact_consent/.test(sql)) return consent ? { phone, consent_version: '2026-12-08.1', granted_at: '2026-07-01T00:00:00Z', consent_text: 'I agree to receive text check-ins', ...consent } : consent;
           if (/SELECT phone(, phone_verified_at)? FROM users/.test(sql)) return phone ? { phone, phone_verified_at: '2026-10-05 00:00:00' } : {}; // FBQ-12: fixtures hold a VERIFIED number
           return null;
         },
@@ -90,7 +91,7 @@ function makeDB({ links = [], operators = [], configs = [], phone = '+1555765432
 const textRow = (over = {}) => ({
   checkin_id: 'ci1', commitment_id: 'cm1', user_id: 'u1', channel: 'text',
   attempts: 0, title: 'start the taxes', persona: 'ally',
-  recurrence: 'none', commitment_status: 'active', scheduled_for: '2026-08-08T14:00:00.000Z', ...over,
+  recurrence: 'none', commitment_status: 'active', scheduled_for: '2026-08-08T14:00:00.000Z', _nowISO: '2026-08-08T14:00:00.000Z', ...over,
 });
 
 /** A coach fully set up: an active link, an operator map row, and a config. */

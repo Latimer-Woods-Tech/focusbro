@@ -199,7 +199,7 @@ describe('in-app reschedule shares parseWhenReply with the SMS channel', () => {
     expect(db.runs.some((x) => /UPDATE commitment_checkins[\s\S]*SET status = \?/.test(x.sql))).toBe(false);
     expect(db.runs.some((x) => /accountability_streaks/i.test(x.sql))).toBe(false);
     // The open check-in was re-pended, not resolved.
-    expect(db.runs.some((x) => /SET status = 'pending', scheduled_for = \?, attempts = 0/.test(x.sql))).toBe(true);
+    expect(db.runs.some((x) => /SET status = 'pending', scheduled_for = (?:CASE\b[\s\S]*?END|\?),\s+attempts = 0/.test(x.sql))).toBe(true);
     // ...and it is now COUNTED like every other snooze surface. This interception
     // historically returned WITHOUT recording anything, silently undercounting
     // browser engagement — the exact "web route skipped the analytics event" gap.

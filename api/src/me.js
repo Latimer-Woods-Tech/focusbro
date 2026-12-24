@@ -21,7 +21,7 @@
 // accountability surface carries.
 // ════════════════════════════════════════════════════════════
 
-import { consentPanelCopy, consentLanguage } from './consent.js';
+import { CONSENT_VERSION, consentPanelCopy, consentLanguage } from './consent.js';
 import { phoneVerifyCopy } from './phone-verify.js';
 import {
   momentumSelfHeadingCopy,
@@ -1819,6 +1819,7 @@ function buildMePageScript() {
   }
 
   var CONSENT_COPY = ${JSON.stringify(consentPanelCopy())};
+  var CONSENT_VER = ${JSON.stringify(CONSENT_VERSION)};
   var VERIFY_COPY = ${JSON.stringify(phoneVerifyCopy())};
 
   // ── Escalation ceiling (the wedge): the person caps how far the ladder may
@@ -1869,32 +1870,45 @@ function buildMePageScript() {
     if (PRO_KNOWN === false && ch.value === 'text') show(cn); else hide(cn);
   }
   if (el('channel')) el('channel').addEventListener('change', paintChannelPro);
+  var _savedCeiling = 'text';
   function loadCeiling() {
     var sel = el('ceiling');
     if (!sel) return;
     fetch('/api/escalation', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { if (r.status === 401) throw new Error('unauthorized'); return r.json(); })
-      .then(function (data) { if (data && data.ceiling) { sel.value = data.ceiling; } paintCeilingPro(data); updateCeilingDesc(); })
+      .then(function (r) { if (!r.ok) throw new Error('http_' + r.status); return r.json(); })
+      .then(function (data) { if (data && data.ceiling) { sel.value = data.ceiling; _savedCeiling = data.ceiling; } paintCeilingPro(data); updateCeilingDesc(); })
       .catch(function () { updateCeilingDesc(); });
   }
   var ceilingSel = el('ceiling');
   if (ceilingSel) {
+    _savedCeiling = ceilingSel.value || 'text';
     ceilingSel.addEventListener('change', function () {
+      var nextCeiling = ceilingSel.value;
       updateCeilingDesc();
       hide(el('ceilingMsg'));
       fetch('/api/escalation', {
         method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({ ceiling: ceilingSel.value })
+        body: JSON.stringify({ ceiling: nextCeiling })
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
           var m = el('ceilingMsg');
-          if (res.ok) paintCeilingPro(res.b);
-          m.textContent = res.ok ? 'Got it — that’s the most I’ll do.' : (res.b.error || 'Could not save that just now — try again.');
+          if (res.ok) {
+            _savedCeiling = nextCeiling;
+            paintCeilingPro(res.b);
+          } else if (!(res.b && res.b.error === 'opt_out_drain_unavailable')) {
+            ceilingSel.value = _savedCeiling;
+            updateCeilingDesc();
+          }
+          m.textContent = res.ok ? 'Got it — that’s the most I’ll do.' : ((res.b && res.b.error) || 'Could not save that just now — try again.');
           m.className = res.ok ? 'ok' : 'err';
           show(m);
         })
-        .catch(function () { var m = el('ceilingMsg'); m.textContent = 'Could not save that just now — try again.'; m.className = 'err'; show(m); });
+        .catch(function () {
+          ceilingSel.value = _savedCeiling;
+          updateCeilingDesc();
+          var m = el('ceilingMsg'); m.textContent = 'Could not save that just now — try again.'; m.className = 'err'; show(m);
+        });
     });
   }
 
@@ -1992,18 +2006,60 @@ function buildMePageScript() {
     }
   }
 
+  var _precheckedPhoneNorm = null;
+  var _wasPrechecked = false;
+  var _boundAgreePhoneNorm = null;
+  var _freshUserAssent = false;
+  var _assentNonce = null;
+  var _observedRevokedAt = null;
+  var _consentSaveInFlight = false;
+  function mintAssentNonce() {
+    return 'asnt_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+  function normPhoneClient(raw) {
+    if (typeof raw !== 'string') return '';
+    var trimmed = raw.trim();
+    if (!trimmed) return '';
+    var digits = trimmed.replace(/[^0-9]/g, '');
+    if (digits.length >= 8 && digits.length <= 15) return '+' + digits;
+    return 'raw:' + trimmed;
+  }
+
   function loadConsent() {
     fillHoursOnce();
     fetch('/api/consent', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { if (r.status === 401) throw new Error('unauthorized'); return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error('http_' + r.status); return r.json(); })
       .then(function (data) {
+        if (_consentSaveInFlight) return;
         var text = (data && data.channels && data.channels.text) || null;
-        if (!text) return;
+        if (!text) { _observedRevokedAt = null; return; }
         if (text.quiet_start != null) el('quietStart').value = String(text.quiet_start);
         if (text.quiet_end != null) el('quietEnd').value = String(text.quiet_end);
         var msg = el('consentMsg');
-        if (text.status === 'granted') { msg.textContent = ''; el('agree').checked = true; if (!data.phone_verified) show(el('verifyBox')); }
-        else if (text.status === 'revoked') { msg.textContent = CONSENT_COPY.optedOut; show(msg); }
+        if (text.status === 'granted') {
+          msg.textContent = '';
+          if (text.phone && el('phone') && !el('phone').value) el('phone').value = String(text.phone);
+          var serverNorm = normPhoneClient(text.phone || '');
+          var canPrecheck = text.followup_consent_granted === true && serverNorm.indexOf('+') === 0;
+          el('agree').checked = canPrecheck;
+          _wasPrechecked = canPrecheck;
+          _precheckedPhoneNorm = canPrecheck ? serverNorm : null;
+          _boundAgreePhoneNorm = canPrecheck ? serverNorm : null;
+          _freshUserAssent = false;
+          _assentNonce = null;
+          _observedRevokedAt = null;
+          if (!data.phone_verified) show(el('verifyBox'));
+        } else if (text.status === 'revoked') {
+          msg.textContent = CONSENT_COPY.optedOut;
+          el('agree').checked = false;
+          _wasPrechecked = false;
+          _precheckedPhoneNorm = null;
+          _boundAgreePhoneNorm = null;
+          _freshUserAssent = false;
+          _assentNonce = null;
+          _observedRevokedAt = (typeof text.revoked_at === 'string' && text.revoked_at) ? text.revoked_at : null;
+          show(msg);
+        }
       })
       .catch(function () {});
   }
@@ -2019,39 +2075,159 @@ function buildMePageScript() {
 
   var consentForm = el('consentForm');
   if (consentForm) {
+    var phoneInputEl = el('phone');
+    var agreeInputEl = el('agree');
+    var syncPhoneConsentGuard = function () {
+      if (!phoneInputEl || !agreeInputEl) return;
+      var curNorm = normPhoneClient(phoneInputEl.value);
+      if (
+        (_wasPrechecked && curNorm !== _precheckedPhoneNorm)
+        || (_boundAgreePhoneNorm !== null && curNorm !== _boundAgreePhoneNorm)
+      ) {
+        agreeInputEl.checked = false;
+        _wasPrechecked = false;
+        _boundAgreePhoneNorm = null;
+        _freshUserAssent = false;
+        _assentNonce = null;
+      }
+    };
+    if (phoneInputEl) {
+      phoneInputEl.addEventListener('input', syncPhoneConsentGuard);
+      phoneInputEl.addEventListener('change', syncPhoneConsentGuard);
+    }
+    var recordFreshAgreeToggle = function () {
+      if (!agreeInputEl) return;
+      _wasPrechecked = false;
+      if (agreeInputEl.checked) {
+        var curAtClick = normPhoneClient(phoneInputEl ? phoneInputEl.value : '');
+        _boundAgreePhoneNorm = curAtClick;
+        if (curAtClick.indexOf('+') === 0) {
+          if (!_freshUserAssent || !_assentNonce) {
+            _assentNonce = mintAssentNonce();
+          }
+          _freshUserAssent = true;
+        } else {
+          _freshUserAssent = false;
+          _assentNonce = null;
+        }
+      } else {
+        _boundAgreePhoneNorm = null;
+        _freshUserAssent = false;
+        _assentNonce = null;
+      }
+    };
+    if (agreeInputEl) {
+      agreeInputEl.addEventListener('change', recordFreshAgreeToggle);
+      agreeInputEl.addEventListener('click', recordFreshAgreeToggle);
+    }
+
     consentForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
+      if (_consentSaveInFlight) return;
       hide(el('consentMsg')); hide(el('consentErr'));
       if (!el('agree').checked) { var e0 = el('consentErr'); e0.textContent = CONSENT_COPY.needAgree; show(e0); return; }
       var phone = el('phone').value.trim();
       if (!phone) { var e1 = el('consentErr'); e1.textContent = CONSENT_COPY.needPhone; show(e1); return; }
+      var submitNorm = normPhoneClient(phone);
+      if (submitNorm.indexOf('+') !== 0) {
+        var eBadPh = el('consentErr'); eBadPh.textContent = CONSENT_COPY.needPhone; show(eBadPh); return;
+      }
+      if (
+        (_wasPrechecked && submitNorm !== _precheckedPhoneNorm)
+        || _boundAgreePhoneNorm === null
+        || submitNorm !== _boundAgreePhoneNorm
+      ) {
+        el('agree').checked = false;
+        _wasPrechecked = false;
+        _boundAgreePhoneNorm = null;
+        _freshUserAssent = false;
+        _assentNonce = null;
+        var e2 = el('consentErr'); e2.textContent = CONSENT_COPY.needAgree; show(e2); return;
+      }
+      var isFreshAssent = Boolean(!_wasPrechecked && _freshUserAssent && _boundAgreePhoneNorm === submitNorm);
+      var submitNonce = isFreshAssent ? (_assentNonce || mintAssentNonce()) : null;
+      _consentSaveInFlight = true;
+      _freshUserAssent = false;
+      _assentNonce = null;
       var qs = el('quietStart').value, qe = el('quietEnd').value;
+      var reqPayload = {
+        channel: 'text', agree: true, consent_version: CONSENT_VER, fresh_assent: isFreshAssent, phone: phone,
+        quiet_start: qs === '' ? null : Number(qs),
+        quiet_end: qe === '' ? null : Number(qe),
+        timezone: tzGuess()
+      };
+      if (isFreshAssent) {
+        reqPayload.assent_nonce = submitNonce;
+        reqPayload.expected_revoked_at = _observedRevokedAt;
+      }
       fetch('/api/consent', {
         method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({
-          channel: 'text', agree: true, phone: phone,
-          quiet_start: qs === '' ? null : Number(qs),
-          quiet_end: qe === '' ? null : Number(qe),
-          timezone: tzGuess()
-        })
+        body: JSON.stringify(reqPayload)
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b || {} }; }); })
         .then(function (res) {
-          if (!res.ok) { var e = el('consentErr'); e.textContent = res.b.error || 'Could not save that.'; show(e); return; }
+          _consentSaveInFlight = false;
+          if (!res.ok) {
+            if (res.b && res.b.needs_fresh_assent) {
+              el('agree').checked = false;
+              _wasPrechecked = false;
+              _precheckedPhoneNorm = null;
+              _boundAgreePhoneNorm = null;
+              _freshUserAssent = false;
+              _assentNonce = null;
+              _observedRevokedAt = (typeof res.b.revoked_at === 'string' && res.b.revoked_at) ? res.b.revoked_at : null;
+            } else if (res.status === 400 && isFreshAssent && el('agree').checked && normPhoneClient(el('phone').value) === submitNorm) {
+              _freshUserAssent = true;
+              _assentNonce = submitNonce;
+            } else if (res.status >= 500 || (res.b && res.b.committed === true)) {
+              if (res.b && res.b.committed === true) _observedRevokedAt = null;
+              _wasPrechecked = true;
+              _precheckedPhoneNorm = submitNorm;
+              _boundAgreePhoneNorm = submitNorm;
+              _freshUserAssent = false;
+              _assentNonce = null;
+            }
+            var e = el('consentErr'); e.textContent = (res.b && res.b.error) || 'Could not save that.'; show(e); return;
+          }
+          _wasPrechecked = true;
+          _precheckedPhoneNorm = submitNorm;
+          _boundAgreePhoneNorm = submitNorm;
+          _freshUserAssent = false;
+          _assentNonce = null;
+          _observedRevokedAt = null;
           var m = el('consentMsg'); m.textContent = res.b.message || CONSENT_COPY.savedOk; show(m);
           if (res.b.needs_verification) show(el('verifyBox')); else hide(el('verifyBox'));
         })
-        .catch(function () { var e = el('consentErr'); e.textContent = 'Could not save that just now — try again.'; show(e); });
+        .catch(function () {
+          _consentSaveInFlight = false;
+          _wasPrechecked = true;
+          _precheckedPhoneNorm = submitNorm;
+          _boundAgreePhoneNorm = submitNorm;
+          _freshUserAssent = false;
+          _assentNonce = null;
+          var e = el('consentErr'); e.textContent = 'Could not save that just now — try again.'; show(e);
+        });
     });
 
     function verifyCall(path, payload) {
       hide(el('consentMsg')); hide(el('consentErr'));
       return fetch(path, { method: 'POST', headers: authHeaders(), body: JSON.stringify(payload) })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
           var t = res.ok ? el('consentMsg') : el('consentErr');
-          t.textContent = res.b.message || res.b.error || VERIFY_COPY.sendFailed; show(t);
-          if (res.ok && res.b.phone_verified) hide(el('verifyBox'));
+          t.textContent = (res.ok ? res.b.message : res.b.error) || res.b.error || res.b.message || VERIFY_COPY.sendFailed; show(t);
+          if (res.ok && res.b.phone_verified) {
+            hide(el('verifyBox'));
+            if (res.b.consent_status === 'revoked') {
+              if (el('agree')) el('agree').checked = false;
+              _wasPrechecked = false;
+              _precheckedPhoneNorm = null;
+              _boundAgreePhoneNorm = null;
+              _freshUserAssent = false;
+              _assentNonce = null;
+              _observedRevokedAt = (typeof res.b.consent_revoked_at === 'string' && res.b.consent_revoked_at) ? res.b.consent_revoked_at : null;
+            }
+          }
         })
         .catch(function () { var e = el('consentErr'); e.textContent = VERIFY_COPY.sendFailed; show(e); });
     }
@@ -2069,10 +2245,35 @@ function buildMePageScript() {
       fetch('/api/consent/opt-out', {
         method: 'POST', headers: authHeaders(), body: JSON.stringify({ channel: 'text' })
       })
-        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b || {} }; }); })
         .then(function (res) {
-          var m = el('consentMsg'); m.textContent = (res.ok && res.b.message) ? res.b.message : CONSENT_COPY.optedOut; show(m);
+          if (!res.ok) {
+            if (res.b && res.b.revoked === true) {
+              el('agree').checked = false;
+              _wasPrechecked = false;
+              _precheckedPhoneNorm = null;
+              _boundAgreePhoneNorm = null;
+              _freshUserAssent = false;
+              _assentNonce = null;
+              if (typeof res.b.revoked_at === 'string' && res.b.revoked_at) {
+                _observedRevokedAt = res.b.revoked_at;
+              }
+            }
+            var e = el('consentErr');
+            e.textContent = (res.b && res.b.error) || 'Could not confirm opt-out just now — try again.';
+            show(e);
+            return;
+          }
+          var m = el('consentMsg');
+          m.textContent = (res.b && res.b.message) ? res.b.message : CONSENT_COPY.optedOut;
+          show(m);
           el('agree').checked = false;
+          _wasPrechecked = false;
+          _precheckedPhoneNorm = null;
+          _boundAgreePhoneNorm = null;
+          _freshUserAssent = false;
+          _assentNonce = null;
+          _observedRevokedAt = (res.b && typeof res.b.revoked_at === 'string' && res.b.revoked_at) ? res.b.revoked_at : null;
         })
         .catch(function () { var e = el('consentErr'); e.textContent = 'Could not update that just now — try again.'; show(e); });
     });

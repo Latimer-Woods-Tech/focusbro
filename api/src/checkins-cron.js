@@ -25,8 +25,9 @@ import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
-import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
-import { isProUser, recheckDueProRefunds } from './pro.js';
+import { evaluateContactGate, hasRecordedDisclosure, hasRecordedDisclosureSql, FOLLOWUP_CONSENT_MIN_VERSION, hasFollowupTextConsent, isTelnyxOptOutRejection, isValidIanaTimezone, isWithinQuietHours, localHour, makeFetchTimeoutController, nextInstantWhere, revokeCarrierOptOutConsent, resolveSmsDispatchClock, SMS_DISPATCH_WINDOW_MS, SMS_DISPATCH_SAFETY_MARGIN_MS, SMS_MIN_FETCH_BUDGET_MS } from './consent.js';
+import { hasVerifiedTextChannel } from './phone-verify.js';
+import { recheckDueProRefunds } from './pro.js';
 import { isSmsOutboundEnabled, measureSmsSegments, normalizeTypographicGsm7, fitSingleSegmentSms, reserveSmsSegments } from './sms-gate.js';
 const SMS_METER = Symbol('tickSmsMeter');
 import { generateUUID } from './middleware.js';
@@ -283,7 +284,17 @@ export async function deliverCheckin(env, row) {
   if (channel === 'text') {
     const smsPrefix = buildSmsCheckinPrefix({ opener, title: row.title, persona, seed: row.checkin_id ?? row.commitment_id });
     const smsSuffix = smsReplyStopHint(smsPrefix, checkinReplyHint(persona, { title: row.title }));
-    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO });
+    const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, {
+      suffix: smsSuffix,
+      nowISO: row._nowISO,
+      expectedPhone: row._verifiedPhone || null,
+      checkinId: row.checkin_id || null,
+      commitmentId: row.commitment_id || null,
+      claimLeaseUntil: row._claimLeaseUntil || null,
+      latchMode: row._claimLeaseUntil ? 'scheduled' : null,
+      clockMs: row._clockMs,
+      startedAtMs: row._startedAtMs,
+    });
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
       if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
@@ -488,15 +499,41 @@ async function maybeRecheckDueRefundsOncePerTick(env, budget, nowISO) {
   await recheckDueProRefunds(env, { nowISO, spendFetch: (n) => spendFetch(env, n) });
 }
 
+const TELNYX_FETCH_TIMEOUT_MS = 10_000;
+
+async function buildSmsIdempotencyKey({ kind, checkinId, scheduledFor, from, to, text }) {
+  const safeKind = kind === 'escalation' ? 'esc' : 'sched';
+  const parts = [
+    safeKind,
+    String(checkinId || 'anon'),
+    String(scheduledFor || ''),
+    String(from || '').trim(),
+    String(to || '').trim(),
+    String(text || ''),
+  ];
+  const canonical = parts.map((p) => `${p.length}:${p}`).join('|');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+  const hex48 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 48);
+  return `fb-${safeKind}-${hex48}`;
+}
+
 async function deliverText(env, row, message, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = (opts && Number.isFinite(opts.startedAtMs)) ? opts.startedAtMs : clockMs();
   if (!isSmsOutboundEnabled(env)) {
     const unconfiguredWithoutFlag = (!env || (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER)) && (!env || env.SMS_OUTBOUND_ENABLED === undefined);
     return { status: 'skipped', detail: 'sms_outbound_disabled', fallbackToPush: true, unconfiguredWithoutFlag };
   }
   if (!env.TELNYX_API_KEY || !env.TELNYX_FROM_NUMBER) return { status: 'skipped', detail: 'text_not_configured' };
-  const user = await env.DB.prepare(`SELECT phone FROM users WHERE id = ?`).bind(row.user_id).first();
+  const expectedPhone = (opts && typeof opts.expectedPhone === 'string' && opts.expectedPhone.trim())
+    || (row && typeof row._verifiedPhone === 'string' && row._verifiedPhone.trim())
+    || null;
+  const user = await env.DB.prepare(`SELECT phone, phone_verified_at FROM users WHERE id = ?`).bind(row.user_id).first();
   const to = user && typeof user.phone === 'string' ? user.phone.trim() : '';
   if (!to) return { status: 'skipped', detail: 'no_phone' };
+  if (!hasVerifiedTextChannel(user) || (expectedPhone && to !== expectedPhone)) {
+    return { status: 'skipped', detail: 'phone_unverified', fallbackToPush: true };
+  }
   const suffix = typeof opts.suffix === 'string' ? opts.suffix : '';
   const outboundText = fitSingleSegmentSms(message, suffix, { separator: suffix ? '\n' : '', normalizeTypographyIfNeeded: true });
   const cap = await reserveSmsSegments(env, { scopeKey: row.user_id || to, secondaryScopeKey: to, segments: 1, nowISO: opts.nowISO });
@@ -507,22 +544,509 @@ async function deliverText(env, row, message, opts = {}) {
       : { status: 'failed', detail: 'refused_db_error', permanent: false };
   }
 
-  spendFetch(env);
-  const res = await fetch('https://api.telnyx.com/v2/messages', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: outboundText }),
-  }).catch((e) => ({ ok: false, status: 0, _netErr: e && e.message }));
+  const checkinId = (opts && typeof opts.checkinId === 'string' && opts.checkinId.trim())
+    || (row && typeof row.checkin_id === 'string' && row.checkin_id.trim())
+    || null;
+  const commitmentId = (opts && typeof opts.commitmentId === 'string' && opts.commitmentId.trim())
+    || (row && typeof row.commitment_id === 'string' && row.commitment_id.trim())
+    || null;
+  const latchMode = (opts && (opts.latchMode === 'scheduled' || opts.latchMode === 'escalation'))
+    ? opts.latchMode
+    : (!opts.isEscalation && opts.claimLeaseUntil && checkinId ? 'scheduled' : null);
+  const claimLeaseUntil = (opts && typeof opts.claimLeaseUntil === 'string' && opts.claimLeaseUntil) || null;
+  const escalationClaimUntil = (opts && typeof opts.escalationClaimUntil === 'string' && opts.escalationClaimUntil) || null;
+  const claimedScheduledFor = (row && typeof row.scheduled_for === 'string' && row.scheduled_for) ? row.scheduled_for : null;
+  const dispatchClockMs = resolveSmsDispatchClock(env, opts);
 
-  if (res.ok) return { status: 'sent', detail: 'text' };
-  // A network error (no HTTP status) is transient; an HTTP error is permanent
-  // only for a non-retryable 4xx (bad/unreachable number). The caller uses
-  // `permanent` to decide fail-fast vs. retry-to-cap.
-  const permanent = res._netErr ? false : isPermanentDeliveryError(res.status);
-  return { status: 'failed', detail: (res._netErr || `telnyx_status_${res.status || 0}`), permanent };
+  const readPostMeterState = () => env.DB.prepare(
+    `SELECT u.phone AS phone, u.phone_verified_at AS phone_verified_at,
+            c.status AS consent_status, c.phone AS consent_phone,
+            c.consent_version AS consent_version, c.consent_text AS consent_text, c.granted_at AS consent_granted_at,
+            c.quiet_start AS quiet_start, c.quiet_end AS quiet_end, c.timezone AS consent_timezone,
+            EXISTS (
+              SELECT 1 FROM sms_send_counters dlk
+               WHERE dlk.scope = 'deleting_user'
+                 AND dlk.scope_key = u.id
+                 AND dlk.updated_at > ?
+            ) AS deleting_user,
+            CASE WHEN ? IS NULL THEN 'active'
+                 ELSE (SELECT m.status FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
+            END AS commitment_status,
+            CASE WHEN ? IS NULL THEN 'text'
+                 ELSE (SELECT m.channel FROM commitments m WHERE m.id = ? AND m.user_id = u.id)
+            END AS commitment_channel,
+            CASE WHEN ? IS NULL THEN NULL
+                 ELSE (SELECT ck.last_error FROM commitment_checkins ck WHERE ck.id = ? AND ck.user_id = u.id)
+            END AS checkin_last_error,
+            CASE
+              WHEN ? = 'scheduled' THEN EXISTS (
+                SELECT 1 FROM commitment_checkins ck
+                 WHERE ck.id = ? AND ck.user_id = u.id
+                   AND ck.status = 'sending' AND ck.lease_until = ? AND ck.responded_at IS NULL
+                   AND ck.channel = 'text'
+                   AND (? IS NULL OR ck.scheduled_for = ?)
+              )
+              WHEN ? = 'escalation' THEN EXISTS (
+                SELECT 1 FROM commitment_checkins ck
+                 WHERE ck.id = ? AND ck.user_id = u.id
+                   AND ck.status = 'sent' AND ck.responded_at IS NULL
+                   AND COALESCE(ck.escalated_at, '') = '' AND ck.escalation_retry_after = ?
+              )
+              ELSE 1
+            END AS occurrence_ok,
+            CASE WHEN ? = 'escalation'
+                 THEN COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = u.id), 'text')
+                 ELSE 'text'
+            END AS escalation_ceiling,
+            CASE WHEN ? IN ('scheduled', 'escalation')
+                 THEN EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = u.id AND pp.status = 'paid' AND pp.refunded_at IS NULL)
+                 ELSE 1
+            END AS pro_ok
+       FROM users u
+       LEFT JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
+      WHERE u.id = ?`
+  ).bind(
+    new Date(dispatchClockMs()).toISOString(),
+    commitmentId, commitmentId,
+    commitmentId, commitmentId,
+    checkinId, checkinId,
+    latchMode, checkinId, claimLeaseUntil, claimedScheduledFor, claimedScheduledFor,
+    latchMode, checkinId, escalationClaimUntil,
+    latchMode,
+    latchMode,
+    row.user_id,
+  ).first();
+
+  const baseNowISO = opts.nowISO || new Date().toISOString();
+  const baseNowMs = Date.parse(baseNowISO);
+  const currentDeliveryNowISO = () => {
+    const elapsed = Math.max(0, clockMs() - startedAtMs);
+    return Number.isNaN(baseNowMs) ? new Date().toISOString() : new Date(baseNowMs + elapsed).toISOString();
+  };
+  const scheduledTz = (row && typeof row.commitment_timezone === 'string' && row.commitment_timezone.trim())
+    || (row && typeof row.timezone === 'string' && row.timezone.trim())
+    || (row && typeof row._initialGuardTz === 'string' && row._initialGuardTz.trim())
+    || 'UTC';
+
+  const evaluateFreshState = (state, evalNowISO) => {
+    if (state && Number(state.deleting_user) === 1) {
+      return { blocked: { status: 'skipped', detail: 'opted_out', fallbackToPush: false } };
+    }
+    const stateTo = state && typeof state.phone === 'string' ? state.phone.trim() : '';
+    const stateConsentedPhone = state && typeof state.consent_phone === 'string' ? state.consent_phone.trim() : '';
+    if (!state || stateTo !== to || !hasVerifiedTextChannel(state) || (expectedPhone && stateTo !== expectedPhone)) {
+      return { blocked: { status: 'skipped', detail: 'phone_unverified', fallbackToPush: !opts.isEscalation } };
+    }
+    if (state.consent_status !== 'granted' || !hasRecordedDisclosure({ granted_at: state.consent_granted_at, consent_version: state.consent_version, consent_text: state.consent_text }) || !stateConsentedPhone || stateConsentedPhone !== stateTo) {
+      return {
+        blocked: {
+          status: 'skipped',
+          detail: state.consent_status === 'revoked' ? 'opted_out' : 'no_consent',
+          fallbackToPush: !opts.isEscalation,
+        },
+      };
+    }
+    const rawSchedCommitmentTz = (row && row.commitment_timezone != null) ? String(row.commitment_timezone).trim() : '';
+    const rawSchedRowTz = (row && row.timezone != null) ? String(row.timezone).trim() : '';
+    const rawConsentTz = (state.consent_timezone != null) ? String(state.consent_timezone).trim() : '';
+    if (
+      (rawConsentTz && !isValidIanaTimezone(rawConsentTz))
+      || (rawSchedCommitmentTz && !isValidIanaTimezone(rawSchedCommitmentTz))
+      || (rawSchedRowTz && !isValidIanaTimezone(rawSchedRowTz))
+    ) {
+      return { blocked: { status: 'skipped', detail: 'invalid_timezone', fallbackToPush: !opts.isEscalation } };
+    }
+    if (commitmentId && state.commitment_status !== 'active') {
+      return { blocked: { status: 'skipped', detail: 'commitment_inactive' } };
+    }
+    if (latchMode === 'scheduled') {
+      if (state.commitment_channel && state.commitment_channel !== 'text') {
+        return { blocked: { status: 'superseded', detail: 'channel_changed' } };
+      }
+      if (Number(state.pro_ok) !== 1) {
+        return { blocked: { status: 'skipped', detail: 'text_is_pro', fallbackToPush: true } };
+      }
+    }
+    if (latchMode === 'escalation') {
+      if (!hasFollowupTextConsent(state)) {
+        return { blocked: { status: 'skipped', detail: 'no_followup_consent' } };
+      }
+      if (state.escalation_ceiling === 'none') {
+        return { blocked: { status: 'skipped', detail: 'ceiling_none' } };
+      }
+      if (Number(state.pro_ok) !== 1) {
+        return { blocked: { status: 'skipped', detail: 'not_pro' } };
+      }
+    }
+    if (latchMode && Number(state.occurrence_ok) !== 1) {
+      return { blocked: { status: 'superseded', detail: 'occurrence_answered_or_lost' } };
+    }
+    const pinnedConsentTz = rawConsentTz;
+    const recipientTz = pinnedConsentTz || scheduledTz;
+    const nightOpts = {
+      scheduledISO: row && row.scheduled_for,
+      scheduledTz,
+      recipientTz,
+      isEscalation: Boolean(opts && opts.isEscalation),
+    };
+    if (isBlockedByNightGuard(evalNowISO, nightOpts)) {
+      const until = nextInstantWhere(evalNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
+      return { blocked: { status: 'deferred', detail: 'quiet_hours', until } };
+    }
+    if (isWithinQuietHours(evalNowISO, recipientTz, state.quiet_start, state.quiet_end)) {
+      const until = nextInstantWhere(evalNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, state.quiet_start, state.quiet_end));
+      return { blocked: { status: 'deferred', detail: 'quiet_hours', until } };
+    }
+    return {
+      blocked: null,
+      recipientTz,
+      nightOpts,
+      pinnedQuietStart: state.quiet_start === null || state.quiet_start === undefined ? '' : String(state.quiet_start),
+      pinnedQuietEnd: state.quiet_end === null || state.quiet_end === undefined ? '' : String(state.quiet_end),
+      pinnedConsentTz,
+    };
+  };
+
+  const fresh = await readPostMeterState();
+  const finalNowISO = currentDeliveryNowISO();
+  const checked = evaluateFreshState(fresh, finalNowISO);
+  if (checked.blocked) return checked.blocked;
+
+  const { recipientTz, nightOpts, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz } = checked;
+  const fromNumber = String(env.TELNYX_FROM_NUMBER || '').trim();
+  const occurrenceStamp = opts.isEscalation
+    ? `${(row && row.scheduled_for) || ''}|${(row && row.delivered_at) || ''}`
+    : String((row && row.scheduled_for) || '');
+
+  // If a prior uncertain attempt for THIS occurrence + recipient/sender phone persisted a frozen
+  // `{ key, from, to, text, scheduledFor, tries }` record in `commitment_checkins.last_error`,
+  // reuse BOTH `frozen.text` and `frozen.key` so an intervening `commitment.title` edit (or
+  // intervening quiet-hours / dispatch-lease deferral) cannot alter the payload hash and cause a
+  // duplicate SMS transmission on retry.
+  let effectiveText = outboundText;
+  let idempotencyKey = null;
+  let priorAttemptMarker = null;
+  let priorAttemptTries = 0;
+  // Always use the post-claim `checkin_last_error` read from D1 (`fresh`) so an overlapping tick
+  // that scanned `row.last_error = null` before an earlier tick timed out cannot ignore or
+  // overwrite the earlier tick's frozen `__sms_attempt__:` payload!
+  const rawLastError = (checkinId && fresh && 'checkin_last_error' in fresh)
+    ? String(fresh.checkin_last_error || '')
+    : String((row && row.last_error) || '');
+  if (rawLastError.startsWith('__sms_attempt__:')) {
+    try {
+      const frozen = JSON.parse(rawLastError.slice('__sms_attempt__:'.length));
+      if (
+        frozen
+        && typeof frozen.key === 'string'
+        && /^fb-(?:sched|esc)-[0-9a-f]{48}$/.test(frozen.key)
+        && typeof frozen.text === 'string'
+        && frozen.text.length > 0
+        && String(frozen.to || '').trim() === to
+        && String(frozen.from || '').trim() === fromNumber
+        && String(frozen.scheduledFor || '') === occurrenceStamp
+      ) {
+        effectiveText = frozen.text;
+        idempotencyKey = frozen.key;
+        priorAttemptTries = Number.isInteger(frozen.tries) && frozen.tries > 0 ? frozen.tries : 1;
+        priorAttemptMarker = rawLastError;
+      }
+    } catch { /* ignore malformed marker and mint fresh */ }
+  }
+  if (!idempotencyKey) {
+    idempotencyKey = await buildSmsIdempotencyKey({
+      kind: opts.isEscalation ? 'escalation' : 'scheduled',
+      checkinId: checkinId || commitmentId || `${(row && row.user_id) || 'u'}-${opts.nowISO || ''}`,
+      scheduledFor: occurrenceStamp,
+      from: fromNumber,
+      to,
+      text: effectiveText,
+    });
+  }
+  const makeAttemptMarker = (tries) => `__sms_attempt__:${JSON.stringify({
+    key: idempotencyKey,
+    from: fromNumber,
+    to,
+    text: effectiveText,
+    scheduledFor: occurrenceStamp,
+    tries,
+  })}`;
+  const attemptMarker = priorAttemptMarker || makeAttemptMarker(1);
+
+  let markedInFlight = false;
+  let dispatchUntilMs = 0;
+  let dispatchNonce = '';
+  const clearInflightCounter = async () => {
+    if (!dispatchNonce) return;
+    const runDelete = () => env.DB.prepare(
+      `DELETE FROM sms_send_counters WHERE scope = 'inflight_user' AND (bucket_date = ? OR updated_at <= ?)`
+    ).bind(dispatchNonce, new Date(dispatchClockMs()).toISOString()).run();
+    try {
+      await runDelete();
+    } catch {
+      try { await runDelete(); } catch { /* expires at dispatchUntilISO */ }
+    }
+  };
+
+  if (latchMode && checkinId) {
+    const followupConsentSql = latchMode === 'escalation'
+      ? `\n            AND (COALESCE(c.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(c.consent_text, '')) LIKE '%follow-up%')`
+      : '';
+    const scheduledChannelSql = latchMode === 'scheduled' ? ` AND m.channel = 'text'` : '';
+    const dispatchNowMs = dispatchClockMs();
+    const dispatchNowISO = new Date(dispatchNowMs).toISOString();
+    const consentAndParentExistsSql =
+      `AND EXISTS (
+         SELECT 1 FROM users u
+          INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text'
+          WHERE u.id = ?
+            AND u.phone IS NOT NULL AND TRIM(u.phone) = ?
+            AND u.phone_verified_at IS NOT NULL
+            AND c.status = 'granted'
+            AND ${hasRecordedDisclosureSql('c')}
+            AND c.phone IS NOT NULL AND TRIM(c.phone) = ?${followupConsentSql}
+            AND COALESCE(CAST(c.quiet_start AS TEXT), '') = ?
+            AND COALESCE(CAST(c.quiet_end AS TEXT), '') = ?
+            AND COALESCE(TRIM(c.timezone), '') = ?
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM sms_send_counters dlk
+          WHERE dlk.scope = 'deleting_user'
+            AND dlk.scope_key = commitment_checkins.user_id
+            AND dlk.updated_at > ?
+       )
+       AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active'${scheduledChannelSql})
+       AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL)`;
+    const consentBinds = [row.user_id, to, to, pinnedQuietStart, pinnedQuietEnd, pinnedConsentTz, dispatchNowISO];
+    dispatchUntilMs = dispatchNowMs + SMS_DISPATCH_WINDOW_MS;
+    const dispatchUntilISO = new Date(dispatchUntilMs).toISOString();
+    dispatchNonce = `inflight:${crypto.randomUUID()}`;
+
+    let latchOk = false;
+    try {
+      let insStmt;
+      let updStmt;
+      if (latchMode === 'scheduled') {
+        const whereSql = `WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL
+              AND channel = 'text' AND (? IS NULL OR scheduled_for = ?)
+              AND COALESCE(commitment_checkins.last_error, '') = ?
+              ${consentAndParentExistsSql}`;
+        const whereBinds = [checkinId, claimLeaseUntil, claimedScheduledFor, claimedScheduledFor, rawLastError, ...consentBinds];
+        insStmt = env.DB.prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           SELECT 'inflight_user', commitment_checkins.user_id, ?, 1, ?
+             FROM commitment_checkins
+            ${whereSql}
+            LIMIT 1`
+        ).bind(dispatchNonce, dispatchUntilISO, ...whereBinds);
+        updStmt = env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET last_error = ?
+            ${whereSql}`
+        ).bind(attemptMarker, ...whereBinds);
+      } else {
+        const whereSql = `WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL
+              AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?
+              AND COALESCE(commitment_checkins.last_error, '') = ?
+              ${consentAndParentExistsSql}
+              AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none'`;
+        const whereBinds = [checkinId, (row && row.delivered_at) ?? null, escalationClaimUntil, rawLastError, ...consentBinds];
+        insStmt = env.DB.prepare(
+          `INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at)
+           SELECT 'inflight_user', commitment_checkins.user_id, ?, 1, ?
+             FROM commitment_checkins
+            ${whereSql}
+            LIMIT 1`
+        ).bind(dispatchNonce, dispatchUntilISO, ...whereBinds);
+        updStmt = env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET last_error = ?
+            ${whereSql}`
+        ).bind(attemptMarker, ...whereBinds);
+      }
+
+      if (typeof env.DB.batch === 'function') {
+        const [insRes, updRes] = await env.DB.batch([insStmt, updStmt]);
+        latchOk = changed(insRes) && changed(updRes);
+        if (!latchOk && changed(insRes)) await clearInflightCounter();
+      } else {
+        const insRes = await insStmt.run();
+        const updRes = changed(insRes) ? await updStmt.run() : null;
+        latchOk = changed(insRes) && changed(updRes);
+        if (!latchOk && changed(insRes)) await clearInflightCounter();
+      }
+    } catch {
+      dispatchNonce = '';
+      return { status: 'failed', detail: 'pre_send_latch_failed', permanent: false };
+    }
+
+    if (!latchOk) {
+      dispatchNonce = '';
+      const afterMissNowISO = currentDeliveryNowISO();
+      const afterMiss = await readPostMeterState().catch(() => null);
+      if (afterMiss) {
+        const rechecked = evaluateFreshState(afterMiss, afterMissNowISO);
+        if (rechecked.blocked) return rechecked.blocked;
+        if (
+          (afterMiss.quiet_start === null || afterMiss.quiet_start === undefined ? '' : String(afterMiss.quiet_start)) !== pinnedQuietStart
+          || (afterMiss.quiet_end === null || afterMiss.quiet_end === undefined ? '' : String(afterMiss.quiet_end)) !== pinnedQuietEnd
+          || ((afterMiss.consent_timezone && String(afterMiss.consent_timezone).trim()) || '') !== pinnedConsentTz
+        ) {
+          return { status: 'deferred', detail: 'quiet_hours', until: afterMissNowISO };
+        }
+      }
+      return { status: 'superseded', detail: 'claim_or_commitment_lost' };
+    }
+    markedInFlight = true;
+  }
+
+  try {
+    // Distributed serialization, unified `sms_send_counters` ('inflight_user') drain fence & Telnyx Idempotency-Key:
+    // `preLatch` above atomically inserts `scope = 'inflight_user'` into `sms_send_counters` (immune to
+    // `commitment_checkins` snooze/merge writes) AND freezes `attemptMarker` in `commitment_checkins.last_error`
+    // WITHOUT setting `status = 'sent'`, `delivered_at`, or `escalated_at`.
+    // Synchronous post-latch clock & dispatch-deadline checks — ZERO awaits between these checks and fetch(...)!
+    const postLatchNowISO = currentDeliveryNowISO();
+    let postLatchDeferredUntil = null;
+    if (isBlockedByNightGuard(postLatchNowISO, nightOpts)) {
+      postLatchDeferredUntil = nextInstantWhere(postLatchNowISO, (iso) => !isBlockedByNightGuard(iso, nightOpts));
+    } else if (isWithinQuietHours(postLatchNowISO, recipientTz, fresh.quiet_start, fresh.quiet_end)) {
+      postLatchDeferredUntil = nextInstantWhere(postLatchNowISO, (iso) => !isWithinQuietHours(iso, recipientTz, fresh.quiet_start, fresh.quiet_end));
+    }
+    if (postLatchDeferredUntil !== null) {
+      let preLatchRollbackChanged = false;
+      if (markedInFlight && latchMode === 'scheduled') {
+        const runRollback = () => env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET status = 'pending', delivered_at = NULL, next_attempt_at = ?, last_error = ?, lease_until = NULL
+            WHERE id = ? AND status = 'sending' AND lease_until = ? AND responded_at IS NULL`
+        ).bind(postLatchDeferredUntil || null, priorAttemptMarker, checkinId, claimLeaseUntil).run();
+        try {
+          const rb = await runRollback();
+          preLatchRollbackChanged = changed(rb);
+        } catch {
+          try {
+            const rbRetry = await runRollback();
+            preLatchRollbackChanged = changed(rbRetry);
+          } catch { /* remains status='sending' (delivered_at=NULL); lease sweep recovers one-shot & recurring */ }
+        }
+        return {
+          status: 'deferred',
+          detail: 'quiet_hours',
+          until: postLatchDeferredUntil,
+          preLatchRolledBack: true,
+          preLatchRollbackChanged,
+        };
+      }
+      if (markedInFlight && latchMode === 'escalation') {
+        const runEscRollback = () => env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET escalation_retry_after = ?, last_error = ?
+            WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+        ).bind(postLatchDeferredUntil || null, priorAttemptMarker, checkinId).run();
+        try {
+          await runEscRollback();
+        } catch {
+          try { await runEscRollback(); } catch { /* escalation_retry_after lease expires cleanly */ }
+        }
+      }
+      return {
+        status: 'deferred',
+        detail: 'quiet_hours',
+        until: postLatchDeferredUntil,
+        preLatchRolledBack: Boolean(markedInFlight),
+        preLatchRollbackChanged,
+      };
+    }
+
+    let fetchTimeoutMs = TELNYX_FETCH_TIMEOUT_MS;
+    if (markedInFlight) {
+      // Enforce dispatch-marker deadline synchronously BEFORE calling fetch(...) — ZERO awaits!
+      fetchTimeoutMs = dispatchUntilMs - dispatchClockMs() - SMS_DISPATCH_SAFETY_MARGIN_MS;
+      if (fetchTimeoutMs < SMS_MIN_FETCH_BUDGET_MS) {
+        const restoreOrClearAttempt = () => env.DB.prepare(
+          `UPDATE commitment_checkins SET last_error = ? WHERE id = ? AND last_error = ?`
+        ).bind(priorAttemptMarker, checkinId, attemptMarker).run();
+        try {
+          await restoreOrClearAttempt();
+        } catch {
+          try { await restoreOrClearAttempt(); } catch { /* reconciled on next tick */ }
+        }
+        return {
+          status: 'failed',
+          detail: 'dispatch_lease_expired',
+          permanent: false,
+          preserveAttemptMarker: priorAttemptMarker,
+        };
+      }
+    }
+
+    spendFetch(env);
+    const timeoutCtrl = makeFetchTimeoutController(fetchTimeoutMs);
+    const fetchInit = {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${env.TELNYX_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({ from: env.TELNYX_FROM_NUMBER, to, text: effectiveText }),
+    };
+    if (timeoutCtrl.signal) fetchInit.signal = timeoutCtrl.signal;
+    let res;
+    try {
+      res = await fetch('https://api.telnyx.com/v2/messages', fetchInit)
+        .catch((e) => ({ ok: false, status: 0, _netErr: (e && e.message) || 'network_error' }));
+    } finally {
+      timeoutCtrl.clear();
+    }
+
+    const status = Number(res.status) || 0;
+    if (res.ok) {
+      return { status: 'sent', detail: 'text', idempotencyKey };
+    }
+    const nextAttemptTries = priorAttemptTries + 1;
+    const postFetchAttemptMarker = makeAttemptMarker(nextAttemptTries);
+    // HTTP 409 Conflict at Telnyx means a duplicate request for this Idempotency-Key is still in flight
+    // (NOT yet finalized to 2xx or 4xx); keep retryable without stamping delivered_at / escalated_at.
+    if (status === 409) {
+      return {
+        status: 'failed',
+        detail: 'telnyx_idempotency_in_progress',
+        permanent: false,
+        idempotencyKey,
+        attemptMarker: postFetchAttemptMarker,
+        uncertainEscalationRetry: nextAttemptTries < MAX_ATTEMPTS,
+      };
+    }
+    if (!res._netErr && status >= 400 && status < 500 && typeof res.text === 'function') {
+      const errBody = await res.text().catch(() => '');
+      if (isTelnyxOptOutRejection(status, errBody)) {
+        await revokeCarrierOptOutConsent(env, { to, userId: row && row.user_id });
+        return {
+          status: 'skipped',
+          detail: 'opted_out',
+          carrierOptOut: true,
+        };
+      }
+    }
+    const permanent = res._netErr ? false : isPermanentDeliveryError(status);
+    const uncertainTransport = Boolean(res._netErr) || status === 408;
+    const preserveFrozenAttempt = uncertainTransport || status >= 500 || (!permanent && priorAttemptMarker !== null);
+    return {
+      status: 'failed',
+      detail: (res._netErr || `telnyx_status_${status}`),
+      permanent,
+      idempotencyKey,
+      attemptMarker: preserveFrozenAttempt ? postFetchAttemptMarker : null,
+      clearAttemptMarker: permanent,
+      uncertainEscalationRetry: (uncertainTransport || status >= 500 || (!permanent && priorAttemptMarker !== null)) && nextAttemptTries < MAX_ATTEMPTS,
+    };
+  } finally {
+    if (markedInFlight) {
+      await clearInflightCounter();
+    }
+  }
 }
 
 /**
@@ -541,6 +1065,8 @@ async function deliverText(env, row, message, opts = {}) {
  * @returns {Promise<{scanned:number, sent:number, skipped:number, failed:number, retry:number, deferred:number, reclaimed:number, contended:number, superseded:number}>}
  */
 export async function runDueCheckins(rawEnv, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = clockMs();
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
   const now = opts.now || new Date().toISOString();
@@ -554,14 +1080,104 @@ export async function runDueCheckins(rawEnv, opts = {}) {
   // mid-send. Return it to the queue so it is not stranded (it may have gone out
   // once; at-least-once beats never). A NULL lease on a 'sending' row is treated
   // as expired for the same reason.
+  let hasOrphanRecurring = false;
   try {
-    const swept = await env.DB.prepare(
-      `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = NULL, last_error = 'lease_expired'
+    const sweepStmt = env.DB.prepare(
+      `UPDATE commitment_checkins
+          SET status = 'pending', lease_until = NULL, next_attempt_at = NULL,
+              last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE 'lease_expired' END
         WHERE status = 'sending' AND (lease_until IS NULL OR lease_until < ?)`
-    ).bind(now).run();
-    summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+    ).bind(now);
+    const orphanRecurringWhereSql =
+      `WHERE m.status = 'active'
+         AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
+         AND EXISTS (
+           SELECT 1 FROM commitment_checkins prev
+            WHERE prev.commitment_id = m.id
+              AND prev.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM commitment_checkins open_ck
+            WHERE open_ck.commitment_id = m.id
+              AND (
+                open_ck.status IN ('pending', 'sending')
+                OR (
+                  open_ck.status = 'awaiting_time'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM commitment_checkins newer
+                     WHERE newer.commitment_id = m.id
+                       AND newer.id <> open_ck.id
+                       AND newer.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+                       AND newer.scheduled_for >= open_ck.scheduled_for
+                  )
+                )
+              )
+         )`;
+    const orphanProbeStmt = env.DB.prepare(
+      `UPDATE commitments SET updated_at = updated_at
+        WHERE id IN (
+          SELECT m.id FROM commitments m
+           ${orphanRecurringWhereSql}
+           LIMIT 1
+        )`
+    );
+    if (typeof env.DB.batch === 'function') {
+      const [swept, orphanProbe] = await env.DB.batch([sweepStmt, orphanProbeStmt]);
+      summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+      hasOrphanRecurring = changed(orphanProbe);
+    } else {
+      const swept = await sweepStmt.run();
+      summary.reclaimed = changed(swept) ? swept.meta.changes : 0;
+      hasOrphanRecurring = changed(await orphanProbeStmt.run());
+    }
   } catch (err) {
     console.error('[checkins-cron] lease sweep failed:', safeErrorCategory(err));
+  }
+
+  // Self-heal active recurring commitments whose prior occurrence reached a terminal/pre-latched
+  // state while a post-latch rollback or materialization D1 write failed, so no recurring series stalls.
+  if (hasOrphanRecurring) {
+    try {
+      const orphans = await env.DB.prepare(
+        `SELECT m.id AS commitment_id, m.user_id, m.channel, m.recurrence, m.timezone, m.local_time, m.status AS commitment_status
+           FROM commitments m
+          WHERE m.status = 'active'
+            AND m.recurrence IS NOT NULL AND m.recurrence != '' AND m.recurrence != 'none'
+            AND EXISTS (
+              SELECT 1 FROM commitment_checkins prev
+               WHERE prev.commitment_id = m.id
+                 AND prev.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM commitment_checkins open_ck
+               WHERE open_ck.commitment_id = m.id
+                 AND (
+                   open_ck.status IN ('pending', 'sending')
+                   OR (
+                     open_ck.status = 'awaiting_time'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM commitment_checkins newer
+                        WHERE newer.commitment_id = m.id
+                          AND newer.id <> open_ck.id
+                          AND newer.status IN ('sent', 'skipped', 'failed', 'kept', 'missed', 'rescheduled')
+                          AND newer.scheduled_for >= open_ck.scheduled_for
+                     )
+                   )
+                 )
+            )
+          LIMIT ?`
+      ).bind(Math.min(limit, 25)).all();
+      for (const orphanRow of (orphans && orphans.results) || []) {
+        if (!budget.hasRoom('delivery')) break;
+        try {
+          if (await materializeNextOccurrence(env, orphanRow, now)) summary.materialized++;
+        } catch (err) {
+          console.error('[checkins-cron] recurring self-heal failed:', safeErrorCategory(err));
+        }
+      }
+    } catch (err) {
+      console.error('[checkins-cron] recurring orphan scan failed:', safeErrorCategory(err));
+    }
   }
 
   // FBQ-06: a held row (next_attempt_at in the future) is outside the scan, and
@@ -573,7 +1189,7 @@ export async function runDueCheckins(rawEnv, opts = {}) {
   const scanPage = async () => {
     const due = await env.DB.prepare(
     `SELECT c.id AS checkin_id, c.commitment_id, c.user_id, c.channel,
-            c.scheduled_for, COALESCE(c.attempts, 0) AS attempts, m.title, m.persona,
+            c.scheduled_for, COALESCE(c.attempts, 0) AS attempts, c.last_error, m.title, m.persona,
             m.recurrence, m.timezone, m.local_time, m.status AS commitment_status,
             EXISTS (SELECT 1 FROM pro_purchases pp
                      WHERE pp.user_id = c.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AS is_pro,
@@ -622,7 +1238,8 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // channel — the same push fallback applies (hasVerifiedTextChannel's SQL twin).
     const textNotPro = scanned.channel === 'text' && !Number(scanned.is_pro);
     const textUnverified = scanned.channel === 'text' && !textNotPro && !Number(scanned.phone_ok);
-    const row = (textNotPro || textUnverified) ? { ...scanned, channel: 'push' } : scanned;
+    let textPhoneConsentReset = false;
+    let row = (textNotPro || textUnverified) ? { ...scanned, channel: 'push' } : scanned;
 
     // CONSENT BY CONSTRUCTION (TCPA): text/voice cannot send without granted
     // consent, inside recipient quiet hours, or after opt-out. Push is app UX,
@@ -641,7 +1258,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
         continue;
       }
       if (gate.skip) {
-        outcome = { status: 'skipped', detail: gate.skip };
+        if (gate.fallbackToPush && row.channel === 'text') {
+          textPhoneConsentReset = true;
+          row = { ...row, channel: 'push' };
+        } else {
+          outcome = { status: 'skipped', detail: gate.skip };
+        }
+      } else if (gate.verifiedPhone) {
+        row = { ...row, _verifiedPhone: gate.verifiedPhone };
       }
     } catch (err) {
       outcome = { status: 'failed', detail: (err && err.message) || 'consent_gate_error' };
@@ -681,14 +1305,25 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // Checked AFTER the stale retire above, so a genuinely stale (>24h) night
     // check-in is parked no-shame, not deferred toward forever.
     if (!outcome && row.channel === 'text') {
+      const rawRowTz = row.timezone === null || row.timezone === undefined ? '' : String(row.timezone).trim();
+      if (rawRowTz && !isValidIanaTimezone(rawRowTz)) {
+        row = { ...row, channel: 'push' };
+      }
+    }
+    if (!outcome && row.channel === 'text') {
       const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
-      const schedHour = localHour(row.scheduled_for, guardTz);
-      const schedWasDaytime =
-        schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
-      if (schedWasDaytime && !withinUnscheduledDaytime(now, guardTz)) {
+      row = { ...row, _initialGuardTz: guardTz };
+      const schedTz = (row.timezone && String(row.timezone).trim()) || guardTz;
+      const nightOpts = {
+        scheduledISO: row.scheduled_for,
+        scheduledTz: schedTz,
+        recipientTz: guardTz,
+        isEscalation: false,
+      };
+      if (isBlockedByNightGuard(now, nightOpts)) {
         summary.deferred++;
         page.held++;
-        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
+        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => !isBlockedByNightGuard(iso, nightOpts)));
         continue;
       }
     }
@@ -704,7 +1339,8 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       try {
         claim = await env.DB.prepare(
           `UPDATE commitment_checkins SET status = 'sending', lease_until = ?, next_attempt_at = NULL
-            WHERE id = ? AND status = 'pending' AND scheduled_for <= ?`
+            WHERE id = ? AND status = 'pending' AND scheduled_for <= ?
+              AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active')`
         ).bind(leaseUntil, row.checkin_id, now).run();
       } catch (err) {
         console.error('[checkins-cron] claim failed:', safeErrorCategory(err));
@@ -716,9 +1352,18 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now });
+        outcome = await deliverCheckin(env, {
+          ...row,
+          _nowISO: now,
+          _claimLeaseUntil: claimed ? leaseUntil : null,
+          _clockMs: clockMs,
+          _startedAtMs: startedAtMs,
+        });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
+      }
+      if (outcome && outcome.detail === 'commitment_inactive') {
+        row = { ...row, commitment_status: 'inactive' };
       }
       // Name WHY a free person's text check-in could not be delivered as push.
       if (textNotPro && outcome.status === 'skipped') {
@@ -727,6 +1372,14 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       if (textUnverified && outcome.status === 'skipped') {
         outcome = { ...outcome, detail: `phone_unverified_${outcome.detail}` };
       }
+      if (textPhoneConsentReset && outcome.status === 'skipped') {
+        outcome = { ...outcome, detail: `no_consent_${outcome.detail}` };
+      }
+    }
+
+    if (outcome.status === 'superseded') {
+      summary.superseded++;
+      continue;
     }
 
     if (outcome.pushOk) tickPushOk = true;
@@ -745,8 +1398,6 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     // FBQ-05 R2: every finishing write applies only while the row is still ours
     // — 'sending' under this tick's lease, or (no claim taken) still 'pending'.
-    // A person who answered during the send moved it off 'sending'; their
-    // answer stands and the write below changes nothing.
     const ours = claimed
       ? { sql: `status = 'sending' AND lease_until = ?`, binds: [leaseUntil] }
       : { sql: `status = 'pending'`, binds: [] };
@@ -754,21 +1405,24 @@ export async function runDueCheckins(rawEnv, opts = {}) {
       // Instrument "the bro showed up" — a delivered nudge is the moat's core
       // signal (IMPROVEMENT_PLAN L1). Recorded on the send itself, whatever the
       // row says afterwards. Non-fatal; never aborts the batch.
-      await recordEvent(env, {
-        userId: row.user_id, type: EVENTS.CHECKIN_DELIVERED,
-        data: { commitment_id: row.commitment_id, channel: outcome.detail === 'push' ? 'push' : (row.channel === 'text' ? 'text' : 'push') },
-      });
+      try {
+        await recordEvent(env, {
+          userId: row.user_id, type: EVENTS.CHECKIN_DELIVERED,
+          data: { commitment_id: row.commitment_id, channel: outcome.detail === 'push' ? 'push' : (row.channel === 'text' ? 'text' : 'push') },
+        });
+      } catch { /* non-fatal */ }
     }
 
     let leftPending = false;
     let batchedNext = false;
     try {
       if (outcome.status === 'sent') {
-        const upd = env.DB.prepare(
+        const makeSentUpd = () => env.DB.prepare(
           `UPDATE commitment_checkins
               SET status = 'sent', delivered_at = ?, attempts = COALESCE(attempts,0) + 1, last_error = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
         ).bind(now, row.checkin_id, ...ours.binds);
+        const upd = makeSentUpd();
         // FBQ-09 R2: the finishing write and the next occurrence go in ONE batch
         // (one subrequest, one transaction). The finishing write stays conditional
         // on the lease; the insert only lands if it did. If the batch itself
@@ -787,36 +1441,76 @@ export async function runDueCheckins(rawEnv, opts = {}) {
             console.error('[checkins-cron] finish batch failed, writing alone:', safeErrorCategory(err));
           }
         }
-        if (!res) res = await upd.run();
+        if (!res) {
+          try {
+            res = await makeSentUpd().run();
+          } catch {
+            res = await makeSentUpd().run();
+          }
+        }
         if (changed(nextRes)) summary.materialized++;
         if (changed(res)) { summary.sent++; leftPending = true; } else summary.superseded++;
+      } else if (outcome.status === 'deferred') {
+        if (outcome.preLatchRolledBack) {
+          if (!outcome.preLatchRollbackChanged) summary.superseded++;
+          else { summary.deferred++; page.held++; }
+        } else {
+          const res = await env.DB.prepare(
+            `UPDATE commitment_checkins
+                SET status = 'pending', next_attempt_at = ?,
+                    last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END,
+                    lease_until = NULL
+              WHERE id = ? AND ${ours.sql}`
+          ).bind(outcome.until || null, row.checkin_id, ...ours.binds).run();
+          if (!changed(res)) summary.superseded++;
+          else { summary.deferred++; page.held++; }
+        }
       } else if (outcome.status === 'skipped') {
         // Terminal park, no shame, no retry storm: either no channel is available
-        // for this user, or the moment aged out (detail 'stale'). Both leave the
-        // occupancy queue and, for a recurring commitment, let the next
-        // occurrence materialize below so the rhythm continues on-beat.
+        // for this user, carrier reported opt-out, or the moment aged out (detail 'stale').
+        const nextAttempts = (Number(row.attempts) || 0) + 1;
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = 'skipped', attempts = COALESCE(attempts,0) + 1, last_error = ?, lease_until = NULL
+              SET status = 'skipped', attempts = ?, last_error = ?, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
-        ).bind(outcome.detail, row.checkin_id, ...ours.binds).run();
+        ).bind(nextAttempts, outcome.detail, row.checkin_id, ...ours.binds).run();
         if (!changed(res)) summary.superseded++;
         else { if (outcome.detail === 'stale') summary.stale++; else summary.skipped++; leftPending = true; }
+      } else if (outcome.detail === 'dispatch_lease_expired') {
+        summary.retry++;
+        const expiredErrVal = outcome.preserveAttemptMarker
+          || ((typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:')) ? row.last_error : 'dispatch_lease_expired');
+        await env.DB.prepare(
+          `UPDATE commitment_checkins
+              SET status = 'pending', last_error = ?, delivered_at = NULL, lease_until = NULL
+            WHERE id = ? AND ${ours.sql}`
+        ).bind(expiredErrVal, row.checkin_id, ...ours.binds).run();
       } else {
         // Delivery failure: bump attempts. Park as 'failed' once the retry cap
-        // is hit — OR immediately when the error is permanent (a Telnyx 4xx for
-        // a bad/unreachable number can never succeed, so retrying it two more
-        // ticks just delays the terminal park and wastes API calls).
+        // is hit — OR immediately when the error is permanent / uncertain SMS transport.
         const nextAttempts = (Number(row.attempts) || 0) + 1;
         const terminal = outcome.permanent === true || nextAttempts >= MAX_ATTEMPTS;
-        // A retry releases the claim back to 'pending' for the next tick.
+        if (terminal) summary.failed++; else summary.retry++;
+        // A retry releases the claim back to 'pending' for the next tick; preserve
+        // any frozen `__sms_attempt__:` payload across non-terminal retries unless
+        // Telnyx deterministically rejected pre-acceptance (`clearAttemptMarker`).
+        const rowPriorAttempt = (!outcome.clearAttemptMarker && typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:'))
+          ? row.last_error
+          : null;
+        const nextErrorValue = !terminal
+          ? (outcome.attemptMarker || outcome.preserveAttemptMarker || rowPriorAttempt || outcome.detail)
+          : outcome.detail;
+        const preserveD1AttemptSql = (!terminal && !outcome.clearAttemptMarker)
+          ? `CASE WHEN ? LIKE '__sms_attempt__:%' THEN ? WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE ? END`
+          : `?`;
+        const errorBinds = (!terminal && !outcome.clearAttemptMarker)
+          ? [nextErrorValue, nextErrorValue, nextErrorValue]
+          : [nextErrorValue];
         const res = await env.DB.prepare(
           `UPDATE commitment_checkins
-              SET status = ?, attempts = ?, last_error = ?, lease_until = NULL
+              SET status = ?, attempts = ?, last_error = ${preserveD1AttemptSql}, delivered_at = NULL, lease_until = NULL
             WHERE id = ? AND ${ours.sql}`
-        ).bind(terminal ? 'failed' : 'pending', nextAttempts, outcome.detail, row.checkin_id, ...ours.binds).run();
-        // A failed send still counts toward the fail streak, answered or not.
-        if (terminal) summary.failed++; else summary.retry++;
+        ).bind(terminal ? 'failed' : 'pending', nextAttempts, ...errorBinds, row.checkin_id, ...ours.binds).run();
         if (terminal && changed(res)) leftPending = true;
       }
     } catch (err) {
@@ -906,6 +1600,8 @@ const ESCALATION_LIMIT = 50;
  * @returns {Promise<{scanned:number, escalated:number, deferred:number, skipped:number, failed:number}>}
  */
 export async function runEscalations(rawEnv, opts = {}) {
+  const clockMs = (opts && typeof opts.clockMs === 'function') ? opts.clockMs : () => Date.now();
+  const startedAtMs = clockMs();
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
   const now = opts.now || new Date().toISOString();
@@ -923,7 +1619,7 @@ export async function runEscalations(rawEnv, opts = {}) {
   const staleCutoff = new Date(new Date(now).getTime() - MAX_ESCALATION_LATENESS_MIN * 60 * 1000).toISOString();
 
   const quiet = await env.DB.prepare(
-    `SELECT c.id AS checkin_id, c.commitment_id, c.user_id, c.delivered_at,
+    `SELECT c.id AS checkin_id, c.commitment_id, c.user_id, c.scheduled_for, c.delivered_at, c.last_error,
             m.title, m.persona, m.timezone AS commitment_timezone,
             COALESCE(ep.ceiling, 'text') AS ceiling,
             EXISTS (SELECT 1 FROM pro_purchases pp
@@ -948,89 +1644,151 @@ export async function runEscalations(rawEnv, opts = {}) {
     summary.scanned++;
 
     let outcome = null;
+    let claimedBeforeSend = false;
+    const rawCommitmentTz = row.commitment_timezone === null || row.commitment_timezone === undefined
+      ? ''
+      : String(row.commitment_timezone).trim();
     if (row.ceiling === 'none') {
-      // CEILING (the wedge): the person set their ladder to "just the nudge" — it
-      // is never allowed to climb to a text for them. Latch so it's never
-      // rescanned. A chosen ceiling is not a failure — it counts as skipped.
       outcome = { status: 'skipped', detail: 'ceiling_none' };
     } else if (!Number(row.is_pro)) {
-      // PRO (2026-10-01): the text follow-up is a FocusBro Pro feature. A free
-      // person's EFFECTIVE ceiling is the push nudge alone, whatever they stored
-      // (their 'text' choice is kept and starts working the moment Pro is on).
-      // Latched like a chosen ceiling — a skip, never a failure. Checked BEFORE
-      // the consent gate so a free person's phone is never even looked up.
       outcome = { status: 'skipped', detail: 'not_pro' };
+    } else if (rawCommitmentTz && !isValidIanaTimezone(rawCommitmentTz)) {
+      outcome = { status: 'skipped', detail: 'invalid_timezone' };
     } else {
-      // NIGHT GUARD (R-291) — the escalation is UNSCHEDULED, MORE intrusive
-      // outreach: a second knock on a moment the person did NOT pick for this
-      // instant (unlike the scheduled check-in at their chosen local_time). So,
-      // exactly like the return nudge, it must be held out of the middle of the
-      // night BY CONSTRUCTION. The TCPA quiet-hours gate below cannot be the only
-      // night guard: it is opt-in, and a text-consented user who never set a
-      // window has quiet_start === quiet_end → NO quiet hours — so a recovered
-      // escalation-cron outage (the #74 crons-death class this file keeps citing)
-      // could otherwise fire a 3am "still waiting on you" knock, the exact
-      // trust-breaking intrusion the LAW forbids. Read the phone's jurisdiction
-      // (the consent-row timezone — the SAME clock the quiet-hours gate uses) so
-      // the structural and legal night guards can never disagree on "night"; fall
-      // back to the commitment zone, then UTC. Outside the daytime window → defer
-      // WITHOUT latching (escalated_at stays NULL) → eligible for a later daytime
-      // tick, exactly like a quiet-hours defer and like the return nudge.
       const guardTz = await nightGuardTimezone(env, row.user_id, row.commitment_timezone);
-      if (!withinUnscheduledDaytime(now, guardTz)) {
-        // FBQ-07c: hold until daytime opens, so a night of deferred rows never fills the batch.
+      if (guardTz && !isValidIanaTimezone(String(guardTz).trim())) {
+        outcome = { status: 'skipped', detail: 'invalid_timezone' };
+      } else if (!withinUnscheduledDaytime(now, guardTz)) {
         await holdEscalation(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
         summary.deferred++; continue;
       }
 
-      // CONSENT BY CONSTRUCTION: the escalation is a text, so it passes the same
-      // TCPA gate as a text check-in. No granted consent → this user simply has
-      // no escalation ladder (latch the row so it's never rescanned). Inside
-      // quiet hours → leave untouched; a later tick escalates once the window
-      // passes. The ladder never wakes anyone up.
-      let gate;
-      try {
-        gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now });
-      } catch (err) {
-        gate = { skip: (err && err.message) || 'consent_gate_error' };
+      let gate = outcome ? { skip: outcome.detail } : null;
+      if (!gate) {
+        try {
+          gate = await evaluateContactGate(env, { userId: row.user_id, channel: 'text', nowISO: now, requireFollowupDisclosure: true });
+        } catch (err) {
+          gate = { skip: (err && err.message) || 'consent_gate_error' };
+        }
       }
       if (gate.defer) { await holdEscalation(env, row.checkin_id, gate.until); summary.deferred++; continue; }
 
       if (gate.skip) {
         outcome = { status: 'skipped', detail: gate.skip };
       } else {
+        // Claim the row under an expiring escalation_retry_after lease BEFORE any outbound Telnyx send
+        // (never writing permanent escalated_at before fetch succeeds, so pre-fetch failures recover
+        // while overlapping ticks cannot double-send and retries deduplicate via Telnyx Idempotency-Key).
+        const nowParsedMs = Date.parse(now);
+        const escClaimUntil = new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + SEND_LEASE_MIN * 60 * 1000).toISOString();
+        let claim = null;
         try {
-          // Speak in the coach's voice if this client has one — the escalation is
-          // the same conversation's second knock, so it must not switch voices
-          // mid-ladder. Self-directed clients are unchanged (own persona).
+          claim = await env.DB.prepare(
+            `UPDATE commitment_checkins SET escalation_retry_after = ? WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = '' AND (escalation_retry_after IS NULL OR escalation_retry_after <= ?) AND EXISTS (SELECT 1 FROM commitments m WHERE m.id = commitment_checkins.commitment_id AND m.status = 'active') AND COALESCE((SELECT ep.ceiling FROM escalation_prefs ep WHERE ep.user_id = commitment_checkins.user_id), 'text') != 'none' AND EXISTS (SELECT 1 FROM pro_purchases pp WHERE pp.user_id = commitment_checkins.user_id AND pp.status = 'paid' AND pp.refunded_at IS NULL) AND EXISTS (SELECT 1 FROM contact_consent cc WHERE cc.user_id = commitment_checkins.user_id AND cc.channel = 'text' AND cc.status = 'granted' AND (COALESCE(cc.consent_version, '') >= '${FOLLOWUP_CONSENT_MIN_VERSION}' OR LOWER(COALESCE(cc.consent_text, '')) LIKE '%follow-up%'))`
+          ).bind(escClaimUntil, row.checkin_id, row.delivered_at ?? null, now).run();
+        } catch (err) {
+          console.error('[checkins-cron] escalation claim failed:', safeErrorCategory(err));
+          summary.failed++;
+          continue;
+        }
+        if (!changed(claim)) continue;
+        claimedBeforeSend = true;
+
+        try {
           const distress = isDistressSignalingWord(row.title);
           const persona = distress ? 'ally' : await checkinVoice(env, row.user_id, row.persona);
-          // Seed on the per-occurrence check-in id so a recurring commitment that
-          // goes quiet each day rotates its escalation wording across days (never
-          // the same wallpaper knock twice running), while this occurrence always
-          // reads identically. Falls back to the commitment id if a check-in id is
-          // somehow absent — mirrors deliverCheckin's nudge seeding.
           const escPrefix = buildSmsCheckinPrefix({ opener: '', title: row.title, persona, seed: row.checkin_id ?? row.commitment_id, isEscalation: true });
           const escSuffix = smsReplyStopHint(escPrefix, checkinReplyHint(persona, { title: row.title }));
-          outcome = await deliverText(env, row, escPrefix, { suffix: escSuffix, nowISO: now });
+          outcome = await deliverText(env, row, escPrefix, {
+            suffix: escSuffix,
+            nowISO: now,
+            expectedPhone: gate.verifiedPhone || null,
+            checkinId: row.checkin_id || null,
+            commitmentId: row.commitment_id || null,
+            escalationClaimUntil: escClaimUntil,
+            latchMode: 'escalation',
+            isEscalation: true,
+            clockMs,
+            startedAtMs,
+          });
         } catch (err) {
           outcome = { status: 'failed', detail: (err && err.message) || 'escalation_error' };
+        }
+        if (outcome && outcome.status === 'deferred') {
+          if (!outcome.preLatchRolledBack) {
+            try {
+              await env.DB.prepare(
+                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+              ).bind(outcome.until || null, row.checkin_id).run();
+            } catch (err) {
+              console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
+            }
+          }
+          summary.deferred++;
+          continue;
+        }
+        if (outcome && outcome.status === 'superseded') {
+          try {
+            await env.DB.prepare(
+              `UPDATE commitment_checkins
+                  SET escalation_retry_after = NULL
+                WHERE id = ? AND status = 'sent' AND responded_at IS NULL
+                  AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?`
+            ).bind(row.checkin_id, escClaimUntil).run();
+          } catch (err) {
+            console.error('[checkins-cron] escalation superseded unclaim failed:', safeErrorCategory(err));
+          }
+          summary.skipped++;
+          continue;
+        }
+        if (
+          outcome
+          && (
+            outcome.detail === 'pre_send_latch_failed'
+            || outcome.detail === 'dispatch_lease_expired'
+            || outcome.uncertainEscalationRetry === true
+          )
+        ) {
+          const rowPriorEscAttempt = (!outcome.clearAttemptMarker && typeof row.last_error === 'string' && row.last_error.startsWith('__sms_attempt__:'))
+            ? row.last_error
+            : null;
+          const retryErrorValue = outcome.attemptMarker
+            || outcome.preserveAttemptMarker
+            || rowPriorEscAttempt
+            || outcome.detail;
+          const nextEscRetryISO = outcome.uncertainEscalationRetry
+            ? new Date((Number.isNaN(nowParsedMs) ? Date.now() : nowParsedMs) + 60_000).toISOString()
+            : null;
+          try {
+            const escErrSql = !outcome.clearAttemptMarker
+              ? `CASE WHEN ? LIKE '__sms_attempt__:%' THEN ? WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE ? END`
+              : `?`;
+            const escErrBinds = !outcome.clearAttemptMarker
+              ? [retryErrorValue, retryErrorValue, retryErrorValue]
+              : [retryErrorValue];
+            await env.DB.prepare(
+              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ${escErrSql} WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+            ).bind(nextEscRetryISO, ...escErrBinds, row.checkin_id).run();
+          } catch { /* lease expires naturally */ }
+          summary.failed++;
+          continue;
         }
       }
     }
 
-    // One-shot latch, whatever happened: an escalation is offered exactly once.
-    // FBQ-11b: `escalated_at` only says "never re-escalate"; whether a text
-    // actually went out is `escalation_sent_at`, written in the SAME statement and
-    // only on a successful send. The inbound reply match requires it, so a skipped
-    // or failed escalation can never be answered by a stray "yes".
+    const writeFinalEscLatch = () => env.DB.prepare(
+      `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ?, escalation_retry_after = NULL, last_error = NULL WHERE id = ? AND COALESCE(escalated_at, '') = ''`
+    ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
     try {
-      await env.DB.prepare(
-        `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ? WHERE id = ?`
-      ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
+      await writeFinalEscLatch();
     } catch (err) {
-      console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
+      try {
+        await writeFinalEscLatch();
+      } catch {
+        console.error('[checkins-cron] escalation latch failed:', safeErrorCategory(err));
+      }
     }
+    void claimedBeforeSend;
 
     if (outcome.status === 'sent') {
       summary.escalated++;
@@ -1039,7 +1797,7 @@ export async function runEscalations(rawEnv, opts = {}) {
         userId: row.user_id, type: EVENTS.CHECKIN_ESCALATED,
         data: { commitment_id: row.commitment_id, from: 'push', to: 'text' },
       });
-    } else if (outcome.status === 'skipped') {
+    } else if (outcome.status === 'skipped' || outcome.status === 'superseded') {
       summary.skipped++;
     } else {
       summary.failed++;
@@ -1259,6 +2017,51 @@ export function withinReturnDaytime(nowISO, timezone) {
  */
 export const withinUnscheduledDaytime = withinReturnDaytime;
 
+function nightAnchorKey(iso, tz) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const zone = (typeof tz === 'string' && tz.trim()) ? tz.trim() : 'UTC';
+  const h = localHour(iso, zone);
+  if (h === null || (h >= RETURN_NUDGE_DAY_START && h < RETURN_NUDGE_DAY_END)) return null;
+  const anchorDate = new Date(h < RETURN_NUDGE_DAY_START ? ms - 12 * 3600 * 1000 : ms);
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(anchorDate);
+  } catch {
+    return anchorDate.toISOString().slice(0, 10);
+  }
+}
+
+function isSameNightWindow(scheduledISO, nowISO, tz) {
+  const schedMs = Date.parse(scheduledISO);
+  const nowMs = Date.parse(nowISO);
+  if (Number.isNaN(schedMs) || Number.isNaN(nowMs)) return false;
+  const delta = nowMs - schedMs;
+  if (delta < -60 * 1000 || delta > 12 * 3600 * 1000) return false;
+  const a = nightAnchorKey(scheduledISO, tz);
+  const b = nightAnchorKey(nowISO, tz);
+  return Boolean(a && b && a === b);
+}
+
+function isBlockedInZoneNight(nowISO, scheduledISO, tz, isEscalation) {
+  const zone = (typeof tz === 'string' && tz.trim()) ? tz.trim() : 'UTC';
+  if (withinUnscheduledDaytime(nowISO, zone)) return false;
+  if (isEscalation || !scheduledISO) return true;
+  return !(!withinUnscheduledDaytime(scheduledISO, zone) && isSameNightWindow(scheduledISO, nowISO, zone));
+}
+
+function isBlockedByNightGuard(nowISO, { scheduledISO = null, scheduledTz = 'UTC', recipientTz = 'UTC', isEscalation = false } = {}) {
+  const rTz = (typeof recipientTz === 'string' && recipientTz.trim()) ? recipientTz.trim() : 'UTC';
+  const sTz = (typeof scheduledTz === 'string' && scheduledTz.trim()) ? scheduledTz.trim() : rTz;
+  if (isBlockedInZoneNight(nowISO, scheduledISO, rTz, isEscalation)) return true;
+  if (!isEscalation && rTz !== sTz && isBlockedInZoneNight(nowISO, scheduledISO, sTz, false)) return true;
+  if (!withinUnscheduledDaytime(nowISO, rTz)) {
+    if (isEscalation || !scheduledISO || withinUnscheduledDaytime(scheduledISO, sTz)) return true;
+  }
+  return false;
+}
+
 /**
  * The timezone whose civil clock every night guard reads — the SAME clock the
  * TCPA quiet-hours gate uses, so the structural and legal night guards can never
@@ -1425,25 +2228,13 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const opener = coach ? safeCoachOpener(coach.script) : '';
     const timezone = (pref && pref.timezone) || 'UTC';
 
-    // Pick a reachable channel: push first (subscribed, no TCPA), else text if
-    // consent was granted. No channel at all → nothing to reach them on. For a
-    // text we also carry the consent row's timezone — the phone's jurisdiction —
-    // because that, not the commitment zone, is the clock that locates the
-    // recipient for the night guard below.
-    let channel = null;
-    let consentTimezone = null;
+    // Dormant return nudges deliver over Push only (never unsolicited outbound SMS:
+    // the 10DLC/TCPA opt-in disclosure covers scheduled check-ins at chosen times
+    // plus one follow-up on an unanswered check-in, never multi-day dormancy texts).
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub) channel = 'push';
-    // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
-    // no push subscription is simply not reached (latched below, no SMS).
-    else if (await isProUser(env, userId)) {
-      const consented = await env.DB.prepare(
-        `SELECT timezone FROM contact_consent WHERE user_id = ? AND channel = 'text' AND status = 'granted' LIMIT 1`
-      ).bind(userId).first();
-      if (consented) { channel = 'text'; consentTimezone = consented.timezone || null; }
-    }
+    const channel = sub ? 'push' : null;
 
     if (!channel) {
       // Latch so we don't rescan every tick; resets naturally on their return.
@@ -1480,37 +2271,15 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     // consent-tz-3am SMS through whenever the two zones differed and quiet hours
     // were unset. Consent tz missing → fall back to the commitment zone (then UTC
     // inside withinReturnDaytime).
-    const guardTimezone = channel === 'text' ? (consentTimezone || timezone) : timezone;
-    if (!withinReturnDaytime(now, guardTimezone)) {
+    if (!withinReturnDaytime(now, timezone)) {
       // FBQ-07b: hold until the daytime window opens, so a night full of deferred people never fills the batch.
-      await holdReturnNudge(env, userId, nextInstantWhere(now, (iso) => withinReturnDaytime(iso, guardTimezone)));
+      await holdReturnNudge(env, userId, nextInstantWhere(now, (iso) => withinReturnDaytime(iso, timezone)));
       summary.deferred++; continue;
     }
-    if (channel === 'push') {
-      try {
-        outcome = await deliverReturnPush(env, userId, message);
-      } catch (err) {
-        outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
-      }
-    } else {
-      // Text passes the same TCPA gate as every text (consent + quiet hours). A
-      // quiet-hours defer leaves the user eligible for a later tick (no latch).
-      let gate;
-      try {
-        gate = await evaluateContactGate(env, { userId, channel: 'text', nowISO: now });
-      } catch (err) {
-        gate = { skip: (err && err.message) || 'consent_gate_error' };
-      }
-      if (gate.defer) { await holdReturnNudge(env, userId, gate.until); summary.deferred++; continue; }
-      if (gate.skip) {
-        outcome = { status: 'skipped', detail: gate.skip };
-      } else {
-        try {
-          outcome = await deliverText(env, { user_id: userId }, message, { suffix: '', nowISO: now });
-        } catch (err) {
-          outcome = { status: 'failed', detail: (err && err.message) || 'return_text_error' };
-        }
-      }
+    try {
+      outcome = await deliverReturnPush(env, userId, message);
+    } catch (err) {
+      outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
     }
 
     // Latch on any terminal outcome (sent / skipped / failed): one attempt per
@@ -1524,7 +2293,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
       await recordEvent(env, {
         userId: null, type: EVENTS.RETURN_NUDGE_SENT, data: { user_id: userId, channel },
       });
-    } else if (outcome.status === 'skipped') {
+    } else if (outcome.status === 'skipped' || outcome.status === 'superseded') {
       summary.skipped++;
     } else {
       summary.failed++;
