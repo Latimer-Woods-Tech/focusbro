@@ -27,11 +27,14 @@ const OFFLINE_ME = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(cache => Promise.all(STATIC_ASSETS.map(asset =>
-        fetch(new Request(asset, { cache: 'no-cache' })).then(res => {
-          if (!res.ok) throw new Error(asset + ' ' + res.status);
+      .then(cache => Promise.all(STATIC_ASSETS.map(path => {
+        // Absolute URL: a relative path is not a valid Request URL outside a real worker scope.
+        const asset = new URL(path, self.location.origin).href;
+        return fetch(new Request(asset, { cache: 'no-cache' })).then(res => {
+          if (!res.ok) throw new Error(path + ' ' + res.status);
           return cache.put(asset, res);
-        })))
+        });
+      }))
         .catch(err => {
           // ✅ LOGGING: SW cache failures (e.g., assets unavailable during install)
           console.warn('[SW] Cache install failed:', err.message, '— Will retry on next update');
