@@ -23,6 +23,7 @@
 import { checkinPromptCopy, checkinReplyHint, escalationCopy, isDistressSignalingWord, nextOccurrenceISO, pickRecurrence, pickPersona, returnNudgeCopy, ON_OPEN_OCCURRENCE_CONFLICT } from './accountability.js';
 import { validateCheckinScript, mapCoachPersona } from './coach-onboarding.js';
 import { sendWebPush, vapidConfigured } from './webpush.js';
+import { ensureFcmAccessToken, fcmConfigured, peekFcmAccessToken, sendFcmPush } from './fcm.js';
 import { signReplyTicket } from './checkin-reply.js';
 import { checkinActionLabels } from './me.js';
 import { evaluateContactGate, localHour, nextInstantWhere } from './consent.js';
@@ -76,8 +77,21 @@ export function sanitizeStageErrors(stageErrors) {
 /** Subrequests one tick may spend: well under the 1,000 cap, leaving room for the heartbeat + summary writes. */
 export const TICK_BUDGET = 800;
 const STAGE_RESERVE = 0.15;
-/** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 pushes, writes). */
-const ROW_MARGIN = 12;
+/** Worst-case calls one row may still make after the budget check passed (claim, lookups, <=5 Web Push, OAuth + <=3 FCM, prune, writes). */
+export const ROW_MARGIN = 24;
+const MAX_FCM_DEVICES_PER_USER = 3;
+
+/** Privacy-safe generic FCM payloads: zero commitment text and zero bearer reply ticket traverse Google's FCM relay. */
+export const FCM_GENERIC_CHECKIN_PAYLOAD = Object.freeze({
+  title: 'FocusBro',
+  body: 'Time for your check-in.',
+  data: Object.freeze({ type: 'checkin', url: '/me/' }),
+});
+export const FCM_GENERIC_RETURN_PAYLOAD = Object.freeze({
+  title: 'FocusBro',
+  body: 'Your page is open whenever you are ready.',
+  data: Object.freeze({ type: 'return_nudge', url: '/me/' }),
+});
 const BUDGET = Symbol('tickBudget');
 const REFUND_CHECKED = Symbol('tickRefundChecked');
 
@@ -286,7 +300,7 @@ export async function deliverCheckin(env, row) {
     const textOut = await deliverText(env, { ...row, _preserveTypography: Boolean(opener) }, smsPrefix, { suffix: smsSuffix, nowISO: row._nowISO });
     if (textOut.fallbackToPush) {
       const pushOut = await deliverPush(env, row, message);
-      if (pushOut.status === 'sent' || pushOut.status === 'failed') return pushOut;
+      if (pushOut.status === 'sent' || pushOut.status === 'failed' || pushOut.status === 'deferred') return pushOut;
       if (textOut.unconfiguredWithoutFlag && pushOut.detail === 'push_not_configured') {
         return { ...pushOut, status: 'skipped', detail: 'text_not_configured' };
       }
@@ -366,53 +380,235 @@ async function checkinVoice(env, userId, fallbackPersona) {
   return coach ? mapCoachPersona(coach.voice_persona) : fallbackPersona;
 }
 
-/** Deliver over Web Push to every active subscription the user has. */
+/** Query up to 3 active-session-bound mobile FCM tokens when FCM is configured; fail-open on mock DBs. */
+async function queryMobilePushTokens(env, userId, nowISO) {
+  if (!fcmConfigured(env)) return [];
+  const refNow = nowISO || new Date().toISOString();
+  try {
+    const res = await env.DB.prepare(
+      `SELECT m.token, m.platform, s.expires_at AS session_expires_at
+         FROM mobile_push_tokens m
+         INNER JOIN sessions s
+           ON s.user_id = m.user_id
+          AND s.id = m.session_id
+        WHERE m.user_id = ?
+          AND s.is_active = 1
+          AND s.revoked_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+        ORDER BY m.updated_at DESC, m.id DESC
+        LIMIT ${MAX_FCM_DEVICES_PER_USER}`
+    ).bind(userId, refNow).all();
+    return (res && res.results) || [];
+  } catch {
+    return [];
+  }
+}
+
+async function hasMobilePushToken(env, userId, nowISO) {
+  if (!fcmConfigured(env)) return false;
+  const refNow = nowISO || new Date().toISOString();
+  try {
+    const row = await env.DB.prepare(
+      `SELECT 1
+         FROM mobile_push_tokens m
+         INNER JOIN sessions s
+           ON s.user_id = m.user_id
+          AND s.id = m.session_id
+        WHERE m.user_id = ?
+          AND s.is_active = 1
+          AND s.revoked_at IS NULL
+          AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+        LIMIT 1`
+    ).bind(userId, refNow).first();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+async function pruneMobilePushTokens(env, staleTokens) {
+  if (!staleTokens.length) return;
+  try {
+    const placeholders = staleTokens.map(() => '?').join(', ');
+    await env.DB.prepare(
+      `DELETE FROM mobile_push_tokens WHERE token IN (${placeholders})`
+    ).bind(...staleTokens).run();
+  } catch { /* non-fatal */ }
+}
+
+/**
+ * Prepare active-session-verified mobile push tokens and a ready OAuth2 bearer token
+ * with zero async gap between the final D1 session join and the FCM HTTP v1 fetch.
+ * When OAuth is already cached in-isolate, uses 1 D1 query; when cold, mints OAuth
+ * first and re-queries D1 after OAuth resolves so mid-mint revocations send zero pushes.
+ */
+function resolveLookupNowISO(baseNowISO, startedAtMs, clockMs) {
+  const fn = typeof clockMs === 'function' ? clockMs : Date.now;
+  const nowVal = fn();
+  if (!baseNowISO) return new Date(nowVal).toISOString();
+  const baseMs = Date.parse(baseNowISO);
+  if (Number.isNaN(baseMs)) return new Date(nowVal).toISOString();
+  const elapsedMs = Number.isFinite(startedAtMs) ? Math.max(0, nowVal - startedAtMs) : 0;
+  return new Date(baseMs + elapsedMs).toISOString();
+}
+
+const MAX_FCM_TTL_SECONDS = 3600;
+
+/**
+ * Compute remaining seconds until the daytime window closes (e.g. 21:00 local cutoff),
+ * capped to MAX_FCM_TTL_SECONDS (3600s). Returns 0 if lookupNowISO is already outside daytime.
+ */
+function computeDaytimeFcmTtlSeconds(lookupNowISO, timezone) {
+  if (!withinReturnDaytime(lookupNowISO, timezone)) return 0;
+  const nowMs = Date.parse(lookupNowISO);
+  if (Number.isNaN(nowMs)) return MAX_FCM_TTL_SECONDS;
+  const cutoffISO = nextInstantWhere(lookupNowISO, (iso) => !withinReturnDaytime(iso, timezone));
+  if (!cutoffISO) return MAX_FCM_TTL_SECONDS;
+  const cutoffMs = Date.parse(cutoffISO);
+  if (Number.isNaN(cutoffMs)) return MAX_FCM_TTL_SECONDS;
+  const remainingSec = Math.floor((cutoffMs - nowMs) / 1000);
+  if (remainingSec <= 0) return 0;
+  return Math.min(MAX_FCM_TTL_SECONDS, remainingSec);
+}
+
+function parseD1UtcMs(ts) {
+  if (typeof ts !== 'string') return NaN;
+  const s = ts.trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+    return Date.parse(`${s.replace(' ', 'T')}Z`);
+  }
+  return Date.parse(s);
+}
+
+function filterUnexpiredMobileTokens(rows, refNowISO) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const refMs = parseD1UtcMs(refNowISO);
+  if (Number.isNaN(refMs)) return rows;
+  return rows.filter((r) => {
+    if (!r || r.session_expires_at === null || r.session_expires_at === undefined) return true;
+    const expMs = parseD1UtcMs(String(r.session_expires_at));
+    if (Number.isNaN(expMs)) return false;
+    return expMs > refMs;
+  });
+}
+
+async function prepareVerifiedMobilePushDelivery(env, userId, baseNowISO, startedAtMs, clockMs) {
+  const preInitialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  if (!fcmConfigured(env)) return { devices: [], accessToken: null, error: null, lookupNowISO: preInitialNowISO };
+  const initialRaw = await queryMobilePushTokens(env, userId, preInitialNowISO);
+  const postInitialNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const initial = filterUnexpiredMobileTokens(initialRaw, postInitialNowISO);
+  if (initial.length === 0) return { devices: [], accessToken: null, error: null, lookupNowISO: postInitialNowISO };
+
+  const cached = peekFcmAccessToken(env);
+  if (cached) {
+    return { devices: initial, accessToken: cached, error: null, lookupNowISO: postInitialNowISO };
+  }
+
+  const auth = await ensureFcmAccessToken(env, { onSubrequest: () => spendFetch(env, 1) });
+  const preVerifyNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  if (!auth.ok) {
+    return { devices: [], accessToken: null, error: auth.error || 'fcm_oauth_error', lookupNowISO: preVerifyNowISO };
+  }
+  const verifiedRaw = await queryMobilePushTokens(env, userId, preVerifyNowISO);
+  const postVerifyNowISO = resolveLookupNowISO(baseNowISO, startedAtMs, clockMs);
+  const verified = filterUnexpiredMobileTokens(verifiedRaw, postVerifyNowISO);
+  return { devices: verified, accessToken: auth.accessToken, error: null, lookupNowISO: postVerifyNowISO };
+}
+
+/** Deliver over Web Push (aes128gcm E2EE) and/or generic privacy-safe FCM HTTP v1. */
 async function deliverPush(env, row, message) {
-  if (!vapidConfigured(env)) return { status: 'skipped', detail: 'push_not_configured' };
+  const hasVapid = vapidConfigured(env);
+  const hasFcm = fcmConfigured(env);
+  if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
 
-  const subs = await env.DB.prepare(
-    `SELECT endpoint, p256dh, auth FROM push_subscriptions
-      WHERE user_id = ? AND is_active = 1`
-  ).bind(row.user_id).all();
-  const list = (subs && subs.results) || [];
-  if (list.length === 0) return { status: 'skipped', detail: 'no_subscription' };
-
-  // The notification IS the check-in. Two buttons answer it in place — the two
-  // the /me/ card leads with — so keeping a word never requires opening an app.
-  // "I did it" resolves through a one-tap ticket (a service worker has no
-  // session); "Not yet" lands on the word with the warm reschedule open. And a
-  // plain tap lands on the word itself — never the toolkit home.
-  const labels = checkinActionLabels();
-  const reply = await signReplyTicket(env.JWT_SECRET, row.checkin_id);
-  const wordUrl = `/me/?word=${encodeURIComponent(row.commitment_id)}`;
-  const payload = {
-    title: 'FocusBro',
-    body: message,
-    tag: `checkin-${row.commitment_id}`,
-    actions: [
-      { action: 'kept', title: labels.kept },
-      { action: 'not-yet', title: labels.missed },
-    ],
-    data: { type: 'checkin', commitment_id: row.commitment_id, checkin_id: row.checkin_id, url: wordUrl, reply },
-  };
-
-  let anySent = false;
+  let list = [];
+  if (hasVapid) {
+    const subs = await env.DB.prepare(
+      `SELECT endpoint, p256dh, auth FROM push_subscriptions
+        WHERE user_id = ? AND is_active = 1`
+    ).bind(row.user_id).all();
+    list = (subs && subs.results) || [];
+  }
+  let webAnySent = false;
+  let fcmAnySent = false;
   let lastErr = 'push_failed';
   const deactivate = [];
   const suspect = [];
-  // FBQ-08 R3: bounded concurrent fan-out; each send carries its own timeout, so
-  // one hung endpoint costs at most PUSH_TIMEOUT_MS, not the whole tick.
-  const results = await sendAll(env, list, payload);
-  results.forEach((r, i) => {
-    if (r.ok) anySent = true;
-    else {
-      lastErr = r.error || lastErr;
-      if (r.gone) deactivate.push(list[i].endpoint);
-      else if (r.suspect) suspect.push(list[i].endpoint);
-    }
-  });
 
-  if (anySent) return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: true };
+  if (list.length > 0) {
+    const labels = checkinActionLabels();
+    const reply = await signReplyTicket(env.JWT_SECRET, row.checkin_id);
+    const wordUrl = `/me/?word=${encodeURIComponent(row.commitment_id)}`;
+    const webPayload = {
+      title: 'FocusBro',
+      body: message,
+      tag: `checkin-${row.commitment_id}`,
+      actions: [
+        { action: 'kept', title: labels.kept },
+        { action: 'not-yet', title: labels.missed },
+      ],
+      data: { type: 'checkin', commitment_id: row.commitment_id, checkin_id: row.checkin_id, url: wordUrl, reply },
+    };
+    const results = await sendAll(env, list, webPayload);
+    results.forEach((r, i) => {
+      if (r.ok) webAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) deactivate.push(list[i].endpoint);
+        else if (r.suspect) suspect.push(list[i].endpoint);
+      }
+    });
+  }
+
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, row.user_id, row._nowISO, row._startedAtMs, row._clockMs)
+    : { devices: [], accessToken: null, error: null, lookupNowISO: resolveLookupNowISO(row._nowISO, row._startedAtMs, row._clockMs) };
+  const mobileList = mobilePrep.devices;
+  if (mobilePrep.error) lastErr = mobilePrep.error;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
+    return { status: 'skipped', detail: 'no_subscription' };
+  }
+
+  const lookupNowISO = mobilePrep.lookupNowISO || resolveLookupNowISO(row._nowISO, row._startedAtMs, row._clockMs);
+  const parsedNowMs = Date.parse(lookupNowISO);
+  const fcmNowMs = Number.isNaN(parsedNowMs) ? Date.now() : parsedNowMs;
+  const fcmTtlSeconds = row._enforceDaytimeCutoff
+    ? computeDaytimeFcmTtlSeconds(lookupNowISO, row._guardTz || row.timezone || 'UTC')
+    : MAX_FCM_TTL_SECONDS;
+  if (mobileList.length > 0 && fcmTtlSeconds <= 0) {
+    if (webAnySent) {
+      return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: webAnySent };
+    }
+    return {
+      status: 'deferred',
+      detail: 'quiet_hours',
+      until: nextInstantWhere(lookupNowISO, (iso) => withinUnscheduledDaytime(iso, row._guardTz || row.timezone || 'UTC')),
+      deactivate,
+      suspect,
+    };
+  }
+
+  if (mobileList.length > 0) {
+    const fcmGone = [];
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_CHECKIN_PAYLOAD, mobilePrep.accessToken, {
+      ttlSeconds: fcmTtlSeconds,
+      nowMs: fcmNowMs,
+    });
+    fcmResults.forEach((r, i) => {
+      if (r.ok) fcmAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) fcmGone.push(mobileList[i].token);
+      }
+    });
+    if (fcmGone.length > 0) await pruneMobilePushTokens(env, fcmGone);
+  }
+
+  if (webAnySent || fcmAnySent) {
+    return { status: 'sent', detail: 'push', deactivate, suspect, pushOk: webAnySent };
+  }
   return { status: 'failed', detail: lastErr, deactivate, suspect };
 }
 
@@ -425,6 +621,16 @@ async function sendAll(env, subs, payload) {
   spendFetch(env, subs.length);
   for (let i = 0; i < subs.length; i += PUSH_CONCURRENCY) {
     out.push(...await Promise.all(subs.slice(i, i + PUSH_CONCURRENCY).map((s) => sendWebPush(env, s, payload))));
+  }
+  return out;
+}
+
+/** sendFcmPush over `devices`, PUSH_CONCURRENCY at a time, results in input order. */
+async function sendAllFcm(env, devices, payload, accessToken, fcmOpts = {}) {
+  const out = [];
+  const opts = { ...fcmOpts, accessToken, onSubrequest: () => spendFetch(env, 1) };
+  for (let i = 0; i < devices.length; i += PUSH_CONCURRENCY) {
+    out.push(...await Promise.all(devices.slice(i, i + PUSH_CONCURRENCY).map((d) => sendFcmPush(env, d, payload, opts))));
   }
   return out;
 }
@@ -543,7 +749,9 @@ async function deliverText(env, row, message, opts = {}) {
 export async function runDueCheckins(rawEnv, opts = {}) {
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
-  const now = opts.now || new Date().toISOString();
+  const clockMs = typeof opts.clockMs === 'function' ? opts.clockMs : Date.now;
+  const startedAtMs = clockMs();
+  const now = opts.now || new Date(startedAtMs).toISOString();
   const nowMs = Date.parse(now);
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : DEFAULT_LIMIT;
   const summary = { scanned: 0, sent: 0, skipped: 0, failed: 0, retry: 0, deferred: 0, stale: 0, materialized: 0, reclaimed: 0, contended: 0, superseded: 0, skipped_for_budget: 0 };
@@ -680,15 +888,17 @@ export async function runDueCheckins(rawEnv, opts = {}) {
     // ring that wakes anyone. Read the SAME recipient clock the TCPA gate uses.
     // Checked AFTER the stale retire above, so a genuinely stale (>24h) night
     // check-in is parked no-shame, not deferred toward forever.
+    let checkinGuardTz = row.timezone || 'UTC';
+    let checkinEnforceDaytimeCutoff = false;
     if (!outcome && row.channel === 'text') {
-      const guardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
-      const schedHour = localHour(row.scheduled_for, guardTz);
-      const schedWasDaytime =
+      checkinGuardTz = await nightGuardTimezone(env, row.user_id, row.timezone);
+      const schedHour = localHour(row.scheduled_for, checkinGuardTz);
+      checkinEnforceDaytimeCutoff =
         schedHour !== null && schedHour >= RETURN_NUDGE_DAY_START && schedHour < RETURN_NUDGE_DAY_END;
-      if (schedWasDaytime && !withinUnscheduledDaytime(now, guardTz)) {
+      if (checkinEnforceDaytimeCutoff && !withinUnscheduledDaytime(now, checkinGuardTz)) {
         summary.deferred++;
         page.held++;
-        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, guardTz)));
+        await holdUntil(env, row.checkin_id, nextInstantWhere(now, (iso) => withinUnscheduledDaytime(iso, checkinGuardTz)));
         continue;
       }
     }
@@ -716,9 +926,37 @@ export async function runDueCheckins(rawEnv, opts = {}) {
 
     if (!outcome) {
       try {
-        outcome = await deliverCheckin(env, { ...row, _nowISO: now });
+        outcome = await deliverCheckin(env, {
+          ...row,
+          _nowISO: now,
+          _startedAtMs: startedAtMs,
+          _clockMs: clockMs,
+          _guardTz: checkinGuardTz,
+          _enforceDaytimeCutoff: checkinEnforceDaytimeCutoff,
+        });
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'deliver_error' };
+      }
+      if (outcome && outcome.status === 'deferred') {
+        if (outcome.suspect && outcome.suspect.length) tickSuspects.push(...outcome.suspect);
+        if (outcome.deactivate && outcome.deactivate.length) {
+          for (const endpoint of outcome.deactivate) {
+            try {
+              await env.DB.prepare('UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?').bind(endpoint).run();
+            } catch { /* non-fatal */ }
+          }
+        }
+        try {
+          await env.DB.prepare(
+            `UPDATE commitment_checkins SET status = 'pending', lease_until = NULL, next_attempt_at = ?
+              WHERE id = ? AND status = 'sending'`
+          ).bind(outcome.until || null, row.checkin_id).run();
+        } catch (err) {
+          console.error('[checkins-cron] post-claim hold failed:', safeErrorCategory(err));
+        }
+        summary.deferred++;
+        page.held++;
+        continue;
       }
       // Name WHY a free person's text check-in could not be delivered as push.
       if (textNotPro && outcome.status === 'skipped') {
@@ -1313,40 +1551,88 @@ async function holdReturnNudge(env, userId, until) {
   } catch { /* best-effort */ }
 }
 
-/** Deliver the return nudge over Web Push to every active subscription. */
-async function deliverReturnPush(env, userId, message) {
-  if (!vapidConfigured(env)) return { status: 'skipped', detail: 'push_not_configured' };
-  const subs = await env.DB.prepare(
-    `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? AND is_active = 1`
-  ).bind(userId).all();
-  const list = (subs && subs.results) || [];
-  if (list.length === 0) return { status: 'skipped', detail: 'no_subscription' };
+/** Deliver the return nudge over Web Push and/or generic privacy-safe FCM HTTP v1. */
+async function deliverReturnPush(env, userId, message, nowISO, startedAtMs, clockMs, guardTimezone = 'UTC') {
+  const hasVapid = vapidConfigured(env);
+  const hasFcm = fcmConfigured(env);
+  if (!hasVapid && !hasFcm) return { status: 'skipped', detail: 'push_not_configured' };
 
-  const payload = {
-    title: 'FocusBro',
-    body: message,
-    tag: 'return-nudge',
-    data: { type: 'return_nudge', url: RETURN_NUDGE_DEEPLINK },
-  };
-  let anySent = false;
+  let list = [];
+  if (hasVapid) {
+    const subs = await env.DB.prepare(
+      `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ? AND is_active = 1`
+    ).bind(userId).all();
+    list = (subs && subs.results) || [];
+  }
+  let webAnySent = false;
+  let fcmAnySent = false;
   let lastErr = 'push_failed';
   const suspects = [];
-  const results = await sendAll(env, list, payload);
-  for (let i = 0; i < results.length; i++) {
-    const r = results[i];
-    if (r.ok) anySent = true;
-    else {
-      lastErr = r.error || lastErr;
-      if (r.suspect) suspects.push(list[i].endpoint);
-      if (r.gone) {
-        try {
-          await env.DB.prepare(`UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?`).bind(list[i].endpoint).run();
-        } catch { /* non-fatal */ }
+
+  if (list.length > 0) {
+    const payload = {
+      title: 'FocusBro',
+      body: message,
+      tag: 'return-nudge',
+      data: { type: 'return_nudge', url: RETURN_NUDGE_DEEPLINK },
+    };
+    const results = await sendAll(env, list, payload);
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.ok) webAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.suspect) suspects.push(list[i].endpoint);
+        if (r.gone) {
+          try {
+            await env.DB.prepare(`UPDATE push_subscriptions SET is_active = 0 WHERE endpoint = ?`).bind(list[i].endpoint).run();
+          } catch { /* non-fatal */ }
+        }
       }
     }
+    await settleSuspects(env, suspects, webAnySent);
   }
-  await settleSuspects(env, suspects, anySent);
-  return anySent ? { status: 'sent', detail: 'push' } : { status: 'failed', detail: lastErr };
+
+  const mobilePrep = hasFcm
+    ? await prepareVerifiedMobilePushDelivery(env, userId, nowISO, startedAtMs, clockMs)
+    : { devices: [], accessToken: null, error: null, lookupNowISO: resolveLookupNowISO(nowISO, startedAtMs, clockMs) };
+  const mobileList = mobilePrep.devices;
+  if (mobilePrep.error) lastErr = mobilePrep.error;
+  if (list.length === 0 && mobileList.length === 0 && !mobilePrep.error) {
+    return { status: 'skipped', detail: 'no_subscription' };
+  }
+
+  const lookupNowISO = mobilePrep.lookupNowISO || resolveLookupNowISO(nowISO, startedAtMs, clockMs);
+  const parsedNowMs = Date.parse(lookupNowISO);
+  const fcmNowMs = Number.isNaN(parsedNowMs) ? Date.now() : parsedNowMs;
+  const fcmTtlSeconds = computeDaytimeFcmTtlSeconds(lookupNowISO, guardTimezone);
+  if (mobileList.length > 0 && fcmTtlSeconds <= 0) {
+    if (webAnySent) return { status: 'sent', detail: 'push' };
+    return {
+      status: 'deferred',
+      detail: 'quiet_hours',
+      until: nextInstantWhere(lookupNowISO, (iso) => withinReturnDaytime(iso, guardTimezone)),
+    };
+  }
+
+  if (mobileList.length > 0) {
+    const fcmGone = [];
+    const fcmResults = await sendAllFcm(env, mobileList, FCM_GENERIC_RETURN_PAYLOAD, mobilePrep.accessToken, {
+      ttlSeconds: fcmTtlSeconds,
+      nowMs: fcmNowMs,
+    });
+    for (let i = 0; i < fcmResults.length; i++) {
+      const r = fcmResults[i];
+      if (r.ok) fcmAnySent = true;
+      else {
+        lastErr = r.error || lastErr;
+        if (r.gone) fcmGone.push(mobileList[i].token);
+      }
+    }
+    if (fcmGone.length > 0) await pruneMobilePushTokens(env, fcmGone);
+  }
+
+  return (webAnySent || fcmAnySent) ? { status: 'sent', detail: 'push' } : { status: 'failed', detail: lastErr };
 }
 
 /**
@@ -1362,7 +1648,9 @@ async function deliverReturnPush(env, userId, message) {
 export async function runReturnNudges(rawEnv, opts = {}) {
   const budget = opts.budget || makeTickBudget();
   const env = meterEnv(rawEnv, budget);
-  const now = opts.now || new Date().toISOString();
+  const clockMs = typeof opts.clockMs === 'function' ? opts.clockMs : Date.now;
+  const startedAtMs = clockMs();
+  const now = opts.now || new Date(startedAtMs).toISOString();
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : RETURN_NUDGE_LIMIT;
   const quietDays = Number(opts.quietDays) > 0 ? Number(opts.quietDays) : RETURN_NUDGE_QUIET_DAYS;
   const summary = { scanned: 0, nudged: 0, deferred: 0, skipped: 0, failed: 0, skipped_for_budget: 0 };
@@ -1435,7 +1723,7 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     const sub = await env.DB.prepare(
       `SELECT 1 FROM push_subscriptions WHERE user_id = ? AND is_active = 1 LIMIT 1`
     ).bind(userId).first();
-    if (sub) channel = 'push';
+    if (sub || await hasMobilePushToken(env, userId, resolveLookupNowISO(now, startedAtMs, clockMs))) channel = 'push';
     // PRO (2026-10-01): the text fallback is a Pro feature — a free person with
     // no push subscription is simply not reached (latched below, no SMS).
     else if (await isProUser(env, userId)) {
@@ -1488,9 +1776,14 @@ export async function runReturnNudges(rawEnv, opts = {}) {
     }
     if (channel === 'push') {
       try {
-        outcome = await deliverReturnPush(env, userId, message);
+        outcome = await deliverReturnPush(env, userId, message, now, startedAtMs, clockMs, guardTimezone);
       } catch (err) {
         outcome = { status: 'failed', detail: (err && err.message) || 'return_push_error' };
+      }
+      if (outcome && outcome.status === 'deferred') {
+        await holdReturnNudge(env, userId, outcome.until);
+        summary.deferred++;
+        continue;
       }
     } else {
       // Text passes the same TCPA gate as every text (consent + quiet hours). A

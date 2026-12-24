@@ -1,41 +1,48 @@
 // ════════════════════════════════════════════════════════════
-// FOCUSBRO — WEB PUSH SUBSCRIPTION INTAKE  (Contender #10, Phase A)
+// FOCUSBRO — WEB PUSH & MOBILE DEVICE PUSH INTAKE
 // ════════════════════════════════════════════════════════════
-// The delivery half of the push channel already exists: checkins-cron.js reads
-// `push_subscriptions` and webpush.js sends an RFC 8291 payload. But nothing
-// reachable ever WROTE a `push_subscriptions` row — the intake routes lived in
-// extended-routes.js, which is imported but never mounted. Result: the cron
-// always found `no_subscription` and every push check-in silently no-op'd.
+// Mounts browser Web Push subscription routes and authenticated mobile FCM
+// device token registration routes on the shared Worker router:
 //
-// This module mounts the two routes that make the push channel real, using the
-// same ctx-injection pattern as registerAccountabilityRoutes so the module-
-// private helpers (getAuthToken, verifyToken, jsonResponse, generateUUID) stay
-// the single source of auth truth:
-//
-//   GET  /vapid/public-key      — hands the browser the VAPID public key so it
-//                                 can build a PushSubscription.
-//   POST /notifications/subscribe   — stores that subscription (upsert on the
-//                                 unique endpoint) so the cron can deliver to it.
-//   DELETE /notifications/subscribe — a user-initiated unsubscribe (soft).
-//
-// Follow-up (P1): swap webpush.js + this intake for @latimer-woods-tech/push
-// so FocusBro stops re-implementing the shared Web Push + FCM surface.
+//   GET    /vapid/public-key        — browser VAPID public key
+//   POST   /notifications/subscribe — upsert browser PushSubscription
+//   DELETE /notifications/subscribe — soft-deactivate browser PushSubscription
+//   POST   /api/push/device         — upsert Android/iOS FCM token bound to user + session
+//   DELETE /api/push/device         — delete mobile FCM token(s) for user / session
 // ════════════════════════════════════════════════════════════
 
 import { isAllowedPushEndpoint } from './webpush.js';
 
-/** Max ACTIVE subscriptions per user; a newer one retires the oldest (FBQ-08 R2). */
+/** Max ACTIVE browser subscriptions per user; a newer one retires the oldest (FBQ-08 R2). */
 export const MAX_ACTIVE_SUBSCRIPTIONS = 5;
+/** Max registered mobile FCM tokens retained per user (3 devices). */
+export const MAX_MOBILE_DEVICES_PER_USER = 3;
+export const MIN_DEVICE_TOKEN_LEN = 20;
+export const MAX_DEVICE_TOKEN_LEN = 4096;
+export const ALLOWED_MOBILE_PLATFORMS = Object.freeze(['android', 'ios']);
+
 const MAX_KEY_LEN = 256;
 const MAX_LABEL_LEN = 100;
 
+function parseMobileDeviceToken(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < MIN_DEVICE_TOKEN_LEN || trimmed.length > MAX_DEVICE_TOKEN_LEN) {
+    return null;
+  }
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 /**
- * Register the Web Push subscription intake routes on the shared router.
+ * Register the Web Push and mobile FCM device intake routes on the shared router.
  *
  * @param {import('itty-router').RouterType} router  The mounted main router.
  * @param {object} ctx  Injected module-private helpers from index.js.
  * @param {(request: Request) => string|null} ctx.getAuthToken
- * @param {(token: string, jwtSecret: string) => Promise<{sub:string}|null>} ctx.verifyToken
+ * @param {(token: string, jwtSecret: string, env?: object) => Promise<{sub:string, sid?:string}|null>} ctx.verifyToken
  * @param {(data: unknown, status?: number) => Response} ctx.jsonResponse
  * @param {() => string} ctx.generateUUID
  */
@@ -46,8 +53,12 @@ export function registerPushRoutes(router, ctx) {
     const token = getAuthToken(request);
     if (!token) return { error: jsonResponse({ error: 'Unauthorized' }, 401) };
     const payload = await verifyToken(token, env.JWT_SECRET, env);
-    if (!payload) return { error: jsonResponse({ error: 'Invalid token' }, 401) };
-    return { userId: payload.sub };
+    if (!payload || !payload.sub) return { error: jsonResponse({ error: 'Invalid token' }, 401) };
+    return {
+      userId: payload.sub,
+      sessionId: payload.sid || null,
+      authToken: token,
+    };
   }
 
   // ── GET /vapid/public-key — the browser needs this to build a subscription ──
@@ -58,8 +69,6 @@ export function registerPushRoutes(router, ctx) {
   });
 
   // ── POST /notifications/subscribe — store (or refresh) a push subscription ──
-  // Upsert keyed on the unique endpoint: a returning device re-activates its row
-  // and re-points it at the current user rather than creating a duplicate.
   router.post('/notifications/subscribe', async (request, env) => {
     const auth = await requireUser(request, env);
     if (auth.error) return auth.error;
@@ -71,8 +80,6 @@ export function registerPushRoutes(router, ctx) {
     if (!subscription || !subscription.endpoint || !keys || !keys.p256dh || !keys.auth) {
       return jsonResponse({ error: 'Invalid subscription data' }, 400);
     }
-    // FBQ-08 R1: only https endpoints on known push-service hosts, bounded sizes.
-    // Anything else would make the cron POST to a host the caller chose.
     if (!isAllowedPushEndpoint(subscription.endpoint)
         || typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string'
         || keys.p256dh.length > MAX_KEY_LEN || keys.auth.length > MAX_KEY_LEN) {
@@ -99,8 +106,6 @@ export function registerPushRoutes(router, ctx) {
         keys.auth,
         label
       ).run();
-      // FBQ-08 R2: keep the newest N active rows (the one just written always
-      // survives); retire the rest, oldest first. Soft — never rejects a device.
       await env.DB.prepare(
         `UPDATE push_subscriptions SET is_active = 0
           WHERE user_id = ? AND is_active = 1 AND id NOT IN (
@@ -130,6 +135,123 @@ export function registerPushRoutes(router, ctx) {
       ).bind(auth.userId, endpoint).run();
     } catch {
       return jsonResponse({ error: 'Failed to unsubscribe' }, 500);
+    }
+
+    return jsonResponse({ success: true }, 200);
+  });
+
+  // ── POST /api/push/device — register or refresh mobile FCM token ──
+  router.post('/api/push/device', async (request, env) => {
+    const auth = await requireUser(request, env);
+    if (auth.error) return auth.error;
+
+    let body;
+    try { body = await request.json(); } catch { body = null; }
+    const platform = body && body.platform;
+    if (typeof platform !== 'string' || !ALLOWED_MOBILE_PLATFORMS.includes(platform)) {
+      return jsonResponse({ error: 'Invalid platform' }, 400);
+    }
+    const deviceToken = parseMobileDeviceToken(body && body.token);
+    if (!deviceToken) {
+      return jsonResponse({ error: 'Invalid device token' }, 400);
+    }
+
+    if (!auth.sessionId) {
+      return jsonResponse({ error: 'Invalid token' }, 401);
+    }
+    const nowISO = new Date().toISOString();
+
+    try {
+      const upsertStmt = env.DB.prepare(
+        `INSERT INTO mobile_push_tokens (user_id, token, platform, session_id, created_at, updated_at)
+         SELECT ?, ?, ?, ?, datetime(?), datetime(?)
+          WHERE EXISTS (
+            SELECT 1
+              FROM users u
+              INNER JOIN sessions s ON s.user_id = u.id
+             WHERE u.id = ?
+               AND u.is_active = 1
+               AND s.id = ?
+               AND s.is_active = 1
+               AND s.revoked_at IS NULL
+               AND (s.expires_at IS NULL OR datetime(s.expires_at) > datetime(?))
+          )
+         ON CONFLICT(token) DO UPDATE SET
+           user_id    = excluded.user_id,
+           platform   = excluded.platform,
+           session_id = excluded.session_id,
+           updated_at = excluded.updated_at`
+      ).bind(
+        auth.userId,
+        deviceToken,
+        platform,
+        auth.sessionId,
+        nowISO,
+        nowISO,
+        auth.userId,
+        auth.sessionId,
+        nowISO
+      );
+
+      const trimStmt = env.DB.prepare(
+        `DELETE FROM mobile_push_tokens
+          WHERE user_id = ?
+            AND id NOT IN (
+              SELECT id FROM mobile_push_tokens
+               WHERE user_id = ?
+               ORDER BY (token = ?) DESC, updated_at DESC, id DESC
+               LIMIT ${MAX_MOBILE_DEVICES_PER_USER})`
+      ).bind(auth.userId, auth.userId, deviceToken);
+
+      let upsertRes;
+      if (typeof env.DB.batch === 'function') {
+        const batchResults = await env.DB.batch([upsertStmt, trimStmt]);
+        upsertRes = Array.isArray(batchResults) ? batchResults[0] : null;
+      } else {
+        upsertRes = await upsertStmt.run();
+        await trimStmt.run();
+      }
+
+      const changes = upsertRes && upsertRes.meta && typeof upsertRes.meta.changes === 'number'
+        ? upsertRes.meta.changes
+        : null;
+      if (changes === 0) {
+        return jsonResponse({ error: 'Invalid token' }, 401);
+      }
+    } catch {
+      return jsonResponse({ error: 'Failed to register device' }, 500);
+    }
+
+    return jsonResponse({ success: true, platform }, 200);
+  });
+
+  // ── DELETE /api/push/device — unregister mobile FCM token or current session tokens ──
+  router.delete('/api/push/device', async (request, env) => {
+    const auth = await requireUser(request, env);
+    if (auth.error) return auth.error;
+
+    let body = null;
+    try { body = await request.json(); } catch { body = null; }
+
+    try {
+      if (body && body.token !== undefined) {
+        const deviceToken = parseMobileDeviceToken(body.token);
+        if (!deviceToken) {
+          return jsonResponse({ error: 'Invalid device token' }, 400);
+        }
+        await env.DB.prepare(
+          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND token = ?`
+        ).bind(auth.userId, deviceToken).run();
+      } else {
+        if (!auth.sessionId) {
+          return jsonResponse({ error: 'Invalid token' }, 401);
+        }
+        await env.DB.prepare(
+          `DELETE FROM mobile_push_tokens WHERE user_id = ? AND session_id = ?`
+        ).bind(auth.userId, auth.sessionId).run();
+      }
+    } catch {
+      return jsonResponse({ error: 'Failed to remove device' }, 500);
     }
 
     return jsonResponse({ success: true }, 200);
