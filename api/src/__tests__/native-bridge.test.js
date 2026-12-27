@@ -16,7 +16,7 @@ import { renderMePage, checkinActionLabels } from '../me.js';
 
 const repo = (p) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
 const env = { BUILD_SHA: 'abc1234', DB: undefined };
-const ctx = { waitUntil() {}, passThroughOnException() {} };
+const ctx = { waitUntil() { }, passThroughOnException() { } };
 const get = (path) => worker.fetch(new Request(`https://focusbro.net${path}`), env, ctx);
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -37,7 +37,7 @@ function makeDoc() {
 function boot({ native = true, platform = 'android', commitments = [], status = 200, display = 'granted', exact = 'granted', hasWakeLock = false, confirm = true } = {}) {
   const doc = makeDoc();
   const listeners = {};
-  const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() {} }); };
+  const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() { } }); };
   const LN = {
     pending: [],
     scheduled: null,
@@ -68,13 +68,13 @@ function boot({ native = true, platform = 'android', commitments = [], status = 
     document: doc,
     navigator,
     fetch,
-    console: { warn() {} },
+    console: { warn() { } },
     localStorage: { s: {}, getItem(k) { return this.s[k] ?? null; }, setItem(k, v) { this.s[k] = String(v); } },
     location: { origin: 'https://focusbro.net', assign: (u) => assigned.push(u) },
     URL,
     confirm: vi.fn(() => confirm),
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
-    clearTimeout: () => {},
+    clearTimeout: () => { },
     Capacitor: native ? {
       isNativePlatform: () => true,
       getPlatform: () => platform,
@@ -240,10 +240,14 @@ describe('check-in schedule (device sync)', () => {
   it('registers the two answers on the notification, in the words the /me/ card uses', () => {
     const b = boot();
     const labels = checkinActionLabels();
-    expect(b.LN.registerActionTypes).toHaveBeenCalledWith({ types: [{ id: 'checkin', actions: [
-      { id: 'kept', title: labels.kept },
-      { id: 'not-yet', title: labels.missed },
-    ] }] });
+    expect(b.LN.registerActionTypes).toHaveBeenCalledWith({
+      types: [{
+        id: 'checkin', actions: [
+          { id: 'kept', title: labels.kept },
+          { id: 'not-yet', title: labels.missed },
+        ]
+      }]
+    });
   });
 
   it('"I did it" on the notification answers through the in-app route and opens nothing', async () => {
@@ -370,6 +374,46 @@ describe('background soundscape + keep-awake', () => {
       { op: 'haptic', style: 'success' },
       { op: 'requestReview', keptCount: 3 },
     ]);
+  });
+
+  it('/me/ resolve() triggers FocusBroNative.onWordKept ONLY for ok kept responses when recorded !== false', async () => {
+    const html = renderMePage();
+    const fnMatch = html.match(/function resolve\(id, outcome, extra\) \{[\s\S]*?\n  \}/);
+    expect(fnMatch, 'resolve() found in renderMePage()').not.toBeNull();
+
+    const runResolve = async (outcome, fetchResp) => {
+      const onWordKept = vi.fn();
+      const stubWin = {
+        CSS: { escape: (s) => s },
+        setTimeout: () => {},
+        FocusBroNative: { onWordKept },
+      };
+      const stubDoc = { querySelector: () => null };
+      const stubFetch = vi.fn(() => Promise.resolve({
+        ok: fetchResp.ok,
+        json: () => Promise.resolve(fetchResp.body),
+      }));
+      const fn = new Function(
+        'window', 'document', 'CSS', 'fetch', 'authHeaders', 'loadStreak', 'loadKept', 'loadList',
+        `${fnMatch[0]}\nreturn resolve;`
+      )(stubWin, stubDoc, stubWin.CSS, stubFetch, () => ({}), () => {}, () => {}, () => {});
+      fn('w1', outcome);
+      await new Promise((r) => setTimeout(r, 0));
+      return onWordKept;
+    };
+
+    const kept3 = await runResolve('kept', { ok: true, body: { recorded: true, streak: { total_kept: 3 } } });
+    expect(kept3).toHaveBeenCalledTimes(1);
+    expect(kept3).toHaveBeenCalledWith(3);
+
+    const recordedFalse = await runResolve('kept', { ok: true, body: { recorded: false, streak: { total_kept: 3 } } });
+    expect(recordedFalse).not.toHaveBeenCalled();
+
+    const notYet = await runResolve('not_yet', { ok: true, body: { recorded: true, streak: { total_kept: 3 } } });
+    expect(notYet).not.toHaveBeenCalled();
+
+    const failed = await runResolve('kept', { ok: false, body: { error: 'boom' } });
+    expect(failed).not.toHaveBeenCalled();
   });
 });
 
