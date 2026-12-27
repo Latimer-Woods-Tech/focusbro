@@ -250,3 +250,42 @@ describe('iOS APP-LOCK1 Mechanism A — SceneDelegate & Xcode project.pbxproj re
     }
   });
 });
+
+describe('iOS App Store readiness — automatic signing, export compliance, and background audio', () => {
+  it('project.pbxproj has no explicit CODE_SIGN_IDENTITY and targets iPhone-only (TARGETED_DEVICE_FAMILY = 1) for v0.1.0', () => {
+    const pbx = readFileSync(PBXPROJ_PATH, 'utf8');
+    expect(pbx).toContain('CODE_SIGN_STYLE = Automatic;');
+    expect(pbx).not.toMatch(/CODE_SIGN_IDENTITY\s*=/);
+    expect(pbx).toContain('TARGETED_DEVICE_FAMILY = 1;');
+    expect(pbx).not.toContain('TARGETED_DEVICE_FAMILY = "1,2"');
+    expect(pbx).toContain('PrivacyInfo.xcprivacy in Resources');
+  });
+
+  it('Info.plist declares ITSAppUsesNonExemptEncryption = false so TestFlight builds clear export compliance automatically', () => {
+    const plist = readIosFile('Info.plist');
+    expect(plist).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\s*<false\s*\/>/);
+  });
+
+  it('AppDelegate.swift configures AVAudioSession category .playback to back UIBackgroundModes audio', () => {
+    const plist = readIosFile('Info.plist');
+    expect(plist).toContain('<key>UIBackgroundModes</key>');
+    expect(plist).toContain('<string>audio</string>');
+
+    const appDelegate = readIosFile('AppDelegate.swift');
+    expect(appDelegate).toContain('import AVFoundation');
+    expect(appDelegate).toContain('AVAudioSession.sharedInstance()');
+    expect(appDelegate).toMatch(/setCategory\(\s*\.playback/);
+  });
+
+  it('make-ios-screenshots.mjs bounds headline/subtitle lengths so no 1290px slide clips', () => {
+    const src = readFileSync(resolve(REPO_ROOT, 'mobile/store/make-ios-screenshots.mjs'), 'utf8');
+    expect(src).toContain('MAX_HEADLINE_CHARS = 26');
+    expect(src).toContain('MAX_SUB_CHARS = 48');
+    for (const m of src.matchAll(/headline:\s*'([^']+)'/g)) {
+      expect(m[1].length, `headline too long: ${m[1]}`).toBeLessThanOrEqual(26);
+    }
+    for (const m of src.matchAll(/sub:\s*'([^']+)'/g)) {
+      expect(m[1].length, `sub too long: ${m[1]}`).toBeLessThanOrEqual(48);
+    }
+  });
+});
