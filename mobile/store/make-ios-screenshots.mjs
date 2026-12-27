@@ -18,6 +18,9 @@ const WIDTH = 1290;
 const HEIGHT = 2796;
 const BG = { r: 10, g: 14, b: 39 }; // #0a0e27 (FocusBro shell ground)
 
+export const MAX_HEADLINE_CHARS = 26;
+export const MAX_SUB_CHARS = 48;
+
 // 6-slide narrative approved in FocusBro iOS confab (zero prices, Pro, AI, or medical claims)
 export const SLIDES = [
   {
@@ -45,21 +48,21 @@ export const SLIDES = [
     src: '05-sounds.png',
     out: '04-sounds.png',
     eyebrow: 'BACKGROUND AUDIO',
-    headline: 'Soundscapes that keep playing',
-    sub: 'Rain, café, fireplace, and Focus Radio with screen off.',
+    headline: 'Sounds that keep playing',
+    sub: 'Rain, café, and Focus Radio with screen off.',
   },
   {
     src: '03-momentum.png',
     out: '05-momentum.png',
     eyebrow: 'QUIET PROOF',
-    headline: 'Count only the words you keep',
+    headline: 'Count the words you keep',
     sub: 'No streak guilt. Just your two-week momentum.',
   },
   {
     src: '07-breathing.png',
     out: '06-breathing.png',
     eyebrow: 'WHEN YOU NEED A RESET',
-    headline: 'Breathing and grounding built in',
+    headline: 'Breathing & grounding',
     sub: 'Box, 4-7-8, and 5-4-3-2-1 resets in one tap.',
   },
 ];
@@ -74,12 +77,18 @@ function escapeXml(str) {
 }
 
 function makeHeaderSvg({ eyebrow, headline, sub }) {
+  if (headline.length > MAX_HEADLINE_CHARS) {
+    throw new Error(`Headline exceeds ${MAX_HEADLINE_CHARS} chars (would clip on 1290px canvas): "${headline}"`);
+  }
+  if (sub.length > MAX_SUB_CHARS) {
+    throw new Error(`Subtitle exceeds ${MAX_SUB_CHARS} chars (would clip on 1290px canvas): "${sub}"`);
+  }
   return Buffer.from(`
     <svg width="${WIDTH}" height="520" xmlns="http://www.w3.org/2000/svg">
       <rect width="100%" height="100%" fill="#0a0e27"/>
       <text x="645" y="130" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="34" font-weight="700" letter-spacing="6" fill="#14b8a6">${escapeXml(eyebrow)}</text>
-      <text x="645" y="245" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="76" font-weight="700" fill="#f8fafc">${escapeXml(headline)}</text>
-      <text x="645" y="330" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="42" font-weight="400" fill="#cbd5e1">${escapeXml(sub)}</text>
+      <text x="645" y="245" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="64" font-weight="700" fill="#f8fafc">${escapeXml(headline)}</text>
+      <text x="645" y="330" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="36" font-weight="400" fill="#cbd5e1">${escapeXml(sub)}</text>
     </svg>
   `);
 }

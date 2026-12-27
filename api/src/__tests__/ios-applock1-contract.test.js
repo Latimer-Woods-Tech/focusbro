@@ -276,4 +276,16 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(appDelegate).toContain('AVAudioSession.sharedInstance()');
     expect(appDelegate).toMatch(/setCategory\(\s*\.playback/);
   });
+
+  it('make-ios-screenshots.mjs bounds headline/subtitle lengths so no 1290px slide clips', () => {
+    const src = readFileSync(resolve(REPO_ROOT, 'mobile/store/make-ios-screenshots.mjs'), 'utf8');
+    expect(src).toContain('MAX_HEADLINE_CHARS = 26');
+    expect(src).toContain('MAX_SUB_CHARS = 48');
+    for (const m of src.matchAll(/headline:\s*'([^']+)'/g)) {
+      expect(m[1].length, `headline too long: ${m[1]}`).toBeLessThanOrEqual(26);
+    }
+    for (const m of src.matchAll(/sub:\s*'([^']+)'/g)) {
+      expect(m[1].length, `sub too long: ${m[1]}`).toBeLessThanOrEqual(48);
+    }
+  });
 });
