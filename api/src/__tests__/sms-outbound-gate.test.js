@@ -372,7 +372,7 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     expect(isSmsOutboundEnabled({ SMS_OUTBOUND_ENABLED: '1' })).toBe(true);
   });
 
-  (DatabaseSync ? it : it.skip)('sendOtpSms works when off AND enforces global 200/day & 2500/mo segment caps', async () => {
+  (DatabaseSync ? it : it.skip)('sendOtpSms works when off AND enforces global 1000/day & 15000/mo segment caps', async () => {
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
     const db = makeMigratedD1();
@@ -380,10 +380,10 @@ describe('wrangler.toml production SMS_OUTBOUND_ENABLED pin (FOCUSBRO-SMS-LIVE1 
     const env = { ...TELNYX_BASE, DB: db, SMS_OUTBOUND_ENABLED: '0' };
     expect(await sendOtpSms(env, '+15557650001', 'FocusBro: Your code is 123456.', undefined, { scopeKey: 'u-otp', nowISO: DAYTIME })).toBe(true);
     expect(telnyxCalls(spy)).toHaveLength(1);
-    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 200 WHERE scope = 'global' AND bucket_date = '2026-07-06'`);
+    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 1000 WHERE scope = 'global' AND bucket_date = '2026-07-06'`);
     expect(await sendOtpSms(env, '+15557650999', 'FocusBro: Your code is 654321.', undefined, { scopeKey: 'g999', nowISO: DAYTIME })).toBe(false);
     expect(telnyxCalls(spy)).toHaveLength(1);
-    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 1 WHERE scope = 'global' AND bucket_date = '2026-07-06'; UPDATE sms_send_counters SET segments = 2500 WHERE scope = 'global' AND bucket_date = '2026-07'`);
+    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 1 WHERE scope = 'global' AND bucket_date = '2026-07-06'; UPDATE sms_send_counters SET segments = 15000 WHERE scope = 'global' AND bucket_date = '2026-07'`);
     expect(await sendOtpSms(env, '+15557650998', 'FocusBro: Your code is 111222.', undefined, { scopeKey: 'g998', nowISO: DAYTIME })).toBe(false);
     expect(telnyxCalls(spy)).toHaveLength(1);
   });
@@ -519,7 +519,7 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     }
   });
 
-  it('enforces 5/user/day, 60/user/30d, 200/global/day, 2500/global/month and logs cap_warning at 2000/mo', async () => {
+  it('enforces 5/user/day, 60/user/30d, 1000/global/day, 15000/global/month and logs cap_warning at 12000/mo', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const env = { DB: db };
@@ -531,11 +531,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       for (let i = 0; i < 5; i++) expect((await reserveSmsSegments(env, { scopeKey: 'u1', segments: 1, nowISO: iso })).allowed).toBe(true);
     }
     expect(await reserveSmsSegments(env, { scopeKey: 'u1', segments: 1, nowISO: '2026-07-13T12:00:00.000Z' })).toMatchObject({ allowed: false, cap: 'user_30d' });
-    db.sqlite.exec(`DELETE FROM sms_send_counters; INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07-06', 200)`);
+    db.sqlite.exec(`DELETE FROM sms_send_counters; INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07-06', 1000)`);
     expect(await reserveSmsSegments(env, { scopeKey: 'u2', segments: 1, nowISO: DAYTIME })).toMatchObject({ allowed: false, cap: 'global_daily' });
-    db.sqlite.exec(`DELETE FROM sms_send_counters; INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07', 1999)`);
+    db.sqlite.exec(`DELETE FROM sms_send_counters; INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments) VALUES ('global', 'all', '2026-07', 11999)`);
     expect((await reserveSmsSegments(env, { scopeKey: 'u2', segments: 1, nowISO: DAYTIME })).allowed).toBe(true);
-    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 2500 WHERE scope = 'global' AND bucket_date = '2026-07'`);
+    db.sqlite.exec(`UPDATE sms_send_counters SET segments = 15000 WHERE scope = 'global' AND bucket_date = '2026-07'`);
     expect(await reserveSmsSegments(env, { scopeKey: 'u3', segments: 1, nowISO: DAYTIME })).toMatchObject({ allowed: false, cap: 'global_monthly' });
     const logs = [...warnSpy.mock.calls, ...logSpy.mock.calls].flat().join(' ');
     expect(logs).toContain('cap_warning');
