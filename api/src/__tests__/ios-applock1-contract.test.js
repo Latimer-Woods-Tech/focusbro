@@ -250,3 +250,28 @@ describe('iOS APP-LOCK1 Mechanism A — SceneDelegate & Xcode project.pbxproj re
     }
   });
 });
+
+describe('iOS App Store readiness — automatic signing, export compliance, and background audio', () => {
+  it('project.pbxproj has no explicit CODE_SIGN_IDENTITY so automatic archive signing selects Distribution without registered devices', () => {
+    const pbx = readFileSync(PBXPROJ_PATH, 'utf8');
+    expect(pbx).toContain('CODE_SIGN_STYLE = Automatic;');
+    expect(pbx).not.toMatch(/CODE_SIGN_IDENTITY\s*=/);
+    expect(pbx).toContain('PrivacyInfo.xcprivacy in Resources');
+  });
+
+  it('Info.plist declares ITSAppUsesNonExemptEncryption = false so TestFlight builds clear export compliance automatically', () => {
+    const plist = readIosFile('Info.plist');
+    expect(plist).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\s*<false\s*\/>/);
+  });
+
+  it('AppDelegate.swift configures AVAudioSession category .playback to back UIBackgroundModes audio', () => {
+    const plist = readIosFile('Info.plist');
+    expect(plist).toContain('<key>UIBackgroundModes</key>');
+    expect(plist).toContain('<string>audio</string>');
+
+    const appDelegate = readIosFile('AppDelegate.swift');
+    expect(appDelegate).toContain('import AVFoundation');
+    expect(appDelegate).toContain('AVAudioSession.sharedInstance()');
+    expect(appDelegate).toMatch(/setCategory\(\s*\.playback/);
+  });
+});

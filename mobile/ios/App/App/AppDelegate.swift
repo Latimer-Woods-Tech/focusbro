@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import Capacitor
 
@@ -7,7 +8,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        // Override point for customization after application launch.
+        // Configure playback audio session so focus soundscapes and Cipher Lo-Fi radio
+        // continue playing when the screen locks (backs UIBackgroundModes = audio).
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        } catch {
+            NSLog("FocusBro: failed to configure AVAudioSession playback category: %@", error.localizedDescription)
+        }
         return true
     }
 

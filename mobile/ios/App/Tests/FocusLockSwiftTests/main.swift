@@ -697,6 +697,13 @@ runSuite("Info.plist declares LSApplicationQueriesSchemes=[shortcuts] and App.en
     let schemes = urlTypes.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
     check(schemes.contains("focusbro"), "Info.plist registers focusbro:// URL scheme")
 
+    check(
+        (plist["ITSAppUsesNonExemptEncryption"] as? Bool) == false,
+        "Info.plist declares ITSAppUsesNonExemptEncryption = false for App Store export compliance"
+    )
+    let backgroundModes = plist["UIBackgroundModes"] as? [String] ?? []
+    check(backgroundModes.contains("audio"), "Info.plist declares UIBackgroundModes audio")
+
     let entitlementsURL = cwd.appendingPathComponent("App/App.entitlements")
     let entData = try Data(contentsOf: entitlementsURL)
     let rawEnt = try PropertyListSerialization.propertyList(from: entData, options: [], format: nil)
