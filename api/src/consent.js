@@ -1266,7 +1266,18 @@ export function registerConsentRoutes(router, ctx) {
                        AND (processing_started_at IS NULL OR processing_started_at < datetime('now', '-${INBOX_PROCESSING_LEASE_SECONDS} seconds'))))`
         ).bind(eventId).run();
         if (!(reclaim && reclaim.meta && reclaim.meta.changes)) {
-          return jsonResponse({ ok: true, duplicate: true }, 200);
+          // Only a genuinely completed receipt gets HTTP 200 duplicate. A fresh
+          // 'processing' row (another worker mid-flight OR a worker that died
+          // during a D1 outage where both work and the failure-status write
+          // failed) must return 503 so Telnyx retries until completion or lease
+          // expiry instead of dropping STOP permanently.
+          const existing = await env.DB.prepare(
+            `SELECT status FROM webhook_inbox WHERE provider = 'telnyx' AND event_id = ?`
+          ).bind(eventId).first();
+          if (existing && existing.status === 'completed') {
+            return jsonResponse({ ok: true, duplicate: true }, 200);
+          }
+          return jsonResponse({ ok: false, error: 'webhook_in_progress' }, 503);
         }
       } else {
         await env.DB.prepare(
@@ -1362,9 +1373,22 @@ export function registerConsentRoutes(router, ctx) {
             for (const st of stmts) await st.run();
           }
         }
+        // Include every holder swept in SQL (including any account that verified
+        // this number after the initial lookup and before the revoke batch) so its
+        // in-flight SMS dispatch marker is drained before STOP confirmation.
+        const postSweepHolders = await env.DB.prepare(
+          `SELECT id FROM users WHERE phone = ?1
+           UNION SELECT user_id AS id FROM contact_consent WHERE phone = ?1 AND channel = 'text'
+           UNION SELECT scope_key AS id FROM sms_send_counters
+             WHERE scope = 'opt_out_fence' AND bucket_date = 'text' AND ?2 <> '' AND updated_at = ?2`,
+        ).bind(phone, committedToken || '').all();
+        const holderIds = Array.from(new Set([
+          ...holders.results.map((h) => h.id),
+          ...(((postSweepHolders && postSweepHolders.results) || []).map((h) => h.id)),
+        ]));
         try {
-          for (const h of holders.results) {
-            await drainInFlightSmsDispatches(env, h.id);
+          for (const hid of holderIds) {
+            await drainInFlightSmsDispatches(env, hid);
           }
         } catch (drainErr) {
           if (isOptOutDrainUnavailableError(drainErr)) {
@@ -1383,13 +1407,12 @@ export function registerConsentRoutes(router, ctx) {
           }
           throw drainErr;
         }
-        const holderIds = holders.results.map((h) => h.id);
         if (isReplay) {
           // Re-read before confirming (errors propagate: marker is preserved, nothing re-revoked).
-          for (const h of holders.results) {
+          for (const hid of holderIds) {
             const cur = await env.DB.prepare(
               `SELECT status, revoked_at, phone FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
-            ).bind(h.id).first();
+            ).bind(hid).first();
             const curPhone = cur && typeof cur.phone === 'string' ? cur.phone.trim() : '';
             if (cur && (!curPhone || curPhone === phone)
               && (cur.status !== 'revoked' || (committedToken && String(cur.revoked_at || '') > committedToken))) {

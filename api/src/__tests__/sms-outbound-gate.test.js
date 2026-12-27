@@ -7073,19 +7073,36 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       expect(telnyxCalls(spy)).toHaveLength(1);
     });
 
-    it('(b) a fresh processing receipt (another worker mid-flight) is still a duplicate and revokes nothing', async () => {
+    it('(a2) a processing receipt with NULL processing_started_at is reclaimed by the retry and revokes once', async () => {
+      const postInbound = makeInboundPoster();
+      const spy = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', spy);
+      seedReceipt('evt_null_proc', `NULL`);
+      const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_null_proc', 'STOP', '+15557650001');
+      expect(await r.json()).toEqual({ ok: true, action: 'opted_out' });
+      expect(consentRow().status).toBe('revoked');
+      expect(fences()).toBe(1);
+      expect(telnyxCalls(spy)).toHaveLength(1);
+    });
+
+    it('(b) a fresh processing receipt (another worker mid-flight) returns 503 (never 200 duplicate) and revokes nothing; once completed, duplicate returns 200', async () => {
       const postInbound = makeInboundPoster();
       const spy = vi.fn(async () => ({ ok: true, status: 200 }));
       vi.stubGlobal('fetch', spy);
       seedReceipt('evt_fresh_proc', `CURRENT_TIMESTAMP`);
       const before = consentRow();
       const r = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_fresh_proc', 'STOP', '+15557650001');
-      expect(await r.json()).toEqual({ ok: true, duplicate: true });
+      expect(r.status).toBe(503);
+      expect(await r.json()).toEqual({ ok: false, error: 'webhook_in_progress' });
       expect(consentRow()).toEqual(before);
       expect(telnyxCalls(spy)).toHaveLength(0);
+      db.sqlite.exec(`UPDATE webhook_inbox SET status = 'completed' WHERE event_id = 'evt_fresh_proc'`);
+      const done = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_fresh_proc', 'STOP', '+15557650001');
+      expect(done.status).toBe(200);
+      expect(await done.json()).toEqual({ ok: true, duplicate: true });
     });
 
-    it('(c) a D1 outage that fails the revoke batch AND the catch-path status write leaves a receipt that a healthy retry after the lease revokes', async () => {
+    it('(c) a D1 outage that fails the revoke batch AND the catch-path status write returns 503 within the lease so Telnyx keeps retrying until reclaim revokes', async () => {
       const postInbound = makeInboundPoster();
       const spy = vi.fn(async () => ({ ok: true, status: 200 }));
       vi.stubGlobal('fetch', spy);
@@ -7102,9 +7119,11 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
       expect(db.sqlite.prepare(`SELECT status FROM webhook_inbox WHERE event_id = 'evt_outage_stop'`).get().status).toBe('processing');
       expect(consentRow().status).toBe('granted');
       const fresh = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_outage_stop', 'STOP', '+15557650001');
-      expect(await fresh.json()).toEqual({ ok: true, duplicate: true });
+      expect(fresh.status).toBe(503);
+      expect(await fresh.json()).toEqual({ ok: false, error: 'webhook_in_progress' });
       db.sqlite.exec(`UPDATE webhook_inbox SET processing_started_at = datetime('now', '-10 minutes') WHERE event_id = 'evt_outage_stop'`);
       const after = await postInbound({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_outage_stop', 'STOP', '+15557650001');
+      expect(after.status).toBe(200);
       expect(await after.json()).toEqual({ ok: true, action: 'opted_out' });
       expect(consentRow().status).toBe('revoked');
     });
@@ -7188,5 +7207,79 @@ realSuite('SMS_OUTBOUND_ENABLED gate, Push fallback, STOP/HELP & D1 caps', () =>
     expect(telnyxCalls(spy)).toHaveLength(0);
     expect(sum.escalated).toBe(0);
     expect(db.sqlite.prepare(`SELECT escalated_at FROM commitment_checkins WHERE id = 'ci_esc_prelatch_pin'`).get().escalated_at).toBeNull();
+  });
+
+  it('P1: STOP drains in-flight SMS dispatch markers of a holder swept in SQL after the initial lookup (never confirms while swept holder is mid-dispatch)', async () => {
+    db.sqlite.exec(`UPDATE users SET phone_verified_at = NULL WHERE id = 'u1'`);
+    const postInbound = makeInboundPoster();
+    const events = [];
+    const spy = vi.fn(async () => { events.push('telnyx:confirm'); return { ok: true, status: 200 }; });
+    vi.stubGlobal('fetch', spy);
+    let raced = false;
+    let u2DrainReads = 0;
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+    const racing = {
+      prepare(sql) {
+        const st = db.prepare(sql);
+        if (/SELECT id FROM users WHERE phone = \?1\s+UNION/i.test(sql) && !/opt_out_fence/i.test(sql)) {
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async all() {
+            const res = await b.all();
+            if (!raced) {
+              raced = true;
+              db.sqlite.exec(`INSERT INTO users (id, email, password_hash, phone, phone_verified_at) VALUES ('u2', 'u2@example.com', 'x', '+15557650001', datetime('now'));
+                INSERT INTO contact_consent (id, user_id, channel, status, consent_version, consent_text, phone, granted_at) VALUES ('cc2', 'u2', 'text', 'granted', '${CONSENT_VERSION}', 'ok to text', '+15557650001', '2026-07-02T00:00:00Z');
+                INSERT INTO sms_send_counters (scope, scope_key, bucket_date, segments, updated_at) VALUES ('inflight_user', 'u2', 'disp_u2_1', 1, '${futureIso}')`);
+            }
+            return res;
+          } }; } };
+        }
+        if (/FROM sms_send_counters[\s\S]*'inflight_user'/i.test(sql)) {
+          return { bind(...a) { const b = st.bind(...a); return { ...b, async first() {
+            if (a[0] === 'u2') {
+              u2DrainReads++;
+              const row = await b.first();
+              if (u2DrainReads === 1) {
+                events.push('drain:u2:active');
+                db.sqlite.exec(`DELETE FROM sms_send_counters WHERE scope = 'inflight_user' AND scope_key = 'u2'`);
+              } else {
+                events.push('drain:u2:cleared');
+              }
+              return row;
+            }
+            return b.first();
+          } }; } };
+        }
+        return st;
+      },
+      batch: (x) => db.batch(x),
+    };
+    const r = await postInbound({ DB: racing, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, 'evt_stop_sweep_drain', 'STOP', '+15557650001');
+    expect(raced).toBe(true);
+    expect(r.status).toBe(200);
+    expect(events).toEqual(['drain:u2:active', 'drain:u2:cleared', 'telnyx:confirm']);
+    expect(db.sqlite.prepare(`SELECT status FROM contact_consent WHERE user_id = 'u2' AND channel = 'text'`).get().status).toBe('revoked');
+  });
+
+  it('P1: snoozing and redelivering a check-in during the Telnyx escalation fetch prevents the old completion from stamping escalated_at onto the replacement delivery', async () => {
+    seedCm(db, { id: 'ci_esc_redeliver_race', ch: 'push', status: 'sent', start: '2026-06-20T15:00:00.000Z', sched: '2026-07-06T15:30:00.000Z', delivered: '2026-07-06T15:30:00.000Z' });
+    let replaced = false;
+    const spy = vi.fn(async () => {
+      if (!replaced) {
+        replaced = true;
+        db.sqlite.exec(`UPDATE commitment_checkins SET status = 'sent', delivered_at = '2026-07-06T16:10:00.000Z', escalated_at = NULL, escalation_sent_at = NULL, escalation_retry_after = NULL, last_error = NULL WHERE id = 'ci_esc_redeliver_race'`);
+      }
+      return { ok: true, status: 200, json: async () => ({ data: { id: 'msg_old_1' } }) };
+    });
+    vi.stubGlobal('fetch', spy);
+    await runEscalations({ DB: db, ...TELNYX_BASE, SMS_OUTBOUND_ENABLED: '1' }, { now: DAYTIME });
+    expect(replaced).toBe(true);
+    expect(telnyxCalls(spy)).toHaveLength(1);
+    const row = db.sqlite.prepare(`SELECT status, delivered_at, escalated_at, escalation_sent_at FROM commitment_checkins WHERE id = 'ci_esc_redeliver_race'`).get();
+    expect(row).toEqual({
+      status: 'sent',
+      delivered_at: '2026-07-06T16:10:00.000Z',
+      escalated_at: null,
+      escalation_sent_at: null,
+    });
   });
 });

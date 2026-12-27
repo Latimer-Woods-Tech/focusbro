@@ -555,6 +555,9 @@ function makeWebhookDB({ user = { id: 'u1' }, open = null, optedOut = false, str
             if (failUserLookup) throw new Error('transient D1 failure');
             return user;
           }
+          if (/SELECT status FROM webhook_inbox/.test(sql)) {
+            return duplicate ? { status: retryFailed ? 'failed' : 'completed' } : null;
+          }
           if (/FROM commitment_checkins c\s+JOIN commitments m/.test(sql)) return open;
           if (/FROM accountability_streaks/.test(sql)) return streak;
           if (/FROM commitment_checkins\s+WHERE commitment_id = \? AND status = 'pending'/.test(sql)) return null;

@@ -1718,8 +1718,8 @@ export async function runEscalations(rawEnv, opts = {}) {
           if (!outcome.preLatchRolledBack) {
             try {
               await env.DB.prepare(
-                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END WHERE id = ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
-              ).bind(outcome.until || null, row.checkin_id).run();
+                `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = CASE WHEN last_error LIKE '__sms_attempt__:%' THEN last_error ELSE NULL END WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+              ).bind(outcome.until || null, row.checkin_id, row.delivered_at ?? null).run();
             } catch (err) {
               console.error('[checkins-cron] escalation unclaim failed:', safeErrorCategory(err));
             }
@@ -1732,9 +1732,9 @@ export async function runEscalations(rawEnv, opts = {}) {
             await env.DB.prepare(
               `UPDATE commitment_checkins
                   SET escalation_retry_after = NULL
-                WHERE id = ? AND status = 'sent' AND responded_at IS NULL
+                WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL
                   AND COALESCE(escalated_at, '') = '' AND escalation_retry_after = ?`
-            ).bind(row.checkin_id, escClaimUntil).run();
+            ).bind(row.checkin_id, row.delivered_at ?? null, escClaimUntil).run();
           } catch (err) {
             console.error('[checkins-cron] escalation superseded unclaim failed:', safeErrorCategory(err));
           }
@@ -1767,8 +1767,8 @@ export async function runEscalations(rawEnv, opts = {}) {
               ? [retryErrorValue, retryErrorValue, retryErrorValue]
               : [retryErrorValue];
             await env.DB.prepare(
-              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ${escErrSql} WHERE id = ? AND COALESCE(escalated_at, '') = ''`
-            ).bind(nextEscRetryISO, ...escErrBinds, row.checkin_id).run();
+              `UPDATE commitment_checkins SET escalation_retry_after = ?, last_error = ${escErrSql} WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+            ).bind(nextEscRetryISO, ...escErrBinds, row.checkin_id, row.delivered_at ?? null).run();
           } catch { /* lease expires naturally */ }
           summary.failed++;
           continue;
@@ -1777,8 +1777,8 @@ export async function runEscalations(rawEnv, opts = {}) {
     }
 
     const writeFinalEscLatch = () => env.DB.prepare(
-      `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ?, escalation_retry_after = NULL, last_error = NULL WHERE id = ? AND COALESCE(escalated_at, '') = ''`
-    ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id).run();
+      `UPDATE commitment_checkins SET escalated_at = ?, escalation_sent_at = ?, escalation_retry_after = NULL, last_error = NULL WHERE id = ? AND delivered_at IS ? AND status = 'sent' AND responded_at IS NULL AND COALESCE(escalated_at, '') = ''`
+    ).bind(now, outcome.status === 'sent' ? now : null, row.checkin_id, row.delivered_at ?? null).run();
     try {
       await writeFinalEscLatch();
     } catch (err) {
