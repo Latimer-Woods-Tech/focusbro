@@ -769,6 +769,27 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     }
   }
 
+  // ── iOS native polish: Lock Screen Now Playing, haptics, and 3rd-word review ─
+  function sendIosPolish(payload) {
+    try {
+      if (platform === 'ios' && w.focusNativePolish && typeof w.focusNativePolish.postMessage === 'function') {
+        w.focusNativePolish.postMessage(JSON.stringify(payload));
+      }
+    } catch (e) {}
+  }
+  if (platform === 'ios') {
+    d.addEventListener('playing', function (ev) {
+      var el = ev && ev.target;
+      var title = (el && (el.getAttribute && (el.getAttribute('data-title') || el.getAttribute('title')))) || 'Focus Soundscape';
+      sendIosPolish({ op: 'nowPlaying', title: title, playing: true });
+    }, true);
+    ['pause', 'ended', 'emptied'].forEach(function (t) {
+      d.addEventListener(t, function () {
+        if (!mediaPlaying()) sendIosPolish({ op: 'nowPlaying', title: '', playing: false });
+      }, true);
+    });
+  }
+
   // ── Keep-awake: Screen Wake Lock API backed by the KeepAwake plugin ────────
   var nav = w.navigator;
   if (KA && nav && !('wakeLock' in nav)) {
@@ -805,7 +826,16 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
 
   // clear(): sign-out empties this phone's schedule at once (/sw-client.js forget),
   // not at the next resume's 401 — the next person on the phone gets no buzz of theirs.
-  w.FocusBroNative = { platform: platform, sync: sync, plan: plan, hashId: hashId, clear: cancelOurs };
+  w.FocusBroNative = {
+    platform: platform, sync: sync, plan: plan, hashId: hashId, clear: cancelOurs,
+    haptic: function (style) { sendIosPolish({ op: 'haptic', style: style || 'light' }); },
+    onWordKept: function (keptCount) {
+      sendIosPolish({ op: 'haptic', style: 'success' });
+      if (typeof keptCount === 'number' && keptCount >= 3) {
+        sendIosPolish({ op: 'requestReview', keptCount: keptCount });
+      }
+    }
+  };
   later();
 })();
 `;

@@ -288,4 +288,30 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
       expect(m[1].length, `sub too long: ${m[1]}`).toBeLessThanOrEqual(48);
     }
   });
+
+  it('FocusNativePolishBridge.swift is origin-pinned, registered in pbxproj, wired in SceneDelegate, and gates SKStoreReviewController on keptCount >= 3', () => {
+    const src = readIosFile('FocusNativePolishBridge.swift');
+    expect(src).toContain('public static let origin = "https://focusbro.net"');
+    expect(src).toContain('public static let maxMessageBytes = 1024');
+    expect(src).toContain('public static let minKeptForReview = 3');
+    expect(src).toContain('MPNowPlayingInfoCenter.default()');
+    expect(src).toContain('UIImpactFeedbackGenerator');
+    expect(src).toContain('UINotificationFeedbackGenerator');
+    expect(src).toContain('SKStoreReviewController.requestReview');
+
+    const sceneSrc = readIosFile('SceneDelegate.swift');
+    expect(sceneSrc).toContain('FocusNativePolishBridge.install(on: webView)');
+
+    const pbx = readFileSync(PBXPROJ_PATH, 'utf8');
+    expect(pbx).toContain('FocusNativePolishBridge.swift in Sources');
+    expect(pbx).toContain('path = FocusNativePolishBridge.swift;');
+  });
+
+  it('mobile/www/offline.html provides a zero-network 25-minute focus timer and 4-4-4-4 box breathing reset', () => {
+    const offline = readFileSync(resolve(REPO_ROOT, 'mobile/www/offline.html'), 'utf8');
+    expect(offline).toContain('25:00');
+    expect(offline).toContain('Box Breathing');
+    expect(offline).toContain('safe-area-inset-bottom');
+    expect(offline).not.toMatch(/https?:\/\/(?!focusbro\.net)/);
+  });
 });
