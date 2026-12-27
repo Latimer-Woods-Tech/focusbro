@@ -374,6 +374,11 @@ describe('background soundscape + keep-awake', () => {
       { op: 'haptic', style: 'success' },
       { op: 'requestReview', keptCount: 3 },
     ]);
+
+    // One-shot gate: keptCount > 3 fires haptic only and never re-requests review
+    sent.length = 0;
+    b.win.FocusBroNative.onWordKept(4);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
   });
 
   it('/me/ resolve() triggers FocusBroNative.onWordKept ONLY for ok kept responses when recorded !== false', async () => {
