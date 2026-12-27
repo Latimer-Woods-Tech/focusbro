@@ -34,7 +34,7 @@ function makeDoc() {
 }
 
 /** Run the served bytes against a stub window. `native` = fake Capacitor shell. */
-function boot({ native = true, commitments = [], status = 200, display = 'granted', exact = 'granted', hasWakeLock = false, confirm = true } = {}) {
+function boot({ native = true, platform = 'android', commitments = [], status = 200, display = 'granted', exact = 'granted', hasWakeLock = false, confirm = true } = {}) {
   const doc = makeDoc();
   const listeners = {};
   const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() {} }); };
@@ -77,7 +77,7 @@ function boot({ native = true, commitments = [], status = 200, display = 'grante
     clearTimeout: () => {},
     Capacitor: native ? {
       isNativePlatform: () => true,
-      getPlatform: () => 'android',
+      getPlatform: () => platform,
       Plugins: { LocalNotifications: LN, ForegroundService: FS, KeepAwake: KA, App },
     } : undefined,
   };
@@ -354,6 +354,22 @@ describe('background soundscape + keep-awake', () => {
 
   it('marks the document as running inside the app', () => {
     expect(boot().doc.documentElement.attrs['data-native-app']).toBe('android');
+  });
+
+  it('on iOS, FocusBroNative.onWordKept fires success haptic and gates SKStoreReviewController on keptCount >= 3', () => {
+    const b = boot({ platform: 'ios' });
+    const sent = [];
+    b.win.focusNativePolish = { postMessage: (msg) => sent.push(JSON.parse(msg)) };
+
+    b.win.FocusBroNative.onWordKept(2);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+
+    sent.length = 0;
+    b.win.FocusBroNative.onWordKept(3);
+    expect(sent).toEqual([
+      { op: 'haptic', style: 'success' },
+      { op: 'requestReview', keptCount: 3 },
+    ]);
   });
 });
 

@@ -2091,6 +2091,10 @@ function buildMePageScript() {
       .then(function (res) {
         if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
         if (res.ok) {
+          if (outcome === 'kept' && window.FocusBroNative && typeof window.FocusBroNative.onWordKept === 'function') {
+            var keptTotal = res.b && res.b.streak && typeof res.b.streak.total_kept === 'number' ? res.b.streak.total_kept : 1;
+            window.FocusBroNative.onWordKept(keptTotal);
+          }
           loadStreak(); loadKept();
           // Keep the ally's confirmation on screen long enough to be read.
           // Rendering the refreshed list immediately replaces the card and used

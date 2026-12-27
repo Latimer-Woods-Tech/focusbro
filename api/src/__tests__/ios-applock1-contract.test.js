@@ -305,6 +305,10 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     const pbx = readFileSync(PBXPROJ_PATH, 'utf8');
     expect(pbx).toContain('FocusNativePolishBridge.swift in Sources');
     expect(pbx).toContain('path = FocusNativePolishBridge.swift;');
+
+    const meSrc = readFileSync(resolve(REPO_ROOT, 'api/src/me.js'), 'utf8');
+    expect(meSrc).toContain('window.FocusBroNative.onWordKept');
+    expect(meSrc).toContain('res.b.streak.total_kept');
   });
 
   it('mobile/www/offline.html provides a zero-network 25-minute focus timer and 4-4-4-4 box breathing reset', () => {

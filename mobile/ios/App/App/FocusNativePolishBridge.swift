@@ -126,7 +126,7 @@ public final class FocusNativePolishBridge: NSObject, WKScriptMessageHandler {
         let secOrigin = frame.securityOrigin
         guard Self.isAllowedOrigin(
             isMainFrame: frame.isMainFrame,
-            scheme: secOrigin.protocol,
+            scheme: secOrigin.`protocol`,
             host: secOrigin.host,
             port: secOrigin.port
         ) else {
