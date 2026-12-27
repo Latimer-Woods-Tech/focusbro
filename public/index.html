@@ -2830,6 +2830,11 @@ function fbSyncThemeIcon() {
           <button class="sound-btn" data-sound="bowl" aria-pressed="false" aria-label="Play Singing bowl ambient sound" onclick="toggleSound('bowl', this)"><span class="sound-icon"><svg class="ic" aria-hidden="true"><use href="#i-bell"/></svg></span> Bowl</button>
         </div>
 
+        <div class="sound-group-label">Live Focus Radio</div>
+        <div class="sounds-grid">
+          <button class="sound-btn" id="cipherRadioBtn" data-station="cipher-radio" aria-pressed="false" aria-label="Play Cipher Radio live lo-fi focus station" onclick="toggleCipherRadio(this)"><span class="sound-icon"><svg class="ic" aria-hidden="true"><use href="#i-orbit"/></svg></span> Cipher Lo-Fi</button>
+        </div>
+
         <div class="sound-volume">
           <label>Vol</label>
           <input type="range" min="0" max="100" value="50" id="soundVolume" aria-label="Ambient volume" oninput="updateVolume(this.value)" />
@@ -4691,9 +4696,10 @@ function playPreset(key, btn) {
 }
 
 function stopAllSounds(keepQuiet) {
-  const had = Object.keys(activeSounds).length > 0;
+  const had = Object.keys(activeSounds).length > 0 || !!cipherRadioState.active;
   if (had && !keepQuiet) recordSoundEvent('sound_stop', 'user');
   Object.keys(activeSounds).forEach(stopSound);
+  stopCipherRadio();
   clearPresetHighlight();
   if (!keepQuiet) {
     persistMix();
@@ -4734,7 +4740,165 @@ function updateVolume(val) {
     s.gain.gain.cancelScheduledValues(ctx.currentTime);
     s.gain.gain.setTargetAtTime(target, ctx.currentTime, 0.05);
   });
+  updateCipherRadioVolume(v);
   try { localStorage.setItem('fb_sound_volume', String(val)); } catch (e) { /* private mode */ }
+}
+
+// ── Live Focus Radio: Cipher Radio (The Groove Nexus) ──
+const CIPHER_RADIO_NOW_URL = 'https://api.groov.nexus/station/cipher-radio/now';
+const cipherRadioState = {
+  active: false,
+  trackId: null,
+  pollTimer: null,
+  masterGain: null,
+  current: null,
+  buffers: new Map(),
+};
+
+function cipherEqualPower(steps) {
+  const n = Math.max(2, steps || 64);
+  const fadeIn = new Float32Array(n);
+  const fadeOut = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1);
+    fadeIn[i] = Math.sin(t * (Math.PI / 2));
+    fadeOut[i] = Math.cos(t * (Math.PI / 2));
+  }
+  return { fadeIn, fadeOut };
+}
+
+function updateCipherRadioVolume(v) {
+  if (!cipherRadioState.masterGain) return;
+  const ctx = getAudioCtx();
+  const target = Math.max(0.0001, Math.min(1, v));
+  cipherRadioState.masterGain.gain.cancelScheduledValues(ctx.currentTime);
+  cipherRadioState.masterGain.gain.setTargetAtTime(target, ctx.currentTime, 0.05);
+}
+
+function stopCipherRadio() {
+  cipherRadioState.active = false;
+  cipherRadioState.trackId = null;
+  if (cipherRadioState.pollTimer) {
+    clearInterval(cipherRadioState.pollTimer);
+    cipherRadioState.pollTimer = null;
+  }
+  if (cipherRadioState.current) {
+    try { cipherRadioState.current.source.stop(); } catch (e) {}
+    try { cipherRadioState.current.gain.disconnect(); } catch (e) {}
+    cipherRadioState.current = null;
+  }
+  const btn = document.getElementById('cipherRadioBtn');
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-pressed', 'false');
+  }
+  if (Object.keys(activeSounds).length === 0) {
+    const np = document.getElementById('soundNowPlaying');
+    if (np) np.textContent = 'Nothing playing';
+  }
+}
+
+async function syncCipherRadioTrack() {
+  if (!cipherRadioState.active) return;
+  const ctx = getAudioCtx();
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch (e) {}
+  }
+  let now;
+  try {
+    const res = await fetch(CIPHER_RADIO_NOW_URL);
+    if (!res.ok) return;
+    now = await res.json();
+  } catch (e) {
+    return;
+  }
+  if (!cipherRadioState.active || !now || !now.trackId || !now.trackUrl) return;
+  if (cipherRadioState.trackId === now.trackId && cipherRadioState.current) return;
+
+  let buffer = cipherRadioState.buffers.get(now.trackId);
+  if (!buffer) {
+    try {
+      const mRes = await fetch(now.trackUrl);
+      if (!mRes.ok) return;
+      const bytes = await mRes.arrayBuffer();
+      buffer = await ctx.decodeAudioData(bytes);
+      if (cipherRadioState.buffers.size > 6) {
+        const firstKey = cipherRadioState.buffers.keys().next().value;
+        cipherRadioState.buffers.delete(firstKey);
+      }
+      cipherRadioState.buffers.set(now.trackId, buffer);
+    } catch (e) {
+      return;
+    }
+  }
+  if (!cipherRadioState.active) return;
+
+  if (!cipherRadioState.masterGain) {
+    cipherRadioState.masterGain = ctx.createGain();
+    const volEl = document.getElementById('soundVolume');
+    cipherRadioState.masterGain.gain.value = volEl ? Number(volEl.value) / 100 : 0.5;
+    cipherRadioState.masterGain.connect(ctx.destination);
+  }
+
+  const gain = ctx.createGain();
+  gain.connect(cipherRadioState.masterGain);
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  source.connect(gain);
+
+  const serverNow = typeof now.serverTime === 'number' ? now.serverTime : Date.now();
+  const elapsedSec = Math.max(0, (serverNow - (now.startEpoch || serverNow)) / 1000);
+  const offsetSec = buffer.duration > 0 ? elapsedSec % buffer.duration : 0;
+  const t0 = ctx.currentTime + 0.05;
+  const fadeSec = cipherRadioState.current ? 4.0 : 0.8;
+  const curves = cipherEqualPower(64);
+
+  gain.gain.value = 0;
+  gain.gain.setValueCurveAtTime(curves.fadeIn, t0, fadeSec);
+  if (cipherRadioState.current) {
+    const outgoing = cipherRadioState.current;
+    outgoing.gain.gain.cancelScheduledValues(0);
+    try {
+      outgoing.gain.gain.setValueCurveAtTime(curves.fadeOut, t0, fadeSec);
+    } catch (e) {
+      outgoing.gain.gain.setValueAtTime(outgoing.gain.gain.value, t0);
+      outgoing.gain.gain.linearRampToValueAtTime(0, t0 + fadeSec);
+    }
+    try { outgoing.source.stop(t0 + fadeSec + 0.05); } catch (e) {}
+  }
+
+  try {
+    source.start(t0, offsetSec);
+  } catch (e) {
+    return;
+  }
+  cipherRadioState.current = { source, gain, trackId: now.trackId };
+  cipherRadioState.trackId = now.trackId;
+  const np = document.getElementById('soundNowPlaying');
+  if (np) {
+    const bpm = typeof now.bpm === 'number' ? Math.round(now.bpm) + ' BPM' : '';
+    const key = now.camelot ? ' · ' + now.camelot : '';
+    np.textContent = 'Cipher Lo-Fi · ' + bpm + key;
+  }
+}
+
+function toggleCipherRadio(btn) {
+  if (cipherRadioState.active) {
+    stopCipherRadio();
+    recordSoundEvent('sound_stop', 'user', { sound: 'cipher-radio' });
+    return;
+  }
+  cipherRadioState.active = true;
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-pressed', 'true');
+  }
+  const np = document.getElementById('soundNowPlaying');
+  if (np) np.textContent = 'Tuning Cipher Lo-Fi…';
+  void syncCipherRadioTrack();
+  cipherRadioState.pollTimer = setInterval(function () { void syncCipherRadioTrack(); }, 15000);
+  recordSoundEvent('sound_start', 'user', { sound: 'cipher-radio' });
 }
 
 // The mix is remembered, but never auto-started: browsers block audio without
