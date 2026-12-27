@@ -377,7 +377,15 @@ describe('background soundscape + keep-awake', () => {
     b.win.FocusBroNative.onWordKept(2);
     expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
 
+    // Background keep (visibilityState !== 'visible') must NOT consume the one-shot review gate
     sent.length = 0;
+    b.doc.visibilityState = 'hidden';
+    b.win.FocusBroNative.onWordKept(3);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
+    sent.length = 0;
+    b.doc.visibilityState = 'visible';
     b.win.FocusBroNative.onWordKept(3);
     expect(sent).toEqual([
       { op: 'haptic', style: 'success' },

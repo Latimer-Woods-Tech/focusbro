@@ -839,7 +839,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     haptic: function (style) { sendIosPolish({ op: 'haptic', style: style || 'light' }); },
     onWordKept: function (keptCount) {
       sendIosPolish({ op: 'haptic', style: 'success' });
-      if (typeof keptCount === 'number' && keptCount >= 3) {
+      if (typeof keptCount === 'number' && keptCount >= 3 && d.visibilityState === 'visible') {
         var alreadyAsked = reviewAskedMem;
         if (!alreadyAsked) {
           try { alreadyAsked = Boolean(w.localStorage && w.localStorage.getItem(REVIEW_ASKED_KEY)); } catch (e) {}
