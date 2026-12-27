@@ -16,7 +16,7 @@ import { renderMePage, checkinActionLabels } from '../me.js';
 
 const repo = (p) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
 const env = { BUILD_SHA: 'abc1234', DB: undefined };
-const ctx = { waitUntil() {}, passThroughOnException() {} };
+const ctx = { waitUntil() { }, passThroughOnException() { } };
 const get = (path) => worker.fetch(new Request(`https://focusbro.net${path}`), env, ctx);
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -34,10 +34,10 @@ function makeDoc() {
 }
 
 /** Run the served bytes against a stub window. `native` = fake Capacitor shell. */
-function boot({ native = true, commitments = [], status = 200, display = 'granted', exact = 'granted', hasWakeLock = false, confirm = true } = {}) {
+function boot({ native = true, platform = 'android', commitments = [], status = 200, display = 'granted', exact = 'granted', hasWakeLock = false, confirm = true } = {}) {
   const doc = makeDoc();
   const listeners = {};
-  const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() {} }); };
+  const on = (plugin) => (name, fn) => { listeners[`${plugin}:${name}`] = fn; return Promise.resolve({ remove() { } }); };
   const LN = {
     pending: [],
     scheduled: null,
@@ -68,16 +68,16 @@ function boot({ native = true, commitments = [], status = 200, display = 'grante
     document: doc,
     navigator,
     fetch,
-    console: { warn() {} },
+    console: { warn() { } },
     localStorage: { s: {}, getItem(k) { return this.s[k] ?? null; }, setItem(k, v) { this.s[k] = String(v); } },
     location: { origin: 'https://focusbro.net', assign: (u) => assigned.push(u) },
     URL,
     confirm: vi.fn(() => confirm),
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
-    clearTimeout: () => {},
+    clearTimeout: () => { },
     Capacitor: native ? {
       isNativePlatform: () => true,
-      getPlatform: () => 'android',
+      getPlatform: () => platform,
       Plugins: { LocalNotifications: LN, ForegroundService: FS, KeepAwake: KA, App },
     } : undefined,
   };
@@ -240,10 +240,14 @@ describe('check-in schedule (device sync)', () => {
   it('registers the two answers on the notification, in the words the /me/ card uses', () => {
     const b = boot();
     const labels = checkinActionLabels();
-    expect(b.LN.registerActionTypes).toHaveBeenCalledWith({ types: [{ id: 'checkin', actions: [
-      { id: 'kept', title: labels.kept },
-      { id: 'not-yet', title: labels.missed },
-    ] }] });
+    expect(b.LN.registerActionTypes).toHaveBeenCalledWith({
+      types: [{
+        id: 'checkin', actions: [
+          { id: 'kept', title: labels.kept },
+          { id: 'not-yet', title: labels.missed },
+        ]
+      }]
+    });
   });
 
   it('"I did it" on the notification answers through the in-app route and opens nothing', async () => {
@@ -354,6 +358,95 @@ describe('background soundscape + keep-awake', () => {
 
   it('marks the document as running inside the app', () => {
     expect(boot().doc.documentElement.attrs['data-native-app']).toBe('android');
+  });
+
+  it('on iOS, FocusBroNative.onWordKept fires success haptic, never poisons localStorage when bridge is absent, and gates review one-shot', () => {
+    const b = boot({ platform: 'ios' });
+    // Older iOS binary without focusNativePolish must NOT persist fb_ios_review_requested
+    b.win.FocusBroNative.onWordKept(3);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
+    // A throwing postMessage must NOT persist fb_ios_review_requested either
+    b.win.focusNativePolish = { postMessage: () => { throw new Error('WK delivery failed'); } };
+    b.win.FocusBroNative.onWordKept(3);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
+    const sent = [];
+    b.win.focusNativePolish = { postMessage: (msg) => sent.push(JSON.parse(msg)) };
+
+    b.win.FocusBroNative.onWordKept(2);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+
+    // Background keep (visibilityState !== 'visible') must NOT consume the one-shot review gate
+    sent.length = 0;
+    b.doc.visibilityState = 'hidden';
+    b.win.FocusBroNative.onWordKept(3);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
+    sent.length = 0;
+    b.doc.visibilityState = 'visible';
+    b.win.FocusBroNative.onWordKept(3);
+    expect(sent).toEqual([
+      { op: 'haptic', style: 'success' },
+      { op: 'requestReview', keptCount: 3 },
+    ]);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBe('1');
+
+    // One-shot gate: keptCount > 3 fires haptic only and never re-requests review (even if storage fails)
+    sent.length = 0;
+    b.win.localStorage.getItem = () => { throw new Error('storage disabled'); };
+    b.win.FocusBroNative.onWordKept(4);
+    expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+
+    // Logical Now Playing updates pass exact mix label and clear on pause/stop
+    sent.length = 0;
+    b.win.FocusBroNative.setNowPlaying('Rainy café', true);
+    b.win.FocusBroNative.setNowPlaying('Rainy café', false);
+    expect(sent).toEqual([
+      { op: 'nowPlaying', title: 'Rainy café', playing: true },
+      { op: 'nowPlaying', title: '', playing: false },
+    ]);
+  });
+
+  it('/me/ resolve() triggers FocusBroNative.onWordKept ONLY for ok kept responses when recorded !== false', async () => {
+    const html = renderMePage();
+    const fnMatch = html.match(/function resolve\(id, outcome, extra\) \{[\s\S]*?\n  \}/);
+    expect(fnMatch, 'resolve() found in renderMePage()').not.toBeNull();
+
+    const runResolve = async (outcome, fetchResp) => {
+      const onWordKept = vi.fn();
+      const stubWin = {
+        CSS: { escape: (s) => s },
+        setTimeout: () => {},
+        FocusBroNative: { onWordKept },
+      };
+      const stubDoc = { querySelector: () => null };
+      const stubFetch = vi.fn(() => Promise.resolve({
+        ok: fetchResp.ok,
+        json: () => Promise.resolve(fetchResp.body),
+      }));
+      const fn = new Function(
+        'window', 'document', 'CSS', 'fetch', 'authHeaders', 'loadStreak', 'loadKept', 'loadList',
+        `${fnMatch[0]}\nreturn resolve;`
+      )(stubWin, stubDoc, stubWin.CSS, stubFetch, () => ({}), () => {}, () => {}, () => {});
+      fn('w1', outcome);
+      await new Promise((r) => setTimeout(r, 0));
+      return onWordKept;
+    };
+
+    const kept3 = await runResolve('kept', { ok: true, body: { recorded: true, streak: { total_kept: 3 } } });
+    expect(kept3).toHaveBeenCalledTimes(1);
+    expect(kept3).toHaveBeenCalledWith(3);
+
+    const recordedFalse = await runResolve('kept', { ok: true, body: { recorded: false, streak: { total_kept: 3 } } });
+    expect(recordedFalse).not.toHaveBeenCalled();
+
+    const notYet = await runResolve('not_yet', { ok: true, body: { recorded: true, streak: { total_kept: 3 } } });
+    expect(notYet).not.toHaveBeenCalled();
+
+    const failed = await runResolve('kept', { ok: false, body: { error: 'boom' } });
+    expect(failed).not.toHaveBeenCalled();
   });
 });
 

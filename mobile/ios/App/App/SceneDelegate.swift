@@ -94,6 +94,7 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
 
     let routineStore = RoutineStore()
     private var focusLockBridge: FocusLockBridge?
+    private var focusNativePolishBridge: FocusNativePolishBridge?
     private var notificationDelegate: RoutineNotificationDelegate?
     private weak var observedCookieStore: WKHTTPCookieStore?
     private var sessionState: SessionAuthState = .loading
@@ -122,6 +123,7 @@ class FocusBroBridgeViewController: CAPBridgeViewController, WKHTTPCookieStoreOb
                     self?.sessionState ?? .loading
                 }
             )
+            focusNativePolishBridge = FocusNativePolishBridge.install(on: webView)
         }
 
         let center = UNUserNotificationCenter.current()

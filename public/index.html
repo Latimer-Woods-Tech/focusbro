@@ -4324,10 +4324,15 @@ function mixLabel() {
 }
 
 function updateMediaSession() {
+  var hasActive = Object.keys(activeSounds).length > 0;
+  var label = hasActive ? mixLabel() : '';
+  if (window.FocusBroNative && typeof window.FocusBroNative.setNowPlaying === 'function') {
+    window.FocusBroNative.setNowPlaying(label, hasActive && !userPaused);
+  }
   if (!('mediaSession' in navigator)) return;
   try {
-    if (!Object.keys(activeSounds).length) { navigator.mediaSession.playbackState = 'none'; return; }
-    navigator.mediaSession.metadata = new MediaMetadata({ title: mixLabel(), artist: 'FocusBro', album: 'Ambient sounds' });
+    if (!hasActive) { navigator.mediaSession.playbackState = 'none'; return; }
+    navigator.mediaSession.metadata = new MediaMetadata({ title: label, artist: 'FocusBro', album: 'Ambient sounds' });
     navigator.mediaSession.playbackState = userPaused ? 'paused' : 'playing';
   } catch (e) { console.warn('mediaSession:', e && e.message); }
 }
@@ -4674,8 +4679,9 @@ function stopSound(name) {
 
 function toggleSound(name, btn) {
   const wasOn = !!activeSounds[name];
-  if (wasOn) stopSound(name); else startSound(name);
   clearPresetHighlight();
+  if (wasOn) stopSound(name); else startSound(name);
+  updateMediaSession();
   persistMix();
   recordSoundEvent(wasOn ? 'sound_stop' : 'sound_start', 'user', { sound: name });
 }
