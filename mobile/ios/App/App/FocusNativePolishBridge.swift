@@ -42,7 +42,7 @@ public final class FocusNativePolishBridge: NSObject, WKScriptMessageHandler {
       var bridge = {
         postMessage: function (payload) {
           var text = typeof payload === 'string' ? payload : JSON.stringify(payload);
-          try { handler.postMessage(text); } catch (_) {}
+          handler.postMessage(text);
         }
       };
 

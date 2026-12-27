@@ -366,6 +366,11 @@ describe('background soundscape + keep-awake', () => {
     b.win.FocusBroNative.onWordKept(3);
     expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
 
+    // A throwing postMessage must NOT persist fb_ios_review_requested either
+    b.win.focusNativePolish = { postMessage: () => { throw new Error('WK delivery failed'); } };
+    b.win.FocusBroNative.onWordKept(3);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
     const sent = [];
     b.win.focusNativePolish = { postMessage: (msg) => sent.push(JSON.parse(msg)) };
 
