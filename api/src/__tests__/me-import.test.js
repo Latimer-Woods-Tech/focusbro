@@ -164,7 +164,7 @@ function makeZonedIntl(timezone) {
 }
 
 async function flushAsync() {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 16; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
