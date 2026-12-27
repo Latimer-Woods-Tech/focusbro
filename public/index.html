@@ -4746,13 +4746,17 @@ function updateVolume(val) {
 
 // ── Live Focus Radio: Cipher Radio (The Groove Nexus) ──
 const CIPHER_RADIO_NOW_URL = 'https://api.groov.nexus/station/cipher-radio/now';
+const CIPHER_RADIO_MAX_BUFFERS = 2;
 const cipherRadioState = {
   active: false,
+  syncing: false,
   trackId: null,
   pollTimer: null,
   masterGain: null,
   current: null,
+  outgoing: null,
   buffers: new Map(),
+  failedTrackIds: new Set(),
 };
 
 function cipherEqualPower(steps) {
@@ -4775,18 +4779,24 @@ function updateCipherRadioVolume(v) {
   cipherRadioState.masterGain.gain.setTargetAtTime(target, ctx.currentTime, 0.05);
 }
 
+function stopCipherNode(node) {
+  if (!node) return;
+  try { node.source.stop(); } catch (e) {}
+  try { node.gain.disconnect(); } catch (e) {}
+}
+
 function stopCipherRadio() {
   cipherRadioState.active = false;
+  cipherRadioState.syncing = false;
   cipherRadioState.trackId = null;
   if (cipherRadioState.pollTimer) {
     clearInterval(cipherRadioState.pollTimer);
     cipherRadioState.pollTimer = null;
   }
-  if (cipherRadioState.current) {
-    try { cipherRadioState.current.source.stop(); } catch (e) {}
-    try { cipherRadioState.current.gain.disconnect(); } catch (e) {}
-    cipherRadioState.current = null;
-  }
+  stopCipherNode(cipherRadioState.outgoing);
+  cipherRadioState.outgoing = null;
+  stopCipherNode(cipherRadioState.current);
+  cipherRadioState.current = null;
   const btn = document.getElementById('cipherRadioBtn');
   if (btn) {
     btn.classList.remove('active');
@@ -4799,87 +4809,104 @@ function stopCipherRadio() {
 }
 
 async function syncCipherRadioTrack() {
-  if (!cipherRadioState.active) return;
-  const ctx = getAudioCtx();
-  if (ctx.state === 'suspended') {
-    try { await ctx.resume(); } catch (e) {}
-  }
-  let now;
+  if (!cipherRadioState.active || cipherRadioState.syncing) return;
+  cipherRadioState.syncing = true;
   try {
-    const res = await fetch(CIPHER_RADIO_NOW_URL);
-    if (!res.ok) return;
-    now = await res.json();
-  } catch (e) {
-    return;
-  }
-  if (!cipherRadioState.active || !now || !now.trackId || !now.trackUrl) return;
-  if (cipherRadioState.trackId === now.trackId && cipherRadioState.current) return;
-
-  let buffer = cipherRadioState.buffers.get(now.trackId);
-  if (!buffer) {
+    const ctx = getAudioCtx();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (e) {}
+    }
+    let now;
     try {
-      const mRes = await fetch(now.trackUrl);
-      if (!mRes.ok) return;
-      const bytes = await mRes.arrayBuffer();
-      buffer = await ctx.decodeAudioData(bytes);
-      if (cipherRadioState.buffers.size > 6) {
-        const firstKey = cipherRadioState.buffers.keys().next().value;
-        cipherRadioState.buffers.delete(firstKey);
+      const res = await fetch(CIPHER_RADIO_NOW_URL);
+      if (!res.ok) throw new Error('status ' + res.status);
+      now = await res.json();
+    } catch (e) {
+      if (!cipherRadioState.current) {
+        const np = document.getElementById('soundNowPlaying');
+        if (np) np.textContent = 'Cipher Lo-Fi unavailable — retrying…';
       }
-      cipherRadioState.buffers.set(now.trackId, buffer);
+      return;
+    }
+    if (!cipherRadioState.active || !now || !now.trackId || !now.trackUrl) return;
+    if (cipherRadioState.failedTrackIds.has(now.trackId)) return;
+    if (cipherRadioState.trackId === now.trackId && cipherRadioState.current) return;
+
+    let buffer = cipherRadioState.buffers.get(now.trackId);
+    if (!buffer) {
+      try {
+        const mRes = await fetch(now.trackUrl);
+        if (!mRes.ok) throw new Error('track ' + mRes.status);
+        const bytes = await mRes.arrayBuffer();
+        buffer = await ctx.decodeAudioData(bytes);
+        while (cipherRadioState.buffers.size >= CIPHER_RADIO_MAX_BUFFERS) {
+          const firstKey = cipherRadioState.buffers.keys().next().value;
+          cipherRadioState.buffers.delete(firstKey);
+        }
+        cipherRadioState.buffers.set(now.trackId, buffer);
+      } catch (e) {
+        cipherRadioState.failedTrackIds.add(now.trackId);
+        if (!cipherRadioState.current) {
+          const np = document.getElementById('soundNowPlaying');
+          if (np) np.textContent = 'Cipher Lo-Fi track unavailable — waiting for next…';
+        }
+        return;
+      }
+    }
+    if (!cipherRadioState.active) return;
+
+    if (!cipherRadioState.masterGain) {
+      cipherRadioState.masterGain = ctx.createGain();
+      const volEl = document.getElementById('soundVolume');
+      cipherRadioState.masterGain.gain.value = volEl ? Number(volEl.value) / 100 : 0.5;
+      cipherRadioState.masterGain.connect(ctx.destination);
+    }
+
+    const gain = ctx.createGain();
+    gain.connect(cipherRadioState.masterGain);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    source.connect(gain);
+
+    const serverNow = typeof now.serverTime === 'number' ? now.serverTime : Date.now();
+    const elapsedSec = Math.max(0, (serverNow - (now.startEpoch || serverNow)) / 1000);
+    const offsetSec = buffer.duration > 0 ? elapsedSec % buffer.duration : 0;
+    const t0 = ctx.currentTime + 0.05;
+    const fadeSec = cipherRadioState.current ? 4.0 : 0.8;
+    const curves = cipherEqualPower(64);
+
+    gain.gain.value = 0;
+    gain.gain.setValueCurveAtTime(curves.fadeIn, t0, fadeSec);
+    if (cipherRadioState.current) {
+      stopCipherNode(cipherRadioState.outgoing);
+      const outgoing = cipherRadioState.current;
+      cipherRadioState.outgoing = outgoing;
+      outgoing.gain.gain.cancelScheduledValues(0);
+      try {
+        outgoing.gain.gain.setValueCurveAtTime(curves.fadeOut, t0, fadeSec);
+      } catch (e) {
+        outgoing.gain.gain.setValueAtTime(outgoing.gain.gain.value, t0);
+        outgoing.gain.gain.linearRampToValueAtTime(0, t0 + fadeSec);
+      }
+      try { outgoing.source.stop(t0 + fadeSec + 0.05); } catch (e) {}
+    }
+
+    try {
+      source.start(t0, offsetSec);
     } catch (e) {
       return;
     }
-  }
-  if (!cipherRadioState.active) return;
-
-  if (!cipherRadioState.masterGain) {
-    cipherRadioState.masterGain = ctx.createGain();
-    const volEl = document.getElementById('soundVolume');
-    cipherRadioState.masterGain.gain.value = volEl ? Number(volEl.value) / 100 : 0.5;
-    cipherRadioState.masterGain.connect(ctx.destination);
-  }
-
-  const gain = ctx.createGain();
-  gain.connect(cipherRadioState.masterGain);
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  source.loop = true;
-  source.connect(gain);
-
-  const serverNow = typeof now.serverTime === 'number' ? now.serverTime : Date.now();
-  const elapsedSec = Math.max(0, (serverNow - (now.startEpoch || serverNow)) / 1000);
-  const offsetSec = buffer.duration > 0 ? elapsedSec % buffer.duration : 0;
-  const t0 = ctx.currentTime + 0.05;
-  const fadeSec = cipherRadioState.current ? 4.0 : 0.8;
-  const curves = cipherEqualPower(64);
-
-  gain.gain.value = 0;
-  gain.gain.setValueCurveAtTime(curves.fadeIn, t0, fadeSec);
-  if (cipherRadioState.current) {
-    const outgoing = cipherRadioState.current;
-    outgoing.gain.gain.cancelScheduledValues(0);
-    try {
-      outgoing.gain.gain.setValueCurveAtTime(curves.fadeOut, t0, fadeSec);
-    } catch (e) {
-      outgoing.gain.gain.setValueAtTime(outgoing.gain.gain.value, t0);
-      outgoing.gain.gain.linearRampToValueAtTime(0, t0 + fadeSec);
+    cipherRadioState.current = { source, gain, trackId: now.trackId };
+    cipherRadioState.trackId = now.trackId;
+    const np = document.getElementById('soundNowPlaying');
+    if (np) {
+      const bpm = typeof now.bpm === 'number' && Number.isFinite(now.bpm) ? Math.round(now.bpm) + ' BPM' : '';
+      const key = typeof now.camelot === 'string' && now.camelot ? ' · ' + now.camelot : '';
+      np.textContent = 'Cipher Lo-Fi' + (bpm ? ' · ' + bpm : '') + key;
     }
-    try { outgoing.source.stop(t0 + fadeSec + 0.05); } catch (e) {}
-  }
-
-  try {
-    source.start(t0, offsetSec);
-  } catch (e) {
-    return;
-  }
-  cipherRadioState.current = { source, gain, trackId: now.trackId };
-  cipherRadioState.trackId = now.trackId;
-  const np = document.getElementById('soundNowPlaying');
-  if (np) {
-    const bpm = typeof now.bpm === 'number' ? Math.round(now.bpm) + ' BPM' : '';
-    const key = now.camelot ? ' · ' + now.camelot : '';
-    np.textContent = 'Cipher Lo-Fi · ' + bpm + key;
+  } finally {
+    cipherRadioState.syncing = false;
   }
 }
 
