@@ -136,9 +136,9 @@ const APP_SHELL_CSP = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "img-src 'self' data:",
   "font-src 'self' https://fonts.gstatic.com",
-  "media-src 'self' data: blob:",
+  "media-src 'self' data: blob: https://api.groov.nexus",
   "worker-src 'self'",
-  `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS}`,
+  `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS} https://api.groov.nexus`,
   "form-action 'self'",
 ].join('; ');
 
