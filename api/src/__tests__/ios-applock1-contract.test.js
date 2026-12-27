@@ -309,6 +309,12 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     const meSrc = readFileSync(resolve(REPO_ROOT, 'api/src/me.js'), 'utf8');
     expect(meSrc).toContain('window.FocusBroNative.onWordKept');
     expect(meSrc).toContain('res.b.streak.total_kept');
+
+    const indexSrc = readFileSync(resolve(REPO_ROOT, 'public/index.html'), 'utf8');
+    expect(indexSrc).toContain('window.FocusBroNative.setNowPlaying');
+    const toggleFn = indexSrc.match(/function toggleSound\(name, btn\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(toggleFn.indexOf('clearPresetHighlight()')).toBeGreaterThan(-1);
+    expect(toggleFn.indexOf('clearPresetHighlight()')).toBeLessThan(toggleFn.indexOf('updateMediaSession()'));
   });
 
   it('mobile/www/offline.html provides a zero-network 25-minute focus timer and 4-4-4-4 box breathing reset', () => {

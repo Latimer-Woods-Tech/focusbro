@@ -4679,8 +4679,9 @@ function stopSound(name) {
 
 function toggleSound(name, btn) {
   const wasOn = !!activeSounds[name];
-  if (wasOn) stopSound(name); else startSound(name);
   clearPresetHighlight();
+  if (wasOn) stopSound(name); else startSound(name);
+  updateMediaSession();
   persistMix();
   recordSoundEvent(wasOn ? 'sound_stop' : 'sound_start', 'user', { sound: name });
 }
