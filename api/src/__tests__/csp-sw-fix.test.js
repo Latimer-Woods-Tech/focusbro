@@ -1,6 +1,12 @@
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import worker from '../index.js';
 import swSource from '../sw-source.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, '../../..');
 
 const stmt = { bind() { return stmt; }, first: async () => null, all: async () => ({ results: [] }), run: async () => ({ success: true }) };
 const env = { JWT_SECRET: 'test-secret', BUILD_SHA: 'test', KV_CACHE: { get: async () => null, put: async () => {} }, DB: { prepare: () => stmt } };
@@ -26,6 +32,18 @@ describe('app shell CSP', () => {
       expect(csp).toContain("worker-src 'self'");
     });
   }
+
+  it('deploy.yml CSP smoke check validates APP_SHELL_CSP allows unsafe-inline script-src while Report-Only stays strict', async () => {
+    const deployWf = readFileSync(resolve(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8');
+    expect(deployWf).not.toContain('if echo "$h" | grep -qi \'^content-security-policy: \'');
+    expect(deployWf).toContain("script-src [^;]*'unsafe-inline'");
+
+    const rootRes = await get('/');
+    const appCsp = rootRes.headers.get('Content-Security-Policy') || '';
+    const appRo = rootRes.headers.get('Content-Security-Policy-Report-Only') || '';
+    expect(appCsp).toMatch(/script-src [^;]*'unsafe-inline'/);
+    expect(appRo).not.toMatch(/script-src [^;]*'unsafe-inline'/);
+  });
 });
 
 describe('service worker cache rules', () => {

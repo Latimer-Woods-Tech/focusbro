@@ -261,6 +261,17 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(pbx).toContain('PrivacyInfo.xcprivacy in Resources');
   });
 
+  it('ios-release.yml archives unsigned to avoid dev-profile device checks, preserves App.entitlements, and signs via -exportArchive', () => {
+    const wf = readFileSync(resolve(REPO_ROOT, '.github/workflows/ios-release.yml'), 'utf8');
+    const signedJob = wf.slice(wf.indexOf('\n  signed:'));
+    expect(signedJob).toContain('CODE_SIGNING_ALLOWED=NO');
+    expect(signedJob).toContain('CODE_SIGNING_REQUIRED=NO');
+    expect(signedJob).toContain('codesign --force --sign - --entitlements App/App.entitlements');
+    expect(signedJob).toContain('xcodebuild -exportArchive');
+    expect(signedJob).toContain('Add :method string app-store-connect');
+    expect(signedJob).toContain('Add :destination string $DEST');
+  });
+
   it('Info.plist declares ITSAppUsesNonExemptEncryption = false so TestFlight builds clear export compliance automatically', () => {
     const plist = readIosFile('Info.plist');
     expect(plist).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\s*<false\s*\/>/);

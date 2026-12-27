@@ -16,8 +16,10 @@ name: iOS Release — unsigned compile, then gated signing
 #   ASC_KEY_ID        App Store Connect API key ID (10 chars)
 #   ASC_ISSUER_ID     issuer UUID (Users and Access → Integrations → App Store Connect API)
 #   ASC_PRIVATE_KEY   contents of the AuthKey_<KEYID>.p8 file
-# It archives with automatic signing, and FAILS CLOSED if any ASC secret is missing. The TestFlight upload happens only
-# for a dispatch with skip_upload=false (default true: build, never upload).
+# It builds an unsigned Release archive (avoiding dev profile / device requirements), ad-hoc signs with
+# App.entitlements, then signs for App Store Connect during -exportArchive using the ASC API key (and FAILS CLOSED
+# if any ASC secret is missing). With skip_upload=true (default) it exports locally (destination=export); with
+# skip_upload=false it uploads to TestFlight (destination=upload).
 # Founder steps: docs/MOBILE_APP.md → "iOS".
 
 on:
@@ -214,23 +216,35 @@ jobs:
           unset PEM
           xcodebuild -project App.xcodeproj -scheme App -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/FocusBro.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY_PATH" \
-            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             MARKETING_VERSION="$MARKETING_VERSION_VALUE" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER_VALUE" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive | tail -30
+          # Archive ran unsigned so Xcode does not require an iOS App Development profile or
+          # registered test devices (App Store Connect distribution requires none). Ad-hoc sign
+          # with App.entitlements so exportArchive preserves capabilities and re-signs cleanly
+          # with Apple Distribution + App Store profile via the ASC API key.
+          APP_PATH="$RUNNER_TEMP/FocusBro.xcarchive/Products/Applications/App.app"
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            find "$APP_PATH/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} +
+          fi
+          codesign --force --sign - --entitlements App/App.entitlements "$APP_PATH"
+          DEST="export"
+          if [ "$UPLOAD" = "true" ]; then DEST="upload"; fi
+          rm -f "$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" \
+            -c "Add :destination string $DEST" -c "Add :signingStyle string automatic" -c "Add :teamID string $APPLE_TEAM_ID" \
+            "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/FocusBro.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"
           if [ "$UPLOAD" = "true" ]; then
-            /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" \
-              -c "Add :destination string upload" -c "Add :signingStyle string automatic" -c "Add :teamID string $APPLE_TEAM_ID" \
-              "$RUNNER_TEMP/ExportOptions.plist"
-            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/FocusBro.xcarchive" \
-              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
-              -allowProvisioningUpdates \
-              -authenticationKeyPath "$KEY_PATH" \
-              -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"
             echo "Uploaded to App Store Connect (destination=upload); it appears in TestFlight after processing."
+          else
+            echo "Signed and exported App Store IPA locally (destination=export, skip_upload=true); not uploaded."
           fi
 
       # Fallback: removes ONLY the run-owned key dir, then reads back that it is gone and fails loudly if not.
