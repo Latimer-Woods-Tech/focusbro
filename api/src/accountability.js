@@ -34,6 +34,7 @@ import {
 } from './momentum.js';
 import { recordEvent, outcomeEvent, sanitizeAttribution, EVENTS } from './events.js';
 import { verifyReplyTicket } from './checkin-reply.js';
+import { drainInFlightSmsDispatches, isOptOutDrainUnavailableError } from './sms-gate.js';
 
 /** Check-in delivery channels available in Phase A. Voice is Phase B (engine-gated). */
 export const CHANNELS = ['push', 'text'];
@@ -238,7 +239,8 @@ export const ON_OPEN_OCCURRENCE_CONFLICT =
   `ON CONFLICT(commitment_id, scheduled_for) WHERE status IN ('pending', 'sending') DO NOTHING`;
 
 const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
-          WHERE o.commitment_id = commitment_checkins.commitment_id AND o.scheduled_for = ?
+          WHERE o.commitment_id = commitment_checkins.commitment_id
+            AND o.scheduled_for = CASE WHEN commitment_checkins.scheduled_for = ?1 THEN ?4 ELSE ?1 END
             AND o.status IN ('pending', 'sending') AND o.id <> commitment_checkins.id)`;
 
 /**
@@ -249,20 +251,30 @@ const OPEN_TWIN_AT = `EXISTS (SELECT 1 FROM commitment_checkins o
  * person still hears from the bro exactly once, at the time they asked for.
  * Never throws on the index. Returns 'moved' | 'merged' | 'none'.
  */
-export async function rependCheckin(env, { checkinId, userId, scheduledFor }) {
+export async function rependCheckin(env, { checkinId, userId, scheduledFor, requireVerifiedSmsPhone = null }) {
+  const parsedMs = Date.parse(scheduledFor);
+  const bumpedISO = Number.isFinite(parsedMs)
+    ? new Date(parsedMs + 1).toISOString()
+    : `${scheduledFor}#1`;
+  const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
+  const smsGuardSql = trimmedSmsPhone
+    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ?5 AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ?6 AND u.phone IS NOT NULL AND TRIM(u.phone) = ?7 AND u.phone_verified_at IS NOT NULL)`
+    : '';
+  const smsGuardBinds = trimmedSmsPhone ? [userId, trimmedSmsPhone, trimmedSmsPhone] : [];
   const moved = await env.DB.prepare(
     `UPDATE commitment_checkins
-        SET status = 'pending', scheduled_for = ?, attempts = 0, last_error = NULL, responded_at = NULL,
-            next_attempt_at = NULL
-      WHERE id = ? AND user_id = ? AND NOT ${OPEN_TWIN_AT}`
-  ).bind(scheduledFor, checkinId, userId, scheduledFor).run();
+        SET status = 'pending', scheduled_for = CASE WHEN scheduled_for = ?1 THEN ?4 ELSE ?1 END,
+            attempts = 0, last_error = NULL, responded_at = NULL,
+            next_attempt_at = NULL, escalated_at = NULL, escalation_retry_after = NULL
+      WHERE id = ?2 AND user_id = ?3 AND NOT ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(scheduledFor, checkinId, userId, bumpedISO, ...smsGuardBinds).run();
   if (moved && moved.meta && moved.meta.changes > 0) return 'moved';
   const merged = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = 'skipped', last_error = 'duplicate_occurrence', lease_until = NULL,
             responded_at = datetime('now')
-      WHERE id = ? AND user_id = ? AND ${OPEN_TWIN_AT}`
-  ).bind(checkinId, userId, scheduledFor).run();
+      WHERE id = ?2 AND user_id = ?3 AND ${OPEN_TWIN_AT}${smsGuardSql}`
+  ).bind(scheduledFor, checkinId, userId, bumpedISO, ...smsGuardBinds).run();
   return merged && merged.meta && merged.meta.changes > 0 ? 'merged' : 'none';
 }
 
@@ -3453,19 +3465,27 @@ export function accountabilityCopySurface() {
  * @param {object} p  { userId, checkin: {id, commitment_id}, commitment: {id, recurrence, timezone, local_time, channel, persona}, outcome, note, nowISO }
  * @returns {Promise<{ streak: object, isRecurring: boolean }>}
  */
-export async function applyCheckinOutcome(env, { userId, checkin, commitment, outcome, note = '', nowISO } = {}) {
+export async function applyCheckinOutcome(env, { userId, checkin, commitment, outcome, note = '', nowISO, requireVerifiedSmsPhone = null } = {}) {
   const now = nowISO || new Date().toISOString();
   const isRecurring = pickRecurrence(commitment.recurrence) !== 'none';
   const newCommitmentStatus = isRecurring ? 'active'
     : outcome === 'kept' ? 'kept'
     : outcome === 'missed' ? 'missed' : 'rescheduled';
+  const trimmedSmsPhone = requireVerifiedSmsPhone && typeof requireVerifiedSmsPhone === 'string' ? requireVerifiedSmsPhone.trim() : '';
+  const smsGuardSql = trimmedSmsPhone
+    ? ` AND EXISTS (SELECT 1 FROM users u INNER JOIN contact_consent c ON c.user_id = u.id AND c.channel = 'text' WHERE u.id = ? AND c.status = 'granted' AND c.phone IS NOT NULL AND TRIM(c.phone) = ? AND u.phone IS NOT NULL AND TRIM(u.phone) = ? AND u.phone_verified_at IS NOT NULL)`
+    : '';
+  const smsGuardBinds = trimmedSmsPhone ? [userId, trimmedSmsPhone, trimmedSmsPhone] : [];
 
   // 1. stamp the specific check-in row
-  await env.DB.prepare(
+  const stamped = await env.DB.prepare(
     `UPDATE commitment_checkins
         SET status = ?, responded_at = datetime('now'), note = ?
-      WHERE id = ? AND user_id = ?`
-  ).bind(outcome, String(note || '').slice(0, MAX_DETAILS), checkin.id, userId).run();
+      WHERE id = ? AND user_id = ?${smsGuardSql}`
+  ).bind(outcome, String(note || '').slice(0, MAX_DETAILS), checkin.id, userId, ...smsGuardBinds).run();
+  if (trimmedSmsPhone && !(stamped && stamped.meta && stamped.meta.changes > 0)) {
+    return { aborted: true, streak: await readStreak(env, userId), isRecurring };
+  }
 
   // 2. move the commitment
   await env.DB.prepare(
@@ -4477,6 +4497,7 @@ export function registerAccountabilityRoutes(router, ctx) {
           type: EVENTS.CHECKIN_RESPONDED,
           data: { commitment_id: id, channel: commitment.channel || null },
         });
+        await drainInFlightSmsDispatches(env, auth.userId);
         return jsonResponse({
           commitment_id: id,
           snoozed_until: snoozedUntil,
@@ -4636,9 +4657,13 @@ export function registerAccountabilityRoutes(router, ctx) {
         type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', recorded: true }, 503);
+      }
       console.error('[accountability] checkin error:', err && err.message);
       return jsonResponse({ error: 'Could not record that check-in. Your word still counts — try again.' }, 500);
     }
@@ -4669,6 +4694,7 @@ export function registerAccountabilityRoutes(router, ctx) {
       // A terminal word stays as it is: a `kept` word is never rewritten to
       // `released`, and releasing a released one is a warm no-op (no second event).
       if (commitment.status === 'kept' || commitment.status === 'released') {
+        await drainInFlightSmsDispatches(env, auth.userId);
         return jsonResponse({
           commitment: { id, status: commitment.status },
           message: commitment.status === 'kept' ? alreadySettledCopy({ persona }) : releaseConfirmCopy({ persona }),
@@ -4686,8 +4712,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       // delivery cron (it only reads status='pending'). The streak is NEVER read
       // or written here — releasing protects the chain by construction.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
 
       // Instrument "a word set down" — a blameless exit, counted as its own
@@ -4700,12 +4726,16 @@ export function registerAccountabilityRoutes(router, ctx) {
         userId: auth.userId, type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment: { id, status: 'released' },
         message: releaseConfirmCopy({ persona }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', released: true }, 503);
+      }
       console.error('[accountability] release error:', err && err.message);
       return jsonResponse({ error: 'Could not set that down just now — try again in a moment.' }, 500);
     }
@@ -4809,6 +4839,7 @@ export function registerAccountabilityRoutes(router, ctx) {
         type: EVENTS.CHECKIN_RESPONDED,
         data: { commitment_id: id, channel: commitment.channel || null },
       });
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment_id: id,
@@ -4822,6 +4853,9 @@ export function registerAccountabilityRoutes(router, ctx) {
         message: snoozeConfirmCopy({ persona, minutes, progress: !isDistress && whenText ? isProgressReply(whenText) : false }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] snooze error:', err && err.message);
       return jsonResponse({ error: 'Could not set that reminder just now — try again in a moment.' }, 500);
     }
@@ -4873,15 +4907,19 @@ export function registerAccountabilityRoutes(router, ctx) {
       // to send (pending or held-for-quiet-hours). The streak is NEVER touched —
       // pausing protects the chain by construction.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       return jsonResponse({
         commitment: { id, status: 'paused' },
         message: pauseConfirmCopy({ persona }),
       }, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable', paused: true }, 503);
+      }
       console.error('[accountability] pause error:', err && err.message);
       return jsonResponse({ error: 'Could not pause that just now — try again in a moment.' }, 500);
     }
@@ -4936,8 +4974,8 @@ export function registerAccountabilityRoutes(router, ctx) {
       // construction: `cancelled` is inert, the streak is never read or written
       // by a resume, and no miss is recorded.
       await env.DB.prepare(
-        `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-          WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'sent', 'deferred', 'awaiting_time')`
+        `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+          WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'sent', 'deferred', 'awaiting_time') OR status = 'sending')`
       ).bind(id, auth.userId).run();
 
       // Schedule the next occurrence so the rhythm actually starts ringing again.
@@ -4945,6 +4983,7 @@ export function registerAccountabilityRoutes(router, ctx) {
       // paused rhythm is always recurring by construction of the pause gate).
       const nowISO = new Date().toISOString();
       const next = await ensureNextOccurrence(env, auth.userId, commitment, nowISO);
+      await drainInFlightSmsDispatches(env, auth.userId);
 
       const response = {
         commitment: { id, status: 'active' },
@@ -4953,6 +4992,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       if (next) response.next_checkin = next;
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] resume error:', err && err.message);
       return jsonResponse({ error: 'Could not resume that just now — try again in a moment.' }, 500);
     }
@@ -5033,9 +5075,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       // written by an edit, and no miss is recorded.
       if (built.scheduleChanged) {
         await env.DB.prepare(
-          `UPDATE commitment_checkins SET status = 'cancelled', responded_at = datetime('now')
-            WHERE commitment_id = ? AND user_id = ? AND status IN ('pending', 'sent', 'deferred', 'awaiting_time')`
-        ).bind(id, auth.userId).run();
+          `UPDATE commitment_checkins SET status = 'cancelled', lease_until = NULL, responded_at = datetime('now')
+            WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'sent', 'deferred', 'awaiting_time') OR (status = 'sending' AND (scheduled_for <> ? OR channel <> ?)))`
+        ).bind(id, auth.userId, v.checkinAt, v.channel).run();
 
         if (commitment.status === 'active') {
           await env.DB.prepare(
@@ -5043,6 +5085,14 @@ export function registerAccountabilityRoutes(router, ctx) {
              VALUES (?, ?, ?, ?, ?, 'pending') ${ON_OPEN_OCCURRENCE_CONFLICT}`
           ).bind(generateUUID(), id, auth.userId, v.checkinAt, v.channel).run();
         }
+      } else if (v.channel !== commitment.channel) {
+        await env.DB.prepare(
+          `UPDATE commitment_checkins SET channel = ?
+            WHERE commitment_id = ? AND user_id = ? AND (status IN ('pending', 'deferred', 'awaiting_time') OR status = 'sending')`
+        ).bind(v.channel, id, auth.userId).run();
+      }
+      if (built.scheduleChanged || v.channel !== commitment.channel) {
+        await drainInFlightSmsDispatches(env, auth.userId);
       }
 
       const distress = isDistressSignalingWord(v.title);
@@ -5064,6 +5114,9 @@ export function registerAccountabilityRoutes(router, ctx) {
       };
       return jsonResponse(response, 200);
     } catch (err) {
+      if (isOptOutDrainUnavailableError(err)) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[accountability] edit error:', err && err.message);
       return jsonResponse({ error: 'Could not save that change just now — try again in a moment.' }, 500);
     }

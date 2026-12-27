@@ -44,7 +44,7 @@ realSuite('text follow-ups are Pro — the escalation cron on the real schema', 
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'start the taxes', '2026-07-06T15:00:00.000Z', 'push', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at) VALUES (?, ?, ?, '2026-07-06T15:30:00.000Z', 'push', 'sent', '2026-07-06T15:30:00.000Z')`).run('ci-' + u, 'cm-' + u, u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, timezone, granted_at) VALUES (?, ?, 'text', 'granted', 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u);
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, consent_version, consent_text, phone, timezone, granted_at) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', 'ok to text', ?, 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
       // Both chose the text rung — the stored choice is identical; only Pro differs.
       s.prepare(`INSERT INTO escalation_prefs (user_id, ceiling) VALUES (?, 'text')`).run(u);
     }
@@ -290,7 +290,7 @@ realSuite('check-ins by text are Pro — runDueCheckins on the real schema', () 
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'open the tax folder', '2026-07-06T15:59:00.000Z', 'text', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status) VALUES (?, ?, ?, '2026-07-06T15:59:00.000Z', 'text', 'pending')`).run('ci-' + u, 'cm-' + u, u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, timezone, granted_at) VALUES (?, ?, 'text', 'granted', 'UTC', '2026-07-01T00:00:00Z')`).run('cc-' + u, u);
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at, consent_version, consent_text) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-07-01T00:00:00Z', '2026-12-08.1', 'ok to text')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
     }
     s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'paid', 'cs_paid', 'paid', '2026-07-01T00:00:00.000Z')`);
   });
@@ -340,7 +340,7 @@ realSuite('check-ins by text are Pro — runDueCheckins on the real schema', () 
   });
 });
 
-realSuite('the return-nudge text fallback is Pro — runReturnNudges on the real schema', () => {
+realSuite('dormant return nudges are push-only (never unsolicited SMS) — runReturnNudges on the real schema', () => {
   let db;
   beforeEach(() => {
     db = makeMigratedD1();
@@ -350,16 +350,18 @@ realSuite('the return-nudge text fallback is Pro — runReturnNudges on the real
     for (const u of ['free', 'paid']) {
       s.prepare(`INSERT INTO commitments (id, user_id, title, start_at, channel, timezone, status) VALUES (?, ?, 'stretch', '2026-06-20T15:00:00.000Z', 'push', 'UTC', 'active')`).run('cm-' + u, u);
       s.prepare(`INSERT INTO analytics_events (user_id, event_type, created_at) VALUES (?, 'commitment_created', '2026-06-20 15:00:00')`).run(u);
-      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, timezone, granted_at) VALUES (?, ?, 'text', 'granted', 'UTC', '2026-06-01T00:00:00Z')`).run('cc-' + u, u);
+      s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, timezone, granted_at, consent_version, consent_text) VALUES (?, ?, 'text', 'granted', ?, 'UTC', '2026-06-01T00:00:00Z', '2026-12-08.1', 'ok to text')`).run('cc-' + u, u, u === 'free' ? '+15557650001' : '+15557650002');
     }
     s.exec(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp1', 'paid', 'cs_paid', 'paid', '2026-06-01T00:00:00.000Z')`);
   });
 
-  it('a FREE person with no push subscription is never texted; a PRO person is', async () => {
+  it('neither a FREE person nor a PRO person without a push subscription is ever texted by a dormant return nudge', async () => {
     const spy = vi.fn(async () => ({ ok: true, status: 200 }));
     vi.stubGlobal('fetch', spy);
     const s = await runReturnNudges({ DB: db, KV_CACHE: makeKV(), ...TELNYX_ENV }, { now: DAYTIME });
     expect(s.scanned).toBe(2);
-    expect(telnyxCalls(spy).map(([, init]) => JSON.parse(init.body).to)).toEqual(['+15557650002']);
+    expect(s.nudged).toBe(0);
+    expect(s.skipped).toBe(2);
+    expect(telnyxCalls(spy)).toHaveLength(0);
   });
 });

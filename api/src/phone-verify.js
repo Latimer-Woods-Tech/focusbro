@@ -9,6 +9,7 @@
 // wrong guesses are capped per code and per user, requests per user and per
 // number, via the atomic D1 limiter (rate-limit.js). Schema: migration 0015.
 import { spendLimits, retryAfterSeconds } from './rate-limit.js';
+import { nextRevokedAtISO } from './sms-gate.js';
 
 export const CODE_TTL_SECONDS = 600;
 export const MAX_CODE_GUESSES = 5;
@@ -66,7 +67,7 @@ const nowS = () => Math.floor(Date.now() / 1000);
  * `sendSms` come from consent.js (tests and local runs inject a stub — nothing
  * here ever reaches the carrier on its own).
  */
-export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, normalizePhone, sendSms }) {
+export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, normalizePhone, sendSms, drainInFlightSmsDispatches }) {
   const copy = phoneVerifyCopy();
   const secretOf = (env) => (env && (env.JWT_SECRET || env.JWT_SECRET_NEXT)) || '';
   const limited = (resetAts) => new Response(JSON.stringify({ error: copy.slowDown, code: 'rate_limited' }), {
@@ -148,18 +149,42 @@ export function registerPhoneVerifyRoutes(router, { jsonResponse, requireUser, n
       const used = await env.DB.prepare(`DELETE FROM phone_verifications WHERE user_id = ? AND code_hash = ?`)
         .bind(auth.userId, row.code_hash).run();
       if (!(used && used.meta && used.meta.changes)) return jsonResponse({ error: copy.expired, code: 'expired' }, 400);
+      const phoneChangeRevokedAt = nextRevokedAtISO(env);
+      const revokeMismatchedConsentStmt = env.DB.prepare(
+        `UPDATE contact_consent
+            SET status = 'revoked', phone = NULL, revoked_at = CASE WHEN COALESCE(revoked_at, '') > ?3 THEN revoked_at ELSE ?3 END,
+                revoke_source = 'phone_changed', updated_at = datetime('now')
+          WHERE user_id = ?2 AND channel IN ('text', 'voice')
+            AND (phone IS NULL OR TRIM(phone) = '' OR TRIM(phone) != ?1)`,
+      ).bind(row.phone, auth.userId, phoneChangeRevokedAt);
+      const updateUserStmt = env.DB.prepare(
+        `UPDATE users SET phone = ?1, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?2`,
+      ).bind(row.phone, auth.userId);
       try {
-        await env.DB.prepare(
-          `UPDATE users SET phone = ?, phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
-        ).bind(row.phone, auth.userId).run();
+        if (typeof env.DB.batch === 'function') {
+          await env.DB.batch([revokeMismatchedConsentStmt, updateUserStmt]);
+        } else {
+          await revokeMismatchedConsentStmt.run();
+          await updateUserStmt.run();
+        }
       } catch (err) {
         if (/UNIQUE/i.test((err && err.message) || '')) return jsonResponse({ error: copy.taken, code: 'phone_taken' }, 409);
         throw err;
       }
-      await env.DB.prepare(`UPDATE contact_consent SET phone = ? WHERE user_id = ? AND channel = 'text'`)
-        .bind(row.phone, auth.userId).run();
-      return jsonResponse({ ok: true, phone_verified: true, message: copy.verified }, 200);
+      if (typeof drainInFlightSmsDispatches === 'function') {
+        await drainInFlightSmsDispatches(env, auth.userId);
+      }
+      const consentAfter = await env.DB.prepare(
+        `SELECT status, revoked_at FROM contact_consent WHERE user_id = ? AND channel = 'text'`,
+      ).bind(auth.userId).first();
+      const extraConsentState = (consentAfter && consentAfter.status === 'revoked')
+        ? { consent_status: 'revoked', consent_revoked_at: consentAfter.revoked_at || phoneChangeRevokedAt }
+        : {};
+      return jsonResponse({ ok: true, phone_verified: true, message: copy.verified, ...extraConsentState }, 200);
     } catch (err) {
+      if (err && (err.code === 'opt_out_drain_unavailable' || err.name === 'OptOutDrainUnavailableError')) {
+        return jsonResponse({ ok: false, error: 'opt_out_drain_unavailable' }, 503);
+      }
       console.error('[phone-verify] verify error:', err && err.message);
       return jsonResponse({ error: copy.sendFailed }, 500);
     }

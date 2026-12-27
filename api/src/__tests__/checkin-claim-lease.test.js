@@ -178,8 +178,8 @@ suite('FBQ-05: the cron claims a check-in before sending it', () => {
     s.prepare(`UPDATE commitment_checkins SET channel = 'text' WHERE commitment_id = ?`).run(id);
     s.prepare(`UPDATE users SET phone = '+15550002222', phone_verified_at = datetime('now') WHERE id = ?`).run(userId);
     s.prepare(`INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES ('pp', ?, 'cs_1', 'paid', ?)`).run(userId, NOW);
-    s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, quiet_start, quiet_end, timezone)
-               VALUES ('cc', ?, 'text', 'granted', ?, ?, ?)`).run(userId, qs, qe, TZ);
+    s.prepare(`INSERT INTO contact_consent (id, user_id, channel, status, phone, quiet_start, quiet_end, timezone, consent_version, consent_text, granted_at)
+               VALUES ('cc', ?, 'text', 'granted', '+15550002222', ?, ?, ?, '2026-12-08.1', 'ok to text', '2026-07-01T00:00:00Z')`).run(userId, qs, qe, TZ);
     const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 }));
     vi.stubGlobal('fetch', fetchSpy);
     // Night guard: 10:30 was daytime, but 03:00 New York the next day is night.

@@ -98,7 +98,7 @@ function escalationCandidate(env, i) {
   const id = `e${i}`;
   user(env, id, `+1555${String(1000000 + i)}`); // FBQ-12: a verified number is unique per account
   sql(env, `INSERT INTO pro_purchases (id, user_id, stripe_session_id, status, paid_at) VALUES (?, ?, ?, 'paid', ?)`, `pp-${id}`, id, `cs-${id}`, NOW);
-  sql(env, `INSERT INTO contact_consent (id, user_id, channel, status, quiet_start, quiet_end, timezone) VALUES (?, ?, 'text', 'granted', 3, 3, ?)`, `cc-${id}`, id, TZ);
+  sql(env, `INSERT INTO contact_consent (id, user_id, channel, status, consent_version, phone, quiet_start, quiet_end, timezone, granted_at, consent_text) VALUES (?, ?, 'text', 'granted', '2026-12-08.1', ?, 3, 3, ?, '2026-07-01T00:00:00Z', 'ok to text')`, `cc-${id}`, id, `+1555${String(1000000 + i)}`, TZ);
   sql(env, `INSERT INTO commitments (id, user_id, title, start_at, checkin_at, channel, timezone) VALUES (?, ?, 'stretch', ?, ?, 'push', ?)`, `w-${id}`, id, SENT_AT, SENT_AT, TZ);
   sql(env, `INSERT INTO commitment_checkins (id, commitment_id, user_id, scheduled_for, channel, status, delivered_at)
             VALUES (?, ?, ?, ?, 'push', 'sent', ?)`, `c-${id}`, `w-${id}`, id, SENT_AT, SENT_AT);
