@@ -398,6 +398,15 @@ describe('background soundscape + keep-awake', () => {
     b.win.localStorage.getItem = () => { throw new Error('storage disabled'); };
     b.win.FocusBroNative.onWordKept(4);
     expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
+
+    // Logical Now Playing updates pass exact mix label and clear on pause/stop
+    sent.length = 0;
+    b.win.FocusBroNative.setNowPlaying('Rainy café', true);
+    b.win.FocusBroNative.setNowPlaying('Rainy café', false);
+    expect(sent).toEqual([
+      { op: 'nowPlaying', title: 'Rainy café', playing: true },
+      { op: 'nowPlaying', title: '', playing: false },
+    ]);
   });
 
   it('/me/ resolve() triggers FocusBroNative.onWordKept ONLY for ok kept responses when recorded !== false', async () => {

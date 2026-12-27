@@ -4324,10 +4324,15 @@ function mixLabel() {
 }
 
 function updateMediaSession() {
+  var hasActive = Object.keys(activeSounds).length > 0;
+  var label = hasActive ? mixLabel() : '';
+  if (window.FocusBroNative && typeof window.FocusBroNative.setNowPlaying === 'function') {
+    window.FocusBroNative.setNowPlaying(label, hasActive && !userPaused);
+  }
   if (!('mediaSession' in navigator)) return;
   try {
-    if (!Object.keys(activeSounds).length) { navigator.mediaSession.playbackState = 'none'; return; }
-    navigator.mediaSession.metadata = new MediaMetadata({ title: mixLabel(), artist: 'FocusBro', album: 'Ambient sounds' });
+    if (!hasActive) { navigator.mediaSession.playbackState = 'none'; return; }
+    navigator.mediaSession.metadata = new MediaMetadata({ title: label, artist: 'FocusBro', album: 'Ambient sounds' });
     navigator.mediaSession.playbackState = userPaused ? 'paused' : 'playing';
   } catch (e) { console.warn('mediaSession:', e && e.message); }
 }
