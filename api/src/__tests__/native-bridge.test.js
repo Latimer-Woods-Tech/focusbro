@@ -360,8 +360,12 @@ describe('background soundscape + keep-awake', () => {
     expect(boot().doc.documentElement.attrs['data-native-app']).toBe('android');
   });
 
-  it('on iOS, FocusBroNative.onWordKept fires success haptic and gates SKStoreReviewController on keptCount >= 3', () => {
+  it('on iOS, FocusBroNative.onWordKept fires success haptic, never poisons localStorage when bridge is absent, and gates review one-shot', () => {
     const b = boot({ platform: 'ios' });
+    // Older iOS binary without focusNativePolish must NOT persist fb_ios_review_requested
+    b.win.FocusBroNative.onWordKept(3);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBeNull();
+
     const sent = [];
     b.win.focusNativePolish = { postMessage: (msg) => sent.push(JSON.parse(msg)) };
 
@@ -374,9 +378,11 @@ describe('background soundscape + keep-awake', () => {
       { op: 'haptic', style: 'success' },
       { op: 'requestReview', keptCount: 3 },
     ]);
+    expect(b.win.localStorage.getItem('fb_ios_review_requested')).toBe('1');
 
-    // One-shot gate: keptCount > 3 fires haptic only and never re-requests review
+    // One-shot gate: keptCount > 3 fires haptic only and never re-requests review (even if storage fails)
     sent.length = 0;
+    b.win.localStorage.getItem = () => { throw new Error('storage disabled'); };
     b.win.FocusBroNative.onWordKept(4);
     expect(sent).toEqual([{ op: 'haptic', style: 'success' }]);
   });

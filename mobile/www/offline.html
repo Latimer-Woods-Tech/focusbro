@@ -112,7 +112,8 @@
 
     <div class="card">
       <div class="label">25-Minute Focus Block</div>
-      <div class="readout" id="timerDisplay">25:00</div>
+      <div class="readout" id="timerDisplay" role="timer" aria-live="off">25:00</div>
+      <div id="timerStatus" role="status" aria-live="polite" style="font-size:0.85rem;min-height:1.2em;opacity:0.85;margin-bottom:0.5rem;"></div>
       <div class="row">
         <button type="button" id="timerToggle">Start</button>
         <button type="button" class="ghost" id="timerReset">Reset</button>
@@ -121,7 +122,7 @@
 
     <div class="card">
       <div class="label">Box Breathing (4-4-4-4)</div>
-      <div class="readout" id="breathDisplay">Ready</div>
+      <div class="readout" id="breathDisplay" role="status" aria-live="polite">Ready</div>
       <div class="row">
         <button type="button" id="breathToggle">Start breath</button>
       </div>
@@ -134,6 +135,7 @@
     (function () {
       var secs = 1500, endAt = null, tId = null;
       var tDisp = document.getElementById('timerDisplay');
+      var tStatus = document.getElementById('timerStatus');
       var tBtn = document.getElementById('timerToggle');
       function renderTimer() {
         var m = String(Math.floor(secs / 60)).padStart(2, '0');
@@ -144,18 +146,22 @@
         if (!endAt) return;
         secs = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
         renderTimer();
-        if (secs <= 0) { clearInterval(tId); tId = null; endAt = null; tBtn.textContent = 'Start'; }
+        if (secs <= 0) {
+          clearInterval(tId); tId = null; endAt = null; tBtn.textContent = 'Start';
+          tStatus.textContent = 'Focus block complete.';
+        }
       }
       tBtn.addEventListener('click', function () {
         if (tId) { syncTimer(); clearInterval(tId); tId = null; endAt = null; tBtn.textContent = 'Start'; return; }
         if (secs <= 0) secs = 1500;
+        tStatus.textContent = '';
         endAt = Date.now() + secs * 1000;
         tBtn.textContent = 'Pause';
         syncTimer();
         tId = setInterval(syncTimer, 1000);
       });
       document.getElementById('timerReset').addEventListener('click', function () {
-        clearInterval(tId); tId = null; endAt = null; secs = 1500; tBtn.textContent = 'Start'; renderTimer();
+        clearInterval(tId); tId = null; endAt = null; secs = 1500; tBtn.textContent = 'Start'; tStatus.textContent = ''; renderTimer();
       });
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') syncTimer();

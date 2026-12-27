@@ -691,7 +691,11 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
           body: JSON.stringify(answer)
         }).then(function (r) {
           if (!r || !r.ok) return openSafe(url);
-          return r.json().then(function (j) { if (j && j.recorded === false) openSafe(url); }, function (e) { warn('checkin answer', e); });
+          return r.json().then(function (j) {
+            if (j && j.recorded === false) { openSafe(url); return; }
+            var keptTotal = j && j.streak && typeof j.streak.total_kept === 'number' ? j.streak.total_kept : 1;
+            if (w.FocusBroNative && typeof w.FocusBroNative.onWordKept === 'function') w.FocusBroNative.onWordKept(keptTotal);
+          }, function (e) { warn('checkin answer', e); });
         }, function () { openSafe(url); });
         return;
       }
@@ -774,8 +778,10 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     try {
       if (platform === 'ios' && w.focusNativePolish && typeof w.focusNativePolish.postMessage === 'function') {
         w.focusNativePolish.postMessage(JSON.stringify(payload));
+        return true;
       }
     } catch (e) {}
+    return false;
   }
   if (platform === 'ios') {
     d.addEventListener('playing', function (ev) {
@@ -827,17 +833,20 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   // clear(): sign-out empties this phone's schedule at once (/sw-client.js forget),
   // not at the next resume's 401 — the next person on the phone gets no buzz of theirs.
   var REVIEW_ASKED_KEY = 'fb_ios_review_requested';
+  var reviewAskedMem = false;
   w.FocusBroNative = {
     platform: platform, sync: sync, plan: plan, hashId: hashId, clear: cancelOurs,
     haptic: function (style) { sendIosPolish({ op: 'haptic', style: style || 'light' }); },
     onWordKept: function (keptCount) {
       sendIosPolish({ op: 'haptic', style: 'success' });
       if (typeof keptCount === 'number' && keptCount >= 3) {
-        var alreadyAsked = false;
-        try { alreadyAsked = Boolean(w.localStorage && w.localStorage.getItem(REVIEW_ASKED_KEY)); } catch (e) {}
+        var alreadyAsked = reviewAskedMem;
         if (!alreadyAsked) {
+          try { alreadyAsked = Boolean(w.localStorage && w.localStorage.getItem(REVIEW_ASKED_KEY)); } catch (e) {}
+        }
+        if (!alreadyAsked && sendIosPolish({ op: 'requestReview', keptCount: keptCount })) {
+          reviewAskedMem = true;
           try { if (w.localStorage) w.localStorage.setItem(REVIEW_ASKED_KEY, '1'); } catch (e) {}
-          sendIosPolish({ op: 'requestReview', keptCount: keptCount });
         }
       }
     }

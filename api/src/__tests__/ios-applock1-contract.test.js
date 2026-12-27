@@ -316,6 +316,8 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(offline).toContain('25:00');
     expect(offline).toContain('Box Breathing');
     expect(offline).toContain('safe-area-inset-bottom');
+    expect(offline).toContain('role="timer"');
+    expect(offline).toContain('role="status" aria-live="polite"');
     expect(offline).not.toMatch(/https?:\/\/(?!focusbro\.net)/);
   });
 });
