@@ -885,6 +885,101 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     expect(coldReopen.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(1);
     expect(coldReopen.win.localStorage.getItem('fb_push_reg')).toBeNull();
   });
+
+  it('P1 (codex-fb-501-a): rotating FCM token on the same device unregisters the prior token alongside registering the new token, preserves prior token if new POST fails, and falls back to session-wide DELETE if prior DELETE failed', async () => {
+    // 1. Normal rotation: registers tok1, rotates to tok2 -> DELETE tok1 alongside POST tok2; duplicate tok2 does not DELETE; revocation deletes tok2
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tok1 = 'fcm_rotation_bridge_tok1_1111111111111111';
+    const tok2 = 'fcm_rotation_bridge_tok2_2222222222222222';
+
+    b.listeners['PN:registration']({ value: tok1 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toEqual([
+      { url: '/api/push/device', method: 'POST', body: { platform: 'android', token: tok1 } },
+    ]);
+
+    b.calls.length = 0;
+    b.listeners['PN:registration']({ value: tok2 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'POST',
+      body: { platform: 'android', token: tok2 },
+    });
+    expect(b.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'DELETE',
+      body: { token: tok1 },
+    });
+
+    // Re-delivering identical tok2 must NOT unregister tok2
+    b.calls.length = 0;
+    b.listeners['PN:registration']({ value: tok2 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls.filter((c) => c.method === 'DELETE')).toEqual([]);
+
+    // Permission revocation deletes tok2 (leaving 0 active tokens for this device/session)
+    b.calls.length = 0;
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.calls).toEqual([
+      { url: '/api/push/device', method: 'DELETE', body: { token: tok2 } },
+    ]);
+
+    // 2. Failed rotation POST (500) must NOT delete prior live token tokA; subsequent revocation sends session-wide {}
+    const failRot = bootWithPush({ receive: 'granted', platform: 'ios' });
+    await new Promise((r) => setTimeout(r, 0));
+    const tokA = 'fcm_rotation_fail_tokA_333333333333333333';
+    const tokB = 'fcm_rotation_fail_tokB_444444444444444444';
+
+    failRot.listeners['PN:registration']({ value: tokA });
+    await new Promise((r) => setTimeout(r, 0));
+
+    failRot.calls.length = 0;
+    failRot.setPostPushStatus(500);
+    failRot.listeners['PN:registration']({ value: tokB });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(failRot.calls).toEqual([
+      { url: '/api/push/device', method: 'POST', body: { platform: 'ios', token: tokB } },
+    ]);
+
+    failRot.calls.length = 0;
+    failRot.PN.setReceive('denied');
+    failRot.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(failRot.calls).toEqual([
+      { url: '/api/push/device', method: 'DELETE', body: {} },
+    ]);
+
+    // 3. If prior-token DELETE fails (500) during rotation, clear() falls back to session-wide DELETE {}
+    const failDel = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+    const tokX = 'fcm_rotation_del500_tokX_5555555555555555';
+    const tokY = 'fcm_rotation_del500_tokY_6666666666666666';
+
+    failDel.listeners['PN:registration']({ value: tokX });
+    await new Promise((r) => setTimeout(r, 0));
+
+    failDel.calls.length = 0;
+    failDel.setDeletePushStatus(500);
+    failDel.listeners['PN:registration']({ value: tokY });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(failDel.calls).toContainEqual({
+      url: '/api/push/device',
+      method: 'DELETE',
+      body: { token: tokX },
+    });
+
+    failDel.calls.length = 0;
+    failDel.setDeletePushStatus(200);
+    await failDel.win.FocusBroNative.clear();
+    expect(failDel.calls).toEqual([
+      { url: '/api/push/device', method: 'DELETE', body: {} },
+    ]);
+  });
 });
 
 describe('Android App Links', () => {

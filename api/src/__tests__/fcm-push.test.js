@@ -262,7 +262,8 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
   it('POST /api/push/device registers Android & iOS tokens bound to immutable sessions.id, caps per-user devices at 3, survives /auth/refresh without touching mobile_push_tokens, and never echoes raw token', async () => {
     expect(MAX_MOBILE_DEVICES_PER_USER).toBe(3);
     const env = makeEnv();
-    const { cookie, userId } = await createGuestSession(env);
+    const { cookie, userId } = await registerEmailUser(env, 'devices-cap@example.com');
+    const secondDevice = await loginEmailUser(env, 'devices-cap@example.com');
     const androidToken = 'fcm_android_device_token_00000000000001';
     const iosToken = 'fcm_ios_apns_bridged_token_000000000002';
 
@@ -281,7 +282,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
 
     const r2 = await worker.fetch(
       makeReq('POST', '/api/push/device', {
-        cookie,
+        cookie: secondDevice.cookie,
         body: { platform: 'ios', token: iosToken },
       }),
       env,
@@ -290,8 +291,8 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(r2.status).toBe(200);
 
     const sessionRow = env.DB.sqlite
-      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
-      .get(userId);
+      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND id != ? AND is_active = 1')
+      .get(userId, secondDevice.sessionId);
     const rows = env.DB.sqlite
       .prepare('SELECT user_id, token, platform, session_id FROM mobile_push_tokens ORDER BY id ASC')
       .all();
@@ -306,7 +307,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       user_id: userId,
       token: iosToken,
       platform: 'ios',
-      session_id: sessionRow.id,
+      session_id: secondDevice.sessionId,
     });
 
     // Rotating the session credential via POST /auth/refresh leaves immutable session_id intact without touching mobile_push_tokens
@@ -314,22 +315,25 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     expect(refreshRes.status).toBe(200);
     const rotatedCookie = (refreshRes.headers.get('Set-Cookie') || '').split(';')[0];
     const rotatedSession = env.DB.sqlite
-      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND is_active = 1')
-      .get(userId);
+      .prepare('SELECT id, token_hash FROM sessions WHERE user_id = ? AND id = ? AND is_active = 1')
+      .get(userId, sessionRow.id);
     expect(rotatedSession.id).toBe(sessionRow.id);
     expect(rotatedSession.token_hash).not.toBe(sessionRow.token_hash);
     const afterRefreshSessionIds = env.DB.sqlite
-      .prepare('SELECT DISTINCT session_id FROM mobile_push_tokens WHERE user_id = ?')
+      .prepare('SELECT DISTINCT session_id FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
       .all(userId)
       .map((r) => r.session_id);
-    expect(afterRefreshSessionIds).toEqual([sessionRow.id]);
+    expect(afterRefreshSessionIds).toEqual([sessionRow.id, secondDevice.sessionId]);
 
-    // Cap per-user tokens at 3 devices
+    // Cap per-user tokens at 3 devices across distinct sessions
+    let latestCookie = rotatedCookie;
     for (let i = 0; i < 4; i += 1) {
+      const dev = await loginEmailUser(env, 'devices-cap@example.com');
+      latestCookie = dev.cookie;
       const tok = `fcm_extra_device_token_${String(i).padStart(20, '0')}`;
       const res = await worker.fetch(
         makeReq('POST', '/api/push/device', {
-          cookie: rotatedCookie,
+          cookie: dev.cookie,
           body: { platform: 'android', token: tok },
         }),
         env,
@@ -350,7 +354,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     // Explicit DELETE /api/push/device removes a single token
     const latestTok = `fcm_extra_device_token_${String(3).padStart(20, '0')}`;
     const delRes = await worker.fetch(
-      makeReq('DELETE', '/api/push/device', { cookie: rotatedCookie, body: { token: latestTok } }),
+      makeReq('DELETE', '/api/push/device', { cookie: latestCookie, body: { token: latestTok } }),
       env,
       CTX
     );
@@ -416,7 +420,8 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       VAPID_SUBJECT: wp.VAPID_SUBJECT,
     });
 
-    const { cookie, userId } = await createGuestSession(env);
+    const { cookie, userId } = await registerEmailUser(env, 'cron-fanout@example.com');
+    const secondDevice = await loginEmailUser(env, 'cron-fanout@example.com');
     const liveAndroid = 'fcm_live_android_token_11111111111111111';
     const staleIos = 'fcm_stale_ios_token_22222222222222222222';
 
@@ -429,7 +434,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     ).toBe(200);
     expect(
       (await worker.fetch(
-        makeReq('POST', '/api/push/device', { cookie, body: { platform: 'ios', token: staleIos } }),
+        makeReq('POST', '/api/push/device', { cookie: secondDevice.cookie, body: { platform: 'ios', token: staleIos } }),
         env,
         CTX
       )).status
@@ -1861,12 +1866,16 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
 
   it('P2: rolls back the 4th device INSERT atomically when the trim DELETE fails inside env.DB.batch', async () => {
     const env = makeEnv();
-    const { cookie, userId } = await createGuestSession(env);
+    const firstDev = await registerEmailUser(env, 'batch-rollback@example.com');
+    const devCookies = [firstDev.cookie];
+    for (let i = 1; i < 4; i += 1) {
+      devCookies.push((await loginEmailUser(env, 'batch-rollback@example.com')).cookie);
+    }
 
     for (let i = 0; i < 3; i += 1) {
       const res = await worker.fetch(
         makeReq('POST', '/api/push/device', {
-          cookie,
+          cookie: devCookies[i],
           body: { platform: 'android', token: `fcm_batch_rollback_tok_${String(i).padStart(20, '0')}` },
         }),
         env,
@@ -1875,7 +1884,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
       expect(res.status).toBe(200);
     }
     expect(
-      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(userId).n
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ?').get(firstDev.userId).n
     ).toBe(3);
 
     env.DB.sqlite.exec(
@@ -1884,7 +1893,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
 
     const fourthRes = await worker.fetch(
       makeReq('POST', '/api/push/device', {
-        cookie,
+        cookie: devCookies[3],
         body: { platform: 'ios', token: 'fcm_batch_rollback_4th_token_99999999999999' },
       }),
       env,
@@ -1895,7 +1904,7 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     // 4th INSERT rolled back atomically with the failed trim DELETE inside DB.batch -> still 3 rows!
     const remaining = env.DB.sqlite
       .prepare('SELECT token FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
-      .all(userId)
+      .all(firstDev.userId)
       .map((r) => r.token);
     expect(remaining).toHaveLength(3);
     expect(remaining).not.toContain('fcm_batch_rollback_4th_token_99999999999999');
@@ -2209,5 +2218,118 @@ suite('Cross-device FCM mobile push routes, revocation, privacy, and cron fan-ou
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('P1 (codex-fb-501-a): rotating an FCM token on the same session replaces the prior session-bound token, preserves other devices under the 3-device cap, and revocation leaves 0 active tokens for that session', async () => {
+    const env = makeEnv();
+    const devA = await registerEmailUser(env, 'rotate-cap@example.com');
+    const devB = await loginEmailUser(env, 'rotate-cap@example.com');
+    const devC = await loginEmailUser(env, 'rotate-cap@example.com');
+
+    const sessA = env.DB.sqlite
+      .prepare('SELECT id FROM sessions WHERE user_id = ? AND id NOT IN (?, ?) AND is_active = 1')
+      .get(devA.userId, devB.sessionId, devC.sessionId).id;
+
+    const tokA1 = 'fcm_rotate_devA_initial_token_111111111111';
+    const tokB = 'fcm_rotate_devB_live_token_222222222222222';
+    const tokC = 'fcm_rotate_devC_live_token_333333333333333';
+    const tokA2 = 'fcm_rotate_devA_rotated_token_444444444444';
+
+    for (const [cookie, platform, token] of [
+      [devB.cookie, 'ios', tokB],
+      [devC.cookie, 'android', tokC],
+      [devA.cookie, 'android', tokA1],
+    ]) {
+      expect(
+        (await worker.fetch(
+          makeReq('POST', '/api/push/device', { cookie, body: { platform, token } }),
+          env,
+          CTX
+        )).status
+      ).toBe(200);
+    }
+
+    // Rotate token on Device A (same user_id + session_id) when devB is oldest and devA is newest
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: devA.cookie,
+          body: { platform: 'android', token: tokA2 },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    // Prior token for session A is removed; Device B (oldest!) & C live tokens are untouched under the 3-device cap
+    const allTokens = env.DB.sqlite
+      .prepare('SELECT token, session_id FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
+      .all(devA.userId);
+    expect(allTokens.map((r) => r.token)).toEqual([tokB, tokC, tokA2]);
+    expect(allTokens.filter((r) => r.session_id === sessA).map((r) => r.token)).toEqual([tokA2]);
+
+    // Also verify single-session rotation (< 3 devices) does not leave a 2nd row for the same session
+    const singleDev = await registerEmailUser(env, 'rotate-single@example.com');
+    const singleTok1 = 'fcm_rotate_single_tok1_1111111111111111';
+    const singleTok2 = 'fcm_rotate_single_tok2_2222222222222222';
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', { cookie: singleDev.cookie, body: { platform: 'ios', token: singleTok1 } }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', { cookie: singleDev.cookie, body: { platform: 'ios', token: singleTok2 } }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      env.DB.sqlite
+        .prepare('SELECT token FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
+        .all(singleDev.userId)
+        .map((r) => r.token)
+    ).toEqual([singleTok2]);
+
+    // Idempotent re-registration of tokB on session B keeps tokB intact
+    expect(
+      (await worker.fetch(
+        makeReq('POST', '/api/push/device', {
+          cookie: devB.cookie,
+          body: { platform: 'ios', token: tokB },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+    expect(
+      env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE token = ?').get(tokB).n
+    ).toBe(1);
+
+    // Revoking Device A's newest token leaves 0 active tokens for session A while preserving B & C
+    expect(
+      (await worker.fetch(
+        makeReq('DELETE', '/api/push/device', {
+          cookie: devA.cookie,
+          body: { token: tokA2 },
+        }),
+        env,
+        CTX
+      )).status
+    ).toBe(200);
+
+    expect(
+      env.DB.sqlite
+        .prepare('SELECT COUNT(*) AS n FROM mobile_push_tokens WHERE user_id = ? AND session_id = ?')
+        .get(devA.userId, sessA).n
+    ).toBe(0);
+    expect(
+      env.DB.sqlite
+        .prepare('SELECT token FROM mobile_push_tokens WHERE user_id = ? ORDER BY id ASC')
+        .all(devA.userId)
+        .map((r) => r.token)
+    ).toEqual([tokB, tokC]);
   });
 });

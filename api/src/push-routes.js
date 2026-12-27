@@ -193,6 +193,13 @@ export function registerPushRoutes(router, ctx) {
         nowISO
       );
 
+      const replaceSessionStmt = env.DB.prepare(
+        `DELETE FROM mobile_push_tokens
+          WHERE user_id = ?
+            AND session_id = ?
+            AND token != ?`
+      ).bind(auth.userId, auth.sessionId, deviceToken);
+
       const trimStmt = env.DB.prepare(
         `DELETE FROM mobile_push_tokens
           WHERE user_id = ?
@@ -205,11 +212,14 @@ export function registerPushRoutes(router, ctx) {
 
       let upsertRes;
       if (typeof env.DB.batch === 'function') {
-        const batchResults = await env.DB.batch([upsertStmt, trimStmt]);
+        const batchResults = await env.DB.batch([upsertStmt, replaceSessionStmt, trimStmt]);
         upsertRes = Array.isArray(batchResults) ? batchResults[0] : null;
       } else {
         upsertRes = await upsertStmt.run();
-        await trimStmt.run();
+        if (!upsertRes || !upsertRes.meta || upsertRes.meta.changes !== 0) {
+          await replaceSessionStmt.run();
+          await trimStmt.run();
+        }
       }
 
       const changes = upsertRes && upsertRes.meta && typeof upsertRes.meta.changes === 'number'
