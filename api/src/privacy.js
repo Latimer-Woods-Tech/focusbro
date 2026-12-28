@@ -9,7 +9,9 @@
 //                          checkins-cron.js deliverText → api.telnyx.com
 //   browser push ......... push-routes.js (push_subscriptions), webpush.js
 //                          (RFC 8291 encrypted payload to the browser's endpoint)
-//   app notifications .... native-bridge.js (Capacitor LocalNotifications)
+//   app notifications .... native-bridge.js (Capacitor LocalNotifications),
+//                          push-routes.js (mobile_push_tokens), fcm.js (generic
+//                          FCM wake-up alert without commitment text)
 //   payments ............. pro.js (Checkout Session; pro_purchases row)
 //   email ................ account-recovery.js → api.resend.com
 //   usage events ......... events.js (analytics_events, first-party D1)
@@ -31,7 +33,7 @@ export function privacySections() {
       '<p>Only if you turn on text check-ins and agree to receive texts. Then we store your mobile number, the exact wording you agreed to and when, and your quiet hours. We use the number only to send the check-ins and follow-up texts you chose, and to read your replies (for example &ldquo;done&rdquo; or &ldquo;later&rdquo;) so we can record the check-in; we keep a copy of each reply so it is handled exactly once. Texts are sent and received through <strong>Telnyx</strong>, our text-message provider, which handles your number and the message text to deliver them. Before any text goes out we send a one-time code to the number and ask you to enter it; a number is used for texts only once you have confirmed it, and a confirmed number belongs to one account. Reply STOP at any time and we stop texting you; message and data rates may apply. We never use your number for marketing and never sell or share it for anyone else&rsquo;s marketing.</p>'],
     ['Notifications',
       '<p><strong>In a browser:</strong> if you allow notifications, your browser gives us a push address and keys, which we store so we can send your check-in reminders. Reminders travel through your browser maker&rsquo;s push service (for example Google, Mozilla, or Apple), encrypted so that only your browser can read them.</p>'
-      + '<p><strong>In the FocusBro app:</strong> check-in reminders are scheduled on your phone as local notifications. They are not sent through any third-party push service.</p>'],
+      + '<p><strong>In the FocusBro app:</strong> local device alarms and timers scheduled on your phone run as local notifications and stay on your device. If you sign in and allow cross-device push notifications in the app, your phone registers a device push token with us so we can send a generic check-in wake-up alert through <strong>Firebase Cloud Messaging</strong> (Google); that wake-up alert never includes your commitment text or notes, and the token is deleted when you sign out, reset your password, or delete your account.</p>'],
     ['Coaches',
       '<p>If you accept a coach&rsquo;s invitation, that coach can see your words by title &mdash; the text you wrote, such as &ldquo;take my meds&rdquo; &mdash; for both the ones you are working on and the ones you kept, along with when and how often each repeats and your time zone. The coach also sees counts and dates: how many check-ins were delivered to you, how many you kept, how many you snoozed, and a short read of your week with a gentle cue when you have been away or are back. Your own notes reach a coach only if you turn on note sharing, and you can turn it off at any time. You can also stop sharing with a coach at any time from your page at /me/ &mdash; choose &ldquo;Stop sharing with my coach&rdquo; &mdash; and they stop seeing your words and stop shaping your check-ins. A coach also sets the voice and the opening line of the check-ins you get from them, so their wording shapes the messages you receive.</p>'],
     ['Payments',
