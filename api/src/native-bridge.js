@@ -611,7 +611,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     return w.fetch('/api/commitments', { credentials: 'same-origin', cache: 'no-store', headers: headers })
       .then(function (r) {
         // Signed out: nothing of theirs should still buzz on this phone.
-        if (r.status === 401) { currentPushToken = null; lastRegisteredToken = null; rotatedPriorPending = 0; pushRevokeEpoch += 1; clearPendingRegister({ ok: false, skipped: 'revoked' }); lsDel(PUSH_REG_KEY); return cancelOurs().then(function () { return { cleared: true }; }); }
+        if (r.status === 401) { currentPushToken = null; lastRegisteredToken = null; lastAttemptedPushToken = null; rotatedPriorPending = 0; pushRevokeEpoch += 1; clearPendingRegister({ ok: false, skipped: 'revoked' }); lsDel(PUSH_REG_KEY); return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
@@ -640,7 +640,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   // ── Cross-device FCM device token consumer (/api/push/device) ──────────────
   // mobile/package.json intentionally omits @capacitor/push-notifications and iOS
   // aps-environment in Phase 1 Mechanism A per docs/MOBILE_APP.md (zero permission creep).
-  var PUSH_REG_KEY = 'fb_push_reg', unregistering = null, registerInFlight = null, registerAbortController = null, pushRevokeEpoch = 0, rotatedPriorPending = 0;
+  var PUSH_REG_KEY = 'fb_push_reg', unregistering = null, registerInFlight = null, registerAbortController = null, pushRevokeEpoch = 0, rotatedPriorPending = 0, lastAttemptedPushToken = null;
   var inFlightRegister = null, activeRegisterToken = null, activeRegisterPromise = null, pendingRegisterToken = null, pendingRegisterPromise = null, pendingRegisterResolve = null;
   function clearPendingRegister(res) {
     pendingRegisterToken = null;
@@ -720,17 +720,18 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         return { ok: false, skipped: 'permission' };
       }
       if (myEpoch !== pushRevokeEpoch) {
-        currentPushToken = null;
+        if (!pendingRegisterToken && currentPushToken === tok) currentPushToken = null;
         return { ok: false, skipped: 'revoked' };
       }
       var hadPriorReg = Boolean(lastRegisteredToken || getPushRegFlag());
       var priorTok = null;
       if (lastRegisteredToken && lastRegisteredToken !== tok) {
         priorTok = lastRegisteredToken;
-      } else if (currentPushToken && currentPushToken !== tok && (registerInFlight || getPushRegFlag())) {
-        priorTok = currentPushToken;
+      } else if (lastAttemptedPushToken && lastAttemptedPushToken !== tok && (registerInFlight || getPushRegFlag())) {
+        priorTok = lastAttemptedPushToken;
       }
-      currentPushToken = tok;
+      if (!pendingRegisterToken) currentPushToken = tok;
+      lastAttemptedPushToken = tok;
       setPushRegFlag(true);
       var ctl = makeAbortController();
       registerAbortController = ctl;
@@ -745,12 +746,14 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         if (myEpoch !== pushRevokeEpoch) return { ok: false, skipped: 'revoked' };
         if (r && r.status === 401) {
           lastRegisteredToken = null;
+          if (lastAttemptedPushToken === tok) lastAttemptedPushToken = null;
           if (currentPushToken === tok) currentPushToken = null;
           rotatedPriorPending = 0;
           setPushRegFlag(false);
           return { ok: false, status: 401 };
         }
         if (r && r.status === 400) {
+          if (lastAttemptedPushToken === tok) lastAttemptedPushToken = lastRegisteredToken;
           if (currentPushToken === tok) currentPushToken = lastRegisteredToken;
           if (!hadPriorReg) setPushRegFlag(false);
           return { ok: false, status: 400 };
@@ -769,7 +772,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       registerInFlight = thisPost;
       return thisPost;
     }, function () {
-      currentPushToken = null;
+      if (!pendingRegisterToken && currentPushToken === tok) currentPushToken = null;
       return { ok: false, skipped: 'permission-error' };
     });
   }
@@ -800,6 +803,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     }
     var tok = validPushToken(rawToken);
     if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
+    currentPushToken = tok;
     if (inFlightRegister) {
       if (!pendingRegisterToken && activeRegisterToken === tok && activeRegisterPromise) {
         return activeRegisterPromise;
@@ -887,6 +891,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         unregistering = null;
         if (r && !r._timedOut && (r.ok || r.status === 401)) {
           if (lastRegisteredToken === tok || sendSessionWide) lastRegisteredToken = null;
+          if (lastAttemptedPushToken === tok || sendSessionWide) lastAttemptedPushToken = null;
           rotatedPriorPending = 0;
           setPushRegFlag(false);
           return { ok: true };
@@ -904,10 +909,14 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         if (currentPushToken || lastRegisteredToken || getPushRegFlag()) return unregisterPushDevice();
         return;
       }
-      if (currentPushToken && currentPushToken !== lastRegisteredToken) {
-        return registerPushDevice(currentPushToken);
+      var targetTok = pendingRegisterToken || currentPushToken;
+      if (inFlightRegister && pendingRegisterToken) {
+        return pendingRegisterPromise || inFlightRegister;
       }
-      if (!currentPushToken && typeof PN.register === 'function') {
+      if (targetTok && targetTok !== lastRegisteredToken) {
+        return registerPushDevice(targetTok);
+      }
+      if (!targetTok && typeof PN.register === 'function') {
         return PN.register();
       }
     }, function () {});
@@ -950,6 +959,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       if (method === 'POST' && /\\/auth\\/logout(?:-all)?(\\/|$|\\?)/.test(url)) {
         currentPushToken = null;
         lastRegisteredToken = null;
+        lastAttemptedPushToken = null;
         rotatedPriorPending = 0;
         pushRevokeEpoch += 1;
         clearPendingRegister({ ok: false, skipped: 'revoked' });

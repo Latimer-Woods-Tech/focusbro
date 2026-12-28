@@ -1087,6 +1087,55 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     expect(b.calls.filter((c) => c.method === 'POST').map((c) => c.body.token)).toEqual([tokX]);
     expect(b.calls.some((c) => c.method === 'DELETE')).toBe(true);
   });
+
+  it('P1 (codex-fb-501-c): preserves queued newer FCM token B across App:resume sync while token A is in-flight so POST order is strictly [A, B] and B commits', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tokA = 'fcm_resume_active_tokA_11111111111111111';
+    const tokB = 'fcm_resume_queued_tokB_22222222222222222';
+    let serverToken = null;
+
+    b.calls.length = 0;
+    b.setHoldPostPush(true);
+
+    // 1. Token A starts registering and its POST is in-flight on the wire
+    const pA = b.win.FocusBroNative.registerPushDevice(tokA);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.pendingPosts[0].body.token).toBe(tokA);
+
+    // 2. Newer token B arrives while A is still in-flight (queued behind inFlightRegister)
+    const pB = b.win.FocusBroNative.registerPushDevice(tokB);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+
+    // 3. App:resume fires syncPushRegistration() while A is active and B is queued
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Must not spawn an extra POST or overwrite queued B with stale A
+    expect(b.pendingPosts).toHaveLength(1);
+
+    // 4. Server commits A -> drainPendingRegister must POST B (never stale A)
+    serverToken = b.pendingPosts[0].body.token;
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(pA).resolves.toEqual({ ok: true, platform: 'android' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(b.pendingPosts).toHaveLength(2);
+    expect(b.pendingPosts[1].body.token).toBe(tokB);
+    expect(b.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device').map((c) => c.body.token)).toEqual([tokA, tokB]);
+
+    // 5. Server commits B -> B is strictly last on the server and pB resolves
+    serverToken = b.pendingPosts[1].body.token;
+    b.pendingPosts[1].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(pB).resolves.toEqual({ ok: true, platform: 'android' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(serverToken).toBe(tokB);
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.body.token === tokB)).toEqual([]);
+  });
 });
 
 describe('Android App Links', () => {
