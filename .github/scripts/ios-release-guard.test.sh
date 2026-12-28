@@ -110,7 +110,8 @@ if not (0<=u<c<w): f.append("umask-chmod-before-write")
 if not ("trap \x27rm -rf \"$KEYDIR\"\x27 EXIT" in t or ("if: always()" in t and "-e \"$ASC_KEYDIR\"" in t)): f.append("cleanup")
 if re.search(r"rm -rf[^\n]*(appstoreconnect|ASC_\*)",t): f.append("broad-rm")
 if "bash -euo pipefail" not in t or re.search(r"bash -eo pipefail",t): f.append("shell-u")
-if "npm ci --ignore-scripts" not in t[t.find("  signed:"):]: f.append("ignore-scripts")
+a_idx=t.find("\n  archive:"); s_idx=t.find("\n  signed:")
+if a_idx<0 or s_idx<0 or "npm ci --ignore-scripts" not in t[a_idx:s_idx]: f.append("ignore-scripts")
 if not re.search(r"ASC_SECRET_VERSION:-\}\" =~ \^\[0-9\]\+\$",t): f.append("version-regex")
 if not re.search(r"\"\$KEY_ID\" =~ \^\[A-Z0-9\]\{10\}\$",t): f.append("keyid-regex")
 if not re.search(r"APPLE_TEAM_ID:\s*.[A-Z0-9]{10}.",t): f.append("team-id-env")
@@ -127,7 +128,7 @@ cchk "custody mutation: non-numeric version" "numeric-version" "${WFT/ASC_SECRET
 cchk "custody mutation: no chmod 600" "umask-chmod-before-write" "${WFT/chmod 600/chmod 644}"
 cchk "custody mutation: no EXIT trap" "" "${WFT/trap \'rm -rf \"\$KEYDIR\"\' EXIT/true}"
 cchk "custody mutation: no trap and no cleanup step" "cleanup" "$(M="${WFT/trap \'rm -rf \"\$KEYDIR\"\' EXIT/true}"; printf '%s' "${M//if: always()/if: success()}")"
-cchk "custody mutation: npm ci without --ignore-scripts in signed" "ignore-scripts" "${WFT/npm ci --ignore-scripts/npm ci}"
+cchk "custody mutation: npm ci without --ignore-scripts in archive" "ignore-scripts" "${WFT/npm ci --ignore-scripts/npm ci}"
 cchk "custody mutation: no digit-only version check" "version-regex" "${WFT/'=~ ^[0-9]+$ ]] || { echo "::error::ASC_SECRET'/'=~ ^.*$ ]] || { echo "::error::ASC_SECRET'}"
 cchk "custody mutation: no key id format check" "keyid-regex" "${WFT/'"$KEY_ID" =~ ^[A-Z0-9]{10}$'/'"$KEY_ID" =~ ^.*$'}"
 cchk "custody mutation: ASC_PRIVATE_KEY read without exit" "read-exit-ASC_PRIVATE_KEY" "${WFT/'read_secret ASC_PRIVATE_KEY)" || exit 1'/'read_secret ASC_PRIVATE_KEY)"'}"
@@ -149,8 +150,10 @@ on = d.get(True, d.get("on"))
 jobs = d["jobs"]
 def perms(j): return jobs[j].get("permissions") or {}
 top = d.get("permissions") or {}
-u = jobs["unsigned"]; s = jobs["signed"]
+u = jobs["unsigned"]; a = jobs["archive"]; s = jobs["signed"]
 utext = json.dumps(u)
+atext = json.dumps(a)
+stext = json.dumps(s)
 gtext = json.dumps(jobs["guard-tests"])
 chk("on has no push trigger", "push" not in on)
 chk("on has no tag trigger", "tags" not in json.dumps(on))
@@ -160,28 +163,47 @@ chk("unsigned grants no id-token", "id-token" not in perms("unsigned") and "id-t
 chk("unsigned uses no google-github-actions", "google-github-actions" not in utext)
 chk("unsigned never mentions gcloud", "gcloud" not in utext)
 chk("unsigned never mentions secrets.", "secrets." not in utext)
+chk("archive grants only contents: read (no id-token)", perms("archive") == {"contents": "read"} and "id-token" not in perms("archive") and "id-token" not in top)
+chk("archive uses no google-github-actions", "google-github-actions" not in atext)
+chk("archive never mentions gcloud", "gcloud" not in atext)
+chk("archive never mentions secrets.", "secrets." not in atext)
+chk("archive needs unsigned", a.get("needs") == "unsigned" or "unsigned" in (a.get("needs") or []))
+acond = a.get("if", "")
+chk("archive if requires mode == signed", "inputs.mode == 'signed'" in acond)
+chk("archive if requires main ref", "github.ref == 'refs/heads/main'" in acond)
 chk("signed is the ONLY id-token: write job", [j for j in jobs if perms(j).get("id-token") == "write"] == ["signed"])
+chk("signed needs guard-tests and archive", set(s.get("needs") or []) >= {"guard-tests", "archive"})
 chk("guard-tests has only contents: read", perms("guard-tests") == {"contents": "read"})
 chk("guard-tests uses no secrets or cloud auth", "secrets." not in gtext and "google-github-actions" not in gtext)
 cond = s.get("if", "")
 chk("signed if requires mode == signed", "inputs.mode == 'signed'" in cond)
 chk("signed if requires main ref", "github.ref == 'refs/heads/main'" in cond)
+ast = a["steps"]
+chk("archive step 0 is checkout", "actions/checkout" in ast[0].get("uses", ""))
+chk("archive step 1 runs the guard script", "ios-release-guard.sh" in ast[1].get("run", ""))
+def idx_in(steps, pred):
+    for i, x in enumerate(steps):
+        if pred(x): return i
+    return 99
+aci = idx_in(ast, lambda x: "npm ci" in x.get("run", ""))
+aar = idx_in(ast, lambda x: "xcodebuild" in x.get("run", "") and "CODE_SIGNING_ALLOWED=NO" in x.get("run", "") and "archive" in x.get("run", ""))
+aup = idx_in(ast, lambda x: x.get("uses", "").startswith("actions/upload-artifact@"))
+chk("archive tars xcarchive to preserve symlinks", "tar -cf" in ast[aar].get("run", ""))
+chk("archive runs npm ci -> unsigned archive -> upload-artifact", aci < aar < aup < 99)
 st = s["steps"]
 chk("signed step 0 is checkout", "actions/checkout" in st[0].get("uses", ""))
 chk("signed step 1 runs the guard script", "ios-release-guard.sh" in st[1].get("run", ""))
-def idx(pred):
-    for i, x in enumerate(st):
-        if pred(x): return i
-    return 99
-ci = idx(lambda x: "npm ci" in x.get("run", ""))
-ar = idx(lambda x: "xcodebuild" in x.get("run", "") and "CODE_SIGNING_ALLOWED=NO" in x.get("run", ""))
-au = idx(lambda x: x.get("uses", "").startswith("google-github-actions/"))
-fk = idx(lambda x: "gcloud secrets versions access" in x.get("run", ""))
-ex = idx(lambda x: "xcodebuild -exportArchive" in x.get("run", ""))
-chk("signed npm ci precedes first google-github-actions step", ci < au < 99)
-chk("signed unsigned archive precedes first google-github-actions step", ci < ar < au < 99)
-chk("signed unsigned archive precedes ASC key retrieval and exportArchive", ar < fk <= ex < 99)
-chk("signed GCP auth precedes ASC key retrieval", au < fk < 99)
+chk("signed has NO npm ci", "npm ci" not in stext)
+chk("signed has NO cap sync", "cap sync" not in stext)
+chk("signed has NO setup-node", "actions/setup-node" not in stext)
+chk("signed has NO xcodebuild archive", not any("xcodebuild" in x.get("run", "") and "archive" in x.get("run", "").split() for x in st) and "CODE_SIGNING_ALLOWED=NO" not in stext)
+dl = idx_in(st, lambda x: x.get("uses", "").startswith("actions/download-artifact@"))
+xt = idx_in(st, lambda x: "tar -xf" in x.get("run", ""))
+au = idx_in(st, lambda x: x.get("uses", "").startswith("google-github-actions/"))
+fk = idx_in(st, lambda x: "gcloud secrets versions access" in x.get("run", ""))
+ex = idx_in(st, lambda x: "xcodebuild -exportArchive" in x.get("run", ""))
+chk("signed download and extract precede first google-github-actions step", dl < xt < au < 99)
+chk("signed GCP auth precedes ASC key retrieval and exportArchive", au < fk <= ex < 99)
 for n, o in res: print(("PASS " if o else "FAIL ") + "workflow: " + n)
 sys.exit(0 if all(o for _, o in res) else 1)
 PY
