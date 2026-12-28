@@ -261,6 +261,53 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(pbx).toContain('PrivacyInfo.xcprivacy in Resources');
   });
 
+  it('ios-release.yml isolates unsigned archive in zero-OIDC job before signed -exportArchive job', () => {
+    const wf = readFileSync(resolve(REPO_ROOT, '.github/workflows/ios-release.yml'), 'utf8');
+    const archiveIdxStart = wf.indexOf('\n  archive:');
+    const signedIdxStart = wf.indexOf('\n  signed:');
+    expect(archiveIdxStart).toBeGreaterThan(-1);
+    expect(signedIdxStart).toBeGreaterThan(archiveIdxStart);
+
+    const archiveJob = wf.slice(archiveIdxStart, signedIdxStart);
+    const signedJob = wf.slice(signedIdxStart);
+
+    // Zero-OIDC archive job builds unsigned .xcarchive + ad-hoc entitlements and uploads tarred artifact
+    expect(archiveJob).toContain('contents: read');
+    expect(archiveJob).not.toContain('id-token: write');
+    expect(archiveJob).not.toContain('google-github-actions/');
+    expect(archiveJob).not.toContain('gcloud secrets');
+    expect(archiveJob).toContain('npm ci --ignore-scripts');
+    expect(archiveJob).toContain('CODE_SIGNING_ALLOWED=NO');
+    expect(archiveJob).toContain('CODE_SIGNING_REQUIRED=NO');
+    expect(archiveJob).toContain('codesign --force --sign - --entitlements App/App.entitlements');
+    expect(archiveJob).toContain('tar -cf "$RUNNER_TEMP/FocusBro.xcarchive.tar"');
+    expect(archiveJob).toContain('actions/upload-artifact@');
+
+    // Credentialed signed job has zero npm ci / Swift package resolution / xcodebuild archive
+    expect(signedJob).toContain('needs: [guard-tests, archive]');
+    expect(signedJob).toContain('id-token: write');
+    expect(signedJob).not.toContain('npm ci');
+    expect(signedJob).not.toContain('cap sync');
+    expect(signedJob).not.toContain('CODE_SIGNING_ALLOWED=NO');
+    expect(signedJob).not.toMatch(/xcodebuild\b[^\n]*\barchive\b/);
+    expect(signedJob).toContain('actions/download-artifact@');
+    expect(signedJob).toContain('tar -xf "$RUNNER_TEMP/FocusBro.xcarchive.tar"');
+    expect(signedJob).toContain('xcodebuild -exportArchive');
+    expect(signedJob).toContain('Add :method string app-store-connect');
+    expect(signedJob).toContain('Add :destination string $DEST');
+
+    const dlIdx = signedJob.indexOf('actions/download-artifact@');
+    const extractIdx = signedJob.indexOf('tar -xf "$RUNNER_TEMP/FocusBro.xcarchive.tar"');
+    const wifIdx = signedJob.indexOf('google-github-actions/auth@');
+    const ascKeyIdx = signedJob.indexOf('gcloud secrets versions access');
+    const exportIdx = signedJob.indexOf('xcodebuild -exportArchive');
+    expect(dlIdx).toBeGreaterThan(-1);
+    expect(extractIdx).toBeGreaterThan(dlIdx);
+    expect(wifIdx).toBeGreaterThan(extractIdx);
+    expect(ascKeyIdx).toBeGreaterThan(wifIdx);
+    expect(exportIdx).toBeGreaterThan(ascKeyIdx);
+  });
+
   it('Info.plist declares ITSAppUsesNonExemptEncryption = false so TestFlight builds clear export compliance automatically', () => {
     const plist = readIosFile('Info.plist');
     expect(plist).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\s*<false\s*\/>/);

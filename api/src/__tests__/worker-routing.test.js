@@ -73,10 +73,13 @@ describe('Worker routing', () => {
     for (const path of reported) {
       const r = await call('GET', path);
       const enforcedCsp = r.headers.get('Content-Security-Policy');
+      const reportOnlyCsp = r.headers.get('Content-Security-Policy-Report-Only');
       expect(enforcedCsp, path).toContain("default-src 'self'");
       expect(enforcedCsp, path).toContain("frame-ancestors 'none'");
       expect(enforcedCsp, path).toContain("object-src 'none'");
-      expect(r.headers.get('Content-Security-Policy-Report-Only'), path).toContain("default-src 'self'");
+      expect(enforcedCsp, path).toMatch(/script-src [^;]*'unsafe-inline'/);
+      expect(reportOnlyCsp, path).toContain("default-src 'self'");
+      expect(reportOnlyCsp, path).not.toMatch(/script-src [^;]*'unsafe-inline'/);
     }
     // the mode is decided by the normalised path alone; a path that merely
     // starts with a clean prefix, or climbs out of one, does not inherit it

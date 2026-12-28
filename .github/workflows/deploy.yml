@@ -107,22 +107,35 @@ jobs:
       env:
         HEALTH_DETAIL_TOKEN: ${{ secrets.HEALTH_DETAIL_TOKEN }}
 
-    - name: Verify the CSP is enforced on a guide page and reported on the app shell
-      # G299: the policy is enforced on the guides layer (no inline script
-      # there) and report-only on the app shell. If a deploy ever flips that,
-      # ads or the app break with nothing visible to /health — so read the
-      # live headers. AdSense was retired 2026-10-01 (Factory#4641), so the
-      # policy must not allowlist ad hosts any more.
+    - name: Verify the CSP is strict-enforced on a guide page and baseline-enforced + strict-reported on the app shell
+      # G299 + #505: the strict policy (no inline script) is enforced on the
+      # guides layer and sent as Report-Only on the app shell, while the app
+      # shell enforces APP_SHELL_CSP (which allows 'unsafe-inline' in script-src
+      # until Stage 3 extracts inline scripts). Refuse any deploy that flips
+      # strict script-src onto the app shell or drops either header. AdSense
+      # was retired 2026-10-01 (Factory#4641), so ad hosts stay forbidden.
       run: |
         set -euo pipefail
-        g=$(curl -sI -H 'Cache-Control: no-cache' https://focusbro.net/guides/box-breathing.html)
+        g=$(curl -sI -H 'Cache-Control: no-cache' https://focusbro.net/guides/box-breathing.html | tr -d '\r')
         echo "$g" | grep -qi '^content-security-policy: ' || { echo "::error::guide page is not enforcing CSP"; exit 1; }
         if echo "$g" | grep -qi '^content-security-policy-report-only:'; then echo "::error::guide page still carries a report-only policy"; exit 1; fi
         if echo "$g" | grep -i '^content-security-policy: ' | grep -qi 'googlesyndication\|doubleclick'; then echo "::error::enforced policy still allowlists ad hosts — AdSense was retired (Factory#4641)"; exit 1; fi
-        h=$(curl -sI -H 'Cache-Control: no-cache' https://focusbro.net/)
-        echo "$h" | grep -qi '^content-security-policy-report-only:' || { echo "::error::app shell lost its report-only policy"; exit 1; }
-        if echo "$h" | grep -qi '^content-security-policy: '; then echo "::error::app shell is enforcing CSP — the legacy inline scripts would be blocked"; exit 1; fi
-        echo "CSP: enforced on the guide page, report-only on the app shell"
+        if echo "$g" | grep -i '^content-security-policy: ' | grep -qiE "script-src [^;]*'unsafe-inline'"; then echo "::error::guide page enforced CSP allows unsafe-inline script-src"; exit 1; fi
+        h=$(curl -sI -H 'Cache-Control: no-cache' https://focusbro.net/ | tr -d '\r')
+        h_ros=$(printf '%s\n' "$h" | grep -i '^content-security-policy-report-only:' || true)
+        [ -n "$h_ros" ] || { echo "::error::app shell lost its report-only policy"; exit 1; }
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          printf '%s\n' "$line" | grep -qiE '(^|[[:space:];])script-src[[:space:]]' || { echo "::error::app shell report-only CSP is missing script-src"; exit 1; }
+          if printf '%s\n' "$line" | grep -qiE "script-src [^;]*'unsafe-inline'"; then echo "::error::app shell report-only CSP allows unsafe-inline script-src"; exit 1; fi
+        done <<< "$h_ros"
+        h_csps=$(printf '%s\n' "$h" | grep -i '^content-security-policy:' || true)
+        [ -n "$h_csps" ] || { echo "::error::app shell lost its baseline enforced CSP"; exit 1; }
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          printf '%s\n' "$line" | grep -qiE "script-src [^;]*'unsafe-inline'" || { echo "::error::app shell is enforcing strict script-src CSP without 'unsafe-inline' — the legacy inline scripts would be blocked"; exit 1; }
+        done <<< "$h_csps"
+        echo "CSP: strict-enforced on the guide page, baseline-enforced + strict-reported on the app shell"
 
     - name: Purge Cloudflare Cache
       run: |
