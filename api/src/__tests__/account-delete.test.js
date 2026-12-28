@@ -354,6 +354,41 @@ describe('account deletion — pages and copy', () => {
     expect(modal).toContain('href="/account/delete"');
   });
 
+  it('P1 (codex-fb-501-b): public/index.html and served in-app privacy modal match public/privacy.html and api/src/privacy.js Notifications FCM disclosure verbatim', () => {
+    const staticIndex = readFileSync(new URL('../../../public/index.html', import.meta.url), 'utf8');
+    const staticPrivacy = readFileSync(new URL('../../../public/privacy.html', import.meta.url), 'utf8');
+    const canonicalNotifications = privacySections().find(([h]) => h === 'Notifications')?.[1];
+    expect(canonicalNotifications).toBeTruthy();
+
+    const extractModalNotifications = (html) => {
+      const modalStart = html.indexOf('id="privacyContent"');
+      const modalEnd = html.indexOf('id="termsContent"');
+      expect(modalStart).toBeGreaterThan(0);
+      expect(modalEnd).toBeGreaterThan(modalStart);
+      const modal = html.slice(modalStart, modalEnd);
+      const secStart = modal.indexOf('>Notifications</h3>');
+      expect(secStart).toBeGreaterThan(0);
+      const afterHeading = modal.slice(secStart + '>Notifications</h3>'.length);
+      const nextHeading = afterHeading.indexOf('<h3');
+      expect(nextHeading).toBeGreaterThan(0);
+      return afterHeading.slice(0, nextHeading).trim();
+    };
+
+    const extractPrivacyNotifications = (html) => {
+      const start = html.indexOf('<h2>Notifications</h2>');
+      const end = html.indexOf('<h2>Coaches</h2>');
+      expect(start).toBeGreaterThan(0);
+      expect(end).toBeGreaterThan(start);
+      return html.slice(start + '<h2>Notifications</h2>'.length, end).trim();
+    };
+
+    expect(extractPrivacyNotifications(staticPrivacy)).toBe(canonicalNotifications);
+    expect(extractModalNotifications(staticIndex)).toBe(canonicalNotifications);
+    expect(extractModalNotifications(servedHtml)).toBe(canonicalNotifications);
+    expect(staticIndex).not.toContain('not sent through any third-party push service');
+    expect(servedHtml).not.toContain('not sent through any third-party push service');
+  });
+
   it('the footer and privacy policy link the deletion page', async () => {
     const privacy = await (await get('/privacy.html')).text();
     expect(privacy).toContain('href="/account/delete"');

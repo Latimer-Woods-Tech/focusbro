@@ -611,7 +611,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     return w.fetch('/api/commitments', { credentials: 'same-origin', cache: 'no-store', headers: headers })
       .then(function (r) {
         // Signed out: nothing of theirs should still buzz on this phone.
-        if (r.status === 401) { currentPushToken = null; lastRegisteredToken = null; rotatedPriorPending = 0; abortedInFlightToken = null; lsDel(PUSH_REG_KEY); return cancelOurs().then(function () { return { cleared: true }; }); }
+        if (r.status === 401) { currentPushToken = null; lastRegisteredToken = null; rotatedPriorPending = 0; pushRevokeEpoch += 1; clearPendingRegister({ ok: false, skipped: 'revoked' }); lsDel(PUSH_REG_KEY); return cancelOurs().then(function () { return { cleared: true }; }); }
         if (!r.ok) return { skipped: 'http-' + r.status };
         return r.json().then(function (data) {
           var list = plan((data && data.commitments) || [], Date.now(), tz);
@@ -640,7 +640,17 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
   // ── Cross-device FCM device token consumer (/api/push/device) ──────────────
   // mobile/package.json intentionally omits @capacitor/push-notifications and iOS
   // aps-environment in Phase 1 Mechanism A per docs/MOBILE_APP.md (zero permission creep).
-  var PUSH_REG_KEY = 'fb_push_reg', unregistering = null, registerInFlight = null, registerAbortController = null, pushRevokeEpoch = 0, rotatedPriorPending = 0, abortedInFlightToken = null;
+  var PUSH_REG_KEY = 'fb_push_reg', unregistering = null, registerInFlight = null, registerAbortController = null, pushRevokeEpoch = 0, rotatedPriorPending = 0;
+  var inFlightRegister = null, activeRegisterToken = null, activeRegisterPromise = null, pendingRegisterToken = null, pendingRegisterPromise = null, pendingRegisterResolve = null;
+  function clearPendingRegister(res) {
+    pendingRegisterToken = null;
+    if (pendingRegisterResolve) {
+      var resolve = pendingRegisterResolve;
+      pendingRegisterResolve = null;
+      pendingRegisterPromise = null;
+      resolve(res || { ok: false, skipped: 'revoked' });
+    }
+  }
   function lsDel(k) {
     try {
       if (w.localStorage && typeof w.localStorage.removeItem === 'function') w.localStorage.removeItem(k);
@@ -694,24 +704,18 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       clearTimeout(timerId);
       if (r && !r._timedOut && (r.ok || r.status === 401)) {
         if (rotatedPriorPending > 0) rotatedPriorPending -= 1;
-        if (abortedInFlightToken === priorTok) abortedInFlightToken = null;
         return true;
       }
       return false;
     });
   }
-  function registerPushDevice(rawToken) {
-    if (!isMobilePushPlatform() || !origFetch || !PN || typeof PN.checkPermissions !== 'function') {
-      currentPushToken = null;
-      return Promise.resolve({ ok: false, skipped: 'unavailable' });
-    }
-    var tok = validPushToken(rawToken);
-    if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
+  function executeRegisterPushDevice(tok) {
     var myEpoch = pushRevokeEpoch;
     return PN.checkPermissions().then(function (perm) {
       if (!perm || perm.receive !== 'granted') {
         var hadRegistered = Boolean(lastRegisteredToken || getPushRegFlag() || registerInFlight);
         currentPushToken = null;
+        clearPendingRegister({ ok: false, skipped: 'permission' });
         if (hadRegistered) return unregisterPushDevice().then(function () { return { ok: false, skipped: 'permission' }; });
         return { ok: false, skipped: 'permission' };
       }
@@ -726,12 +730,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       } else if (currentPushToken && currentPushToken !== tok && (registerInFlight || getPushRegFlag())) {
         priorTok = currentPushToken;
       }
-      if (registerInFlight && currentPushToken && currentPushToken !== tok) {
-        abortedInFlightToken = currentPushToken;
-      }
       currentPushToken = tok;
       setPushRegFlag(true);
-      if (registerAbortController) { try { registerAbortController.abort(); } catch (e) {} }
       var ctl = makeAbortController();
       registerAbortController = ctl;
       var postOpts = {
@@ -747,7 +747,6 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
           lastRegisteredToken = null;
           if (currentPushToken === tok) currentPushToken = null;
           rotatedPriorPending = 0;
-          abortedInFlightToken = null;
           setPushRegFlag(false);
           return { ok: false, status: 401 };
         }
@@ -774,9 +773,57 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       return { ok: false, skipped: 'permission-error' };
     });
   }
+  function drainPendingRegister() {
+    if (!pendingRegisterToken) {
+      inFlightRegister = null;
+      activeRegisterToken = null;
+      activeRegisterPromise = null;
+      return Promise.resolve();
+    }
+    var nextTok = pendingRegisterToken;
+    var nextResolve = pendingRegisterResolve;
+    pendingRegisterToken = null;
+    pendingRegisterResolve = null;
+    pendingRegisterPromise = null;
+    activeRegisterToken = nextTok;
+    var nextPromise = executeRegisterPushDevice(nextTok);
+    activeRegisterPromise = nextPromise;
+    return nextPromise.then(function (res) {
+      if (nextResolve) nextResolve(res);
+      return drainPendingRegister();
+    });
+  }
+  function registerPushDevice(rawToken) {
+    if (!isMobilePushPlatform() || !origFetch || !PN || typeof PN.checkPermissions !== 'function') {
+      currentPushToken = null;
+      return Promise.resolve({ ok: false, skipped: 'unavailable' });
+    }
+    var tok = validPushToken(rawToken);
+    if (!tok) return Promise.resolve({ ok: false, skipped: 'invalid' });
+    if (inFlightRegister) {
+      if (!pendingRegisterToken && activeRegisterToken === tok && activeRegisterPromise) {
+        return activeRegisterPromise;
+      }
+      pendingRegisterToken = tok;
+      if (!pendingRegisterPromise) {
+        pendingRegisterPromise = new Promise(function (resolve) {
+          pendingRegisterResolve = resolve;
+        });
+      }
+      return pendingRegisterPromise;
+    }
+    activeRegisterToken = tok;
+    var firstPromise = executeRegisterPushDevice(tok);
+    activeRegisterPromise = firstPromise;
+    inFlightRegister = firstPromise.then(function () {
+      return drainPendingRegister();
+    });
+    return firstPromise;
+  }
   function unregisterPushDevice() {
     if (unregistering) return unregistering;
     pushRevokeEpoch += 1;
+    clearPendingRegister({ ok: false, skipped: 'revoked' });
     var inFlightPost = registerInFlight;
     var inFlightCtl = registerAbortController;
     var priorTok = lastRegisteredToken;
@@ -818,7 +865,6 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       var timerId = null;
       var sendSessionWide = Boolean(
         (priorTok && tok && priorTok !== tok) ||
-        (inFlightPost && abortedInFlightToken && tok && abortedInFlightToken !== tok) ||
         rotatedPriorPending > 0
       );
       var reqOpts = {
@@ -842,7 +888,6 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         if (r && !r._timedOut && (r.ok || r.status === 401)) {
           if (lastRegisteredToken === tok || sendSessionWide) lastRegisteredToken = null;
           rotatedPriorPending = 0;
-          abortedInFlightToken = null;
           setPushRegFlag(false);
           return { ok: true };
         }
@@ -906,7 +951,8 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
         currentPushToken = null;
         lastRegisteredToken = null;
         rotatedPriorPending = 0;
-        abortedInFlightToken = null;
+        pushRevokeEpoch += 1;
+        clearPendingRegister({ ok: false, skipped: 'revoked' });
         lsDel(PUSH_REG_KEY);
       }
       var p = origFetch.apply(w, args);

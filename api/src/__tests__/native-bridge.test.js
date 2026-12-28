@@ -498,7 +498,12 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
       if (method === 'POST' && url === '/api/push/device') {
         if (holdPostPush) {
           return new Promise((resolve, reject) => {
-            pendingPosts.push({ resolve, reject, signal: (init && init.signal) || null });
+            pendingPosts.push({
+              resolve,
+              reject,
+              signal: (init && init.signal) || null,
+              body: init && init.body ? JSON.parse(init.body) : null,
+            });
           });
         }
         if (failPostPush) return Promise.reject(new Error('network_drop_after_commit'));
@@ -979,6 +984,108 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     expect(failDel.calls).toEqual([
       { url: '/api/push/device', method: 'DELETE', body: {} },
     ]);
+  });
+
+  it('P1 (codex-fb-501-b): serializes overlapping FCM token registrations with single-flight coalescing so tok3 always commits last and is never overwritten by stale tok2', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tok1 = 'fcm_serial_tok1_11111111111111111111111';
+    const tok2 = 'fcm_serial_tok2_22222222222222222222222';
+    const tok3 = 'fcm_serial_tok3_33333333333333333333333';
+    const tok4 = 'fcm_serial_tok4_44444444444444444444444';
+
+    // Track simulated server-side session token state (like D1 replaceSessionStmt: last POST wins)
+    let serverToken = null;
+    b.listeners['PN:registration']({ value: tok1 });
+    await new Promise((r) => setTimeout(r, 0));
+    serverToken = tok1;
+
+    // 1. Overlapping tok2 -> tok3 -> tok4 while tok2 POST is still in-flight on the wire
+    b.calls.length = 0;
+    b.setHoldPostPush(true);
+
+    const p2 = b.win.FocusBroNative.registerPushDevice(tok2);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.pendingPosts[0].body.token).toBe(tok2);
+
+    const p3 = b.win.FocusBroNative.registerPushDevice(tok3);
+    const p4 = b.win.FocusBroNative.registerPushDevice(tok4);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Must NOT abort already-sent tok2 POST and must NOT issue tok3/tok4 POST until tok2 settles!
+    expect(b.pendingPosts[0].signal.aborted).toBe(false);
+    expect(b.pendingPosts).toHaveLength(1);
+
+    // Server commits tok2 and returns 200 -> only NOW does single-flight queue drain latest coalesced token (tok4, skipping tok3)!
+    serverToken = b.pendingPosts[0].body.token;
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(p2).resolves.toEqual({ ok: true, platform: 'android' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(b.pendingPosts).toHaveLength(2);
+    expect(b.pendingPosts[1].body.token).toBe(tok4);
+    expect(b.calls.filter((c) => c.method === 'POST').map((c) => c.body.token)).toEqual([tok2, tok4]);
+
+    // Server commits tok4 -> tok4 is strictly last on the server and both p3/p4 resolve!
+    serverToken = b.pendingPosts[1].body.token;
+    b.pendingPosts[1].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(p3).resolves.toEqual({ ok: true, platform: 'android' });
+    await expect(p4).resolves.toEqual({ ok: true, platform: 'android' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(serverToken).toBe(tok4);
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.body.token === tok4)).toEqual([]);
+
+    // 2. Overlapping tokA (fails 500) -> tokB: tokB waits for tokA to settle and still commits tokB
+    b.calls.length = 0;
+    b.pendingPosts.length = 0;
+    const tokA = 'fcm_serial_fail_tokA_555555555555555555';
+    const tokB = 'fcm_serial_ok_tokB_66666666666666666666';
+
+    const pA = b.win.FocusBroNative.registerPushDevice(tokA);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+    const pB = b.win.FocusBroNative.registerPushDevice(tokB);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(b.pendingPosts).toHaveLength(1);
+
+    b.pendingPosts[0].resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await expect(pA).resolves.toEqual({ ok: false, status: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(b.pendingPosts).toHaveLength(2);
+    expect(b.pendingPosts[1].body.token).toBe(tokB);
+    serverToken = b.pendingPosts[1].body.token;
+    b.pendingPosts[1].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(pB).resolves.toEqual({ ok: true, platform: 'android' });
+    expect(serverToken).toBe(tokB);
+
+    // 3. Overlapping tokX -> tokY cancelled if OS permission is revoked before tokX settles
+    b.calls.length = 0;
+    b.pendingPosts.length = 0;
+    const tokX = 'fcm_serial_revoke_tokX_7777777777777777';
+    const tokY = 'fcm_serial_revoke_tokY_8888888888888888';
+
+    const pX = b.win.FocusBroNative.registerPushDevice(tokX);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+    const pY = b.win.FocusBroNative.registerPushDevice(tokY);
+
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts[0].signal.aborted).toBe(true);
+
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await pX;
+    await pY;
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.calls.filter((c) => c.method === 'POST').map((c) => c.body.token)).toEqual([tokX]);
+    expect(b.calls.some((c) => c.method === 'DELETE')).toBe(true);
   });
 });
 
