@@ -830,6 +830,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
     clearPendingRegister({ ok: false, skipped: 'revoked' });
     var inFlightPost = registerInFlight;
     var inFlightCtl = registerAbortController;
+    var wasInFlight = Boolean(inFlightRegister || registerAbortController);
     var priorTok = lastRegisteredToken;
     var tok = currentPushToken || lastRegisteredToken;
     currentPushToken = null;
@@ -868,6 +869,7 @@ export const NATIVE_BRIDGE_SCRIPT = `(function () {
       var ctl = makeAbortController();
       var timerId = null;
       var sendSessionWide = Boolean(
+        wasInFlight ||
         (priorTok && tok && priorTok !== tok) ||
         rotatedPriorPending > 0
       );

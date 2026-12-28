@@ -1136,6 +1136,47 @@ describe('cross-device mobile push registration consumer (/api/push/device)', ()
     expect(serverToken).toBe(tokB);
     expect(b.calls.filter((c) => c.method === 'DELETE' && c.body.token === tokB)).toEqual([]);
   });
+
+  it('P1 (codex-fb-501-d): on fresh install (no prior lastRegisteredToken), revoking permission while POST A is in-flight and B is queued sends session-wide DELETE {} instead of { token: B }', async () => {
+    const b = bootWithPush({ receive: 'granted', platform: 'android' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tokA = 'fcm_fresh_inflight_tokA_111111111111111';
+    const tokB = 'fcm_fresh_queued_tokB_22222222222222222';
+
+    b.calls.length = 0;
+    b.setHoldPostPush(true);
+
+    // 1. Fresh install: no prior lastRegisteredToken; POST A starts and stays in-flight
+    const pA = b.win.FocusBroNative.registerPushDevice(tokA);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+    expect(b.pendingPosts[0].body.token).toBe(tokA);
+
+    // 2. Newer token B is queued while A is still in-flight
+    const pB = b.win.FocusBroNative.registerPushDevice(tokB);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts).toHaveLength(1);
+
+    // 3. Permission is revoked before A settles -> aborts A and cancels B
+    b.PN.setReceive('denied');
+    b.listeners['App:resume']();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b.pendingPosts[0].signal.aborted).toBe(true);
+    expect(b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device')).toHaveLength(0);
+
+    // 4. Server committed A despite client abort -> DELETE /api/push/device must send {} (session-wide), never { token: B }
+    b.pendingPosts[0].resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await expect(pA).resolves.toEqual({ ok: false, skipped: 'revoked' });
+    await expect(pB).resolves.toEqual({ ok: false, skipped: 'revoked' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(b.calls.filter((c) => c.method === 'POST' && c.url === '/api/push/device').map((c) => c.body.token)).toEqual([tokA]);
+    const deletes = b.calls.filter((c) => c.method === 'DELETE' && c.url === '/api/push/device');
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].body).toEqual({});
+    expect(b.win.localStorage.getItem('fb_push_reg')).toBeNull();
+  });
 });
 
 describe('Android App Links', () => {
