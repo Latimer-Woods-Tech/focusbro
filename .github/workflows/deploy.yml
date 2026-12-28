@@ -122,12 +122,19 @@ jobs:
         if echo "$g" | grep -i '^content-security-policy: ' | grep -qi 'googlesyndication\|doubleclick'; then echo "::error::enforced policy still allowlists ad hosts — AdSense was retired (Factory#4641)"; exit 1; fi
         if echo "$g" | grep -i '^content-security-policy: ' | grep -qiE "script-src [^;]*'unsafe-inline'"; then echo "::error::guide page enforced CSP allows unsafe-inline script-src"; exit 1; fi
         h=$(curl -sI -H 'Cache-Control: no-cache' https://focusbro.net/ | tr -d '\r')
-        h_ro=$(printf '%s\n' "$h" | grep -i '^content-security-policy-report-only:' | head -n1 || true)
-        [ -n "$h_ro" ] || { echo "::error::app shell lost its report-only policy"; exit 1; }
-        if echo "$h_ro" | grep -qiE "script-src [^;]*'unsafe-inline'"; then echo "::error::app shell report-only CSP allows unsafe-inline script-src"; exit 1; fi
-        h_csp=$(printf '%s\n' "$h" | grep -i '^content-security-policy:' | head -n1 || true)
-        [ -n "$h_csp" ] || { echo "::error::app shell lost its baseline enforced CSP"; exit 1; }
-        echo "$h_csp" | grep -qiE "script-src [^;]*'unsafe-inline'" || { echo "::error::app shell is enforcing strict script-src CSP without 'unsafe-inline' — the legacy inline scripts would be blocked"; exit 1; }
+        h_ros=$(printf '%s\n' "$h" | grep -i '^content-security-policy-report-only:' || true)
+        [ -n "$h_ros" ] || { echo "::error::app shell lost its report-only policy"; exit 1; }
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          printf '%s\n' "$line" | grep -qiE '(^|[[:space:];])script-src[[:space:]]' || { echo "::error::app shell report-only CSP is missing script-src"; exit 1; }
+          if printf '%s\n' "$line" | grep -qiE "script-src [^;]*'unsafe-inline'"; then echo "::error::app shell report-only CSP allows unsafe-inline script-src"; exit 1; fi
+        done <<< "$h_ros"
+        h_csps=$(printf '%s\n' "$h" | grep -i '^content-security-policy:' || true)
+        [ -n "$h_csps" ] || { echo "::error::app shell lost its baseline enforced CSP"; exit 1; }
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          printf '%s\n' "$line" | grep -qiE "script-src [^;]*'unsafe-inline'" || { echo "::error::app shell is enforcing strict script-src CSP without 'unsafe-inline' — the legacy inline scripts would be blocked"; exit 1; }
+        done <<< "$h_csps"
         echo "CSP: strict-enforced on the guide page, baseline-enforced + strict-reported on the app shell"
 
     - name: Purge Cloudflare Cache

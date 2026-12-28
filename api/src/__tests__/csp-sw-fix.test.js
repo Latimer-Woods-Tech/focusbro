@@ -33,15 +33,20 @@ describe('app shell CSP', () => {
     });
   }
 
-  it('deploy.yml CSP smoke check validates APP_SHELL_CSP allows unsafe-inline script-src while Report-Only stays strict', async () => {
+  it('deploy.yml CSP smoke check validates all APP_SHELL_CSP headers allow unsafe-inline script-src while Report-Only has strict script-src', async () => {
     const deployWf = readFileSync(resolve(REPO_ROOT, '.github/workflows/deploy.yml'), 'utf8');
-    expect(deployWf).not.toContain('if echo "$h" | grep -qi \'^content-security-policy: \'');
-    expect(deployWf).toContain("script-src [^;]*'unsafe-inline'");
+    const cspStep = deployWf.slice(deployWf.indexOf('- name: Verify the CSP is strict-enforced'));
+    expect(cspStep).not.toContain('if echo "$h" | grep -qi \'^content-security-policy: \'');
+    expect(cspStep).not.toContain('head -n1');
+    expect(cspStep).toContain('while IFS= read -r line; do');
+    expect(cspStep).toContain("script-src [^;]*'unsafe-inline'");
+    expect(cspStep).toContain('script-src[[:space:]]');
 
     const rootRes = await get('/');
     const appCsp = rootRes.headers.get('Content-Security-Policy') || '';
     const appRo = rootRes.headers.get('Content-Security-Policy-Report-Only') || '';
     expect(appCsp).toMatch(/script-src [^;]*'unsafe-inline'/);
+    expect(appRo).toMatch(/(?:^|[;\s])script-src\s/);
     expect(appRo).not.toMatch(/script-src [^;]*'unsafe-inline'/);
   });
 });

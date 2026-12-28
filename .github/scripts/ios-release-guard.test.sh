@@ -174,8 +174,14 @@ def idx(pred):
         if pred(x): return i
     return 99
 ci = idx(lambda x: "npm ci" in x.get("run", ""))
+ar = idx(lambda x: "xcodebuild" in x.get("run", "") and "CODE_SIGNING_ALLOWED=NO" in x.get("run", ""))
 au = idx(lambda x: x.get("uses", "").startswith("google-github-actions/"))
+fk = idx(lambda x: "gcloud secrets versions access" in x.get("run", ""))
+ex = idx(lambda x: "xcodebuild -exportArchive" in x.get("run", ""))
 chk("signed npm ci precedes first google-github-actions step", ci < au < 99)
+chk("signed unsigned archive precedes first google-github-actions step", ci < ar < au < 99)
+chk("signed unsigned archive precedes ASC key retrieval and exportArchive", ar < fk <= ex < 99)
+chk("signed GCP auth precedes ASC key retrieval", au < fk < 99)
 for n, o in res: print(("PASS " if o else "FAIL ") + "workflow: " + n)
 sys.exit(0 if all(o for _, o in res) else 1)
 PY

@@ -261,7 +261,7 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(pbx).toContain('PrivacyInfo.xcprivacy in Resources');
   });
 
-  it('ios-release.yml archives unsigned to avoid dev-profile device checks, preserves App.entitlements, and signs via -exportArchive', () => {
+  it('ios-release.yml archives unsigned before GCP WIF auth and ASC key retrieval, preserves App.entitlements, and signs via -exportArchive', () => {
     const wf = readFileSync(resolve(REPO_ROOT, '.github/workflows/ios-release.yml'), 'utf8');
     const signedJob = wf.slice(wf.indexOf('\n  signed:'));
     expect(signedJob).toContain('CODE_SIGNING_ALLOWED=NO');
@@ -270,6 +270,17 @@ describe('iOS App Store readiness — automatic signing, export compliance, and 
     expect(signedJob).toContain('xcodebuild -exportArchive');
     expect(signedJob).toContain('Add :method string app-store-connect');
     expect(signedJob).toContain('Add :destination string $DEST');
+
+    const archiveIdx = signedJob.indexOf('CODE_SIGNING_ALLOWED=NO');
+    const adHocIdx = signedJob.indexOf('codesign --force --sign - --entitlements App/App.entitlements');
+    const wifIdx = signedJob.indexOf('google-github-actions/auth@');
+    const ascKeyIdx = signedJob.indexOf('gcloud secrets versions access');
+    const exportIdx = signedJob.indexOf('xcodebuild -exportArchive');
+    expect(archiveIdx).toBeGreaterThan(-1);
+    expect(adHocIdx).toBeGreaterThan(archiveIdx);
+    expect(wifIdx).toBeGreaterThan(adHocIdx);
+    expect(ascKeyIdx).toBeGreaterThan(wifIdx);
+    expect(exportIdx).toBeGreaterThan(ascKeyIdx);
   });
 
   it('Info.plist declares ITSAppUsesNonExemptEncryption = false so TestFlight builds clear export compliance automatically', () => {
