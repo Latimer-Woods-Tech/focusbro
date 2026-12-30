@@ -2729,6 +2729,30 @@ const serveContact = async () => {
 router.get('/contact.html', serveContact);
 router.get('/contact', serveContact);
 
+const serveSupport = async () => {
+  const page = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FocusBro Support</title>
+  <meta name="description" content="How to get help with FocusBro." />
+  <link rel="canonical" href="https://focusbro.net/support" />
+</head>
+<body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
+  <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/contact.html">Contact</a></nav>
+  <main>
+    <h1>FocusBro Support</h1>
+    <p>Questions about using the app, bug reports, or feature ideas: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
+    <p>Self-service account deletion is available at <a href="/account/delete">Delete your account</a>. Data handling is described in the <a href="/privacy.html">Privacy Policy</a>.</p>
+  </main>
+</body>
+</html>`;
+  return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
+};
+router.get('/support.html', serveSupport);
+router.get('/support', serveSupport);
+
 // ── COACH DASHBOARD (skeleton, read-only — Contender #10, Phase A) ──
 // An operator-facing view of the clients a coach supports and each client's
 // kept-word momentum. Self-contained: signs in against /auth/login, uses the
@@ -3069,7 +3093,7 @@ const SENTRY_STATIC_PATH_SEGMENTS = new Set([
   'stripe', 'sync', 'push', 'public', 'events', 'edit', 'pause', 'resume', 'release',
   'session', 'exchange', 'claim', 'signin', 'signup', 'signout', 'invite', 'accept',
   'verify', 'reset', 'recover', '.well-known', 'security.txt', 'privacy.html',
-  'terms.html', 'about.html', 'contact.html', 'index.html', 'manifest.json', 'sw.js',
+  'terms.html', 'about.html', 'contact.html', 'support.html', 'index.html', 'manifest.json', 'sw.js',
 ]);
 
 export function templateSentryPathname(rawUrlOrPath) {
