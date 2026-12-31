@@ -48,5 +48,5 @@ test('theme stays reachable on phones through More', async ({ page }) => {
   await expect(page.locator('#themeToggle')).toBeHidden();
   await page.locator('nav.app-nav .nav-item:visible').last().click();
   await expect(page.locator('#cmdPalette')).toHaveClass(/\bopen\b/);
-  await expect(page.getByText('Light / dark theme')).toBeVisible();
+  await expect(page.getByText('Theme: System / Paper / Dark')).toBeVisible();
 });

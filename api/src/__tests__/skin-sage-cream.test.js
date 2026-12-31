@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import worker from '../index.js';
 import { pageShellStyle, pageHead } from '../page-shell.js';
-import { SKIN_ID, PAPER, DARK, FONT_HEADING, FONT_BODY, SKIN_THEME_SCRIPT, contrast } from '../skin.js';
+import { PAPER, DARK, FONT_HEADING, FONT_BODY, SKIN_THEME_SCRIPT, contrast } from '../skin.js';
 
 // SKIN-WAVE3: green-craft/sage-cream on focusbro.net — Paper (sage-cream) + Dark (chrome-blue),
 // zero external font hosts, zero pure black/white surfaces, WCAG AA text contrast, System/Paper/Dark.
