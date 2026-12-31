@@ -530,7 +530,7 @@ export function renderProPage(state = {}) {
   }
 
   return `<!doctype html>
-<html lang="en"${native ? ' data-native-app="app"' : ''}><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"${native ? ' data-native-app="app"' : ''}><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
 <title>FocusBro Pro</title>
 <meta name="description" content="FocusBro Pro — text follow-ups, the full weekly report, and saved mixes." />

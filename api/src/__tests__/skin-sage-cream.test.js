@@ -31,18 +31,31 @@ const appPaper = tokens(block(source, '  body[data-theme="light"] {'));
 const appPairs = (t) => [[t.text, t.bg], [t.text, t['bg-card']], [t['text-muted'], t.bg], [t['text-muted'], t['bg-card']],
   [t['text-dim'], t.bg], [t['text-dim'], t['bg-card']], [t.primary, t.bg], [t.primary, t['bg-card']], [t['on-accent'], t['accent-fill']]];
 
+// Intentionally scriptless static pages (dead-routes-and-hygiene requires zero <script tags).
+const SCRIPTLESS = new Set(['/support', '/privacy.html', '/terms.html', '/about.html', '/contact.html']);
+// The SPA shell defines its own inline System/Paper/Dark toggle (fbApplyTheme); /pro/ is rendered by pro.js
+// with its own scripts (pro.js, native-bridge.js) and carries only the data-skin stamp.
+const OWN_THEME = new Set(['/', '/pro/']);
 const PAGES = ['/', '/pro/', '/support', '/privacy.html', '/terms.html', '/about.html', '/contact.html'];
 
 describe('SKIN-WAVE3 sage-cream — served pages', () => {
   for (const path of PAGES) {
-    it(`${path} carries data-skin, zero Google Fonts in body and CSP, and the theme script`, async () => {
+    it(`${path} carries data-skin and zero Google Fonts in body and CSP, with theme handling matching its template`, async () => {
       const res = await get(path);
       expect(res.status, path).toBe(200);
       expect(res.headers.get('content-type')).toMatch(/text\/html/);
       const html = await res.text();
       expect(hasSkin(html), path).toBe(true);
       expect(googleFontHosts(html), path).toEqual([]);
-      expect(html).toContain('<script src="/skin-theme.js" defer></script>');
+      if (SCRIPTLESS.has(path)) {
+        expect(html, path).not.toMatch(/<script/i);
+      } else if (path === '/') {
+        expect(html).toContain('function fbApplyTheme');
+        expect(hasToggle(html), path).toBe(true);
+      } else {
+        expect(OWN_THEME.has(path), path).toBe(true);
+        expect(html, path).toContain('<script src="/pro.js');
+      }
       for (const h of ['Content-Security-Policy', 'Content-Security-Policy-Report-Only']) {
         expect(googleFontHosts(res.headers.get(h) || ''), `${path} ${h}`).toEqual([]);
       }

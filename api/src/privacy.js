@@ -79,7 +79,7 @@ ${privacySections().map(([h, body]) => `<h2>${h}</h2>\n${body}`).join('\n\n')}`;
 /** GET /privacy.html */
 export function renderPrivacyPage() {
   return `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>FocusBro Privacy Policy</title><meta name="description" content="What FocusBro stores and why: your account, words and check-ins, phone number and texts, notifications, payments, deletion, and your rights." />
 <link rel="canonical" href="https://focusbro.net/privacy.html" />
 <meta property="og:title" content="FocusBro Privacy Policy" />

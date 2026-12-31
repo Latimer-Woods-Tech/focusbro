@@ -11,7 +11,7 @@ import { SW_CLIENT_SCRIPT } from './sw-client.js';
 import { guides, renderGuidePage, renderGuidesIndex } from './guides/index.js';
 import { GUIDE_VIEW_SCRIPT, CAFFEINE_SCRIPT, BREATH_SCRIPT } from './guides/scripts.js';
 import { NATIVE_BRIDGE_SCRIPT } from './native-bridge.js';
-import { SKIN_THEME_SCRIPT, stampSkin } from './skin.js';
+import { SKIN_THEME_SCRIPT } from './skin.js';
 import { assetLinksResponse } from './assetlinks.js';
 import { FOLLOW_THROUGH, followThroughFigures, renderFollowThroughPage } from './guides/follow-through.js';
 import { registerAccountabilityRoutes, nextOccurrenceISO } from './accountability.js';
@@ -2614,7 +2614,7 @@ router.get('/privacy', servePrivacy);
 
 const serveTerms = async () => {
   const page = `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro focus timers, wellness tools, and optional accountability check-ins." />
 <link rel="canonical" href="https://focusbro.net/terms.html" />
 <meta property="og:title" content="FocusBro Terms of Service" />
@@ -2641,7 +2641,7 @@ router.get('/terms', serveTerms);
 
 const serveAbout = async () => {
   const page = `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>About FocusBro</title><meta name="description" content="What FocusBro is, how its focus and recovery tools work, and who builds it." />
 <link rel="canonical" href="https://focusbro.net/about.html" />
 <meta property="og:title" content="About FocusBro" />
@@ -2694,7 +2694,7 @@ router.get('/api/public/follow-through', async (request, env) => {
 
 const serveContact = async () => {
   const page = `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2733,7 +2733,7 @@ router.get('/contact', serveContact);
 
 const serveSupport = async () => {
   const page = `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2938,7 +2938,7 @@ router.get('/api/gallery', () => new Response(JSON.stringify({ error: 'Gone' }),
 // ── 404 Fallback ──
 function renderNotFoundPage() {
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -3071,8 +3071,7 @@ async function stampNativeApp(response, request) {
     const init = { status: response.status, statusText: response.statusText, headers };
     const html = await response.text();
     headers.delete('Content-Length');
-    // SKIN-WAVE3: every HTML page carries data-skin="green-craft/sage-cream" and the theme script.
-    let body = stampSkin(html);
+    let body = html;
     if (isNativeAppRequest(request) && !/<html[^>]*data-native-app/i.test(body)) body = body.replace(/<html(?=[\s>])/i, '<html data-native-app="app"');
     return new Response(body, init);
   } catch (err) {
