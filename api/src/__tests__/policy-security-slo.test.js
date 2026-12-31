@@ -27,8 +27,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('#457 — Google Fonts privacy disclosure across every privacy surface', () => {
-  it('names Google Fonts (fonts.googleapis.com / fonts.gstatic.com), IP/header transmission, and zero tracking cookies in parity', async () => {
+describe('#457 / SKIN-WAVE3 — typeface disclosure across every privacy surface (no Google Fonts)', () => {
+  it('states fonts are on-device (no Google Fonts), plus IP logging, zero tracking cookies and Sentry, in parity', async () => {
     const publicPrivacy = readFileSync(new URL('../../../public/privacy.html', import.meta.url), 'utf8');
     const servedPrivacy = await (await get('/privacy.html')).text();
     const body = privacyPolicyBody();
@@ -41,9 +41,9 @@ describe('#457 — Google Fonts privacy disclosure across every privacy surface'
       ['public/privacy.html', publicPrivacy],
       ['in-app #privacyContent modal', modal],
     ]) {
-      expect(surface, label).toContain('Google Fonts');
-      expect(surface, label).toContain('fonts.googleapis.com');
-      expect(surface, label).toContain('fonts.gstatic.com');
+      expect(surface, label).toContain('typefaces already on your device');
+      expect(surface, label).not.toContain('fonts.googleapis.com');
+      expect(surface, label).not.toContain('fonts.gstatic.com');
       expect(surface, label).toMatch(/IP address/i);
       expect(surface, label).toMatch(/no tracking cookies/i);
       expect(surface, label).toContain('Sentry');

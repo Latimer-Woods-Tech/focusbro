@@ -16,6 +16,7 @@ import servedHtml from '../html.js';
 import worker from '../index.js';
 import { brandAssetResponse, BRAND, MARK_SVG } from '../brand-assets.js';
 import { pageShellStyle } from '../page-shell.js';
+import { DARK, PAPER } from '../skin.js';
 
 const stmt = { bind() { return stmt; }, first: async () => null, all: async () => ({ results: [] }), run: async () => ({ success: true }) };
 const env = { JWT_SECRET: 'test-secret', BUILD_SHA: 'test', KV_CACHE: { get: async () => null, put: async () => {} }, DB: { prepare: () => stmt } };
@@ -87,8 +88,10 @@ describe('brand assets', () => {
     const manifest = await (await get('/manifest.json')).json();
     expect(manifest.theme_color).toBe(BRAND.ink);
     expect(manifest.icons.some((i) => i.src === '/icon-512.png' && /maskable/.test(i.purpose))).toBe(true);
-    expect(servedHtml).toContain(`--primary: ${BRAND.amber}`);
-    expect(servedHtml).toContain(`content="${BRAND.ink}"`);
+    // SKIN-WAVE3: the app shell serves the skin Dark palette; the amber brand mark/shell base stay below.
+    expect(servedHtml).toContain(`--primary: ${DARK.brand}`);
+    expect(servedHtml).toContain(`<meta name="theme-color" content="${DARK.bg}" media="(prefers-color-scheme: dark)">`);
+    expect(servedHtml).toContain(`<meta name="theme-color" content="${PAPER.bg}" media="(prefers-color-scheme: light)">`);
     expect(MARK_SVG).toContain(BRAND.amber);
     expect(pageShellStyle()).toContain(`--primary: ${BRAND.amber}`);
     expect(pageShellStyle()).not.toMatch(/#0ea5e9|#0a0e27|#6366f1/i);
