@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import worker from '../index.js';
 import { pageShellStyle, pageHead } from '../page-shell.js';
-import { PAPER, DARK, FONT_HEADING, FONT_BODY, SKIN_THEME_SCRIPT, contrast } from '../skin.js';
+import { PAPER, DARK, PAPER_SEMANTIC, FONT_HEADING, FONT_BODY, SKIN_THEME_SCRIPT, contrast } from '../skin.js';
 
 // SKIN-WAVE3: green-craft/sage-cream on focusbro.net — Paper (sage-cream) + Dark (chrome-blue),
 // zero external font hosts, zero pure black/white surfaces, WCAG AA text contrast, System/Paper/Dark.
@@ -17,7 +17,7 @@ const hasSkin = (html) => /<html[^>]*\sdata-skin="green-craft\/sage-cream"/.test
 const googleFontHosts = (text) => text.match(/fonts\.(googleapis|gstatic)\.com/g) || [];
 const stripPrint = (css) => css.replace(/@media print\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, '');
 const PURE = '(?:#fff(?:fff)?|#000(?:000)?|white|black)(?![0-9a-z])';
-const pureSurfaces = (css) => stripPrint(css).match(new RegExp(`(?:background(?:-color)?|--bg[a-z-]*)\\s*:\\s*${PURE}`, 'gi')) || [];
+const pureSurfaces = (css) => stripPrint(css).match(new RegExp(`(?:background(?:-color)?|--[a-z-]*(?:bg|card|surface)[a-z-]*)\\s*:\\s*${PURE}`, 'gi')) || [];
 const hasToggle = (text) => ['System', 'Paper', 'Dark'].every((w) => text.includes(w));
 const AA = 4.5;
 const failsAA = (pairs) => pairs.filter(([fg, bg]) => contrast(fg, bg) < AA);
@@ -116,6 +116,45 @@ describe('SKIN-WAVE3 sage-cream — source of truth', () => {
     expect(hasToggle(SKIN_THEME_SCRIPT)).toBe(true);
     expect(shell).toContain('prefers-color-scheme: light');
     expect(shell).toContain(':root[data-theme="paper"]');
+  });
+});
+
+describe('SKIN-WAVE3 sage-cream — Law 6 review fixes', () => {
+  const shell = pageShellStyle();
+  const paperBlock = () => { const i = shell.indexOf(':root[data-theme="paper"]{'); return shell.slice(i, shell.indexOf('}', i)); };
+  const shellTok = (blk) => Object.fromEntries([...blk.matchAll(/--([a-z-]+):(#[0-9a-f]{6});/gi)].map((m) => [m[1], m[2].toLowerCase()]));
+  const SEM = ['success-light', 'warn-light', 'danger-light', 'blue-light', 'teal', 'purple'];
+  const semPairs = (t) => SEM.flatMap((k) => [[t[k], PAPER.bg], [t[k], PAPER.surface], [t[k], '#faf9f5']]);
+
+  it('(a) shell Paper --success-light and other foreground tokens are >= 4.5:1 on Paper surfaces', () => {
+    const t = shellTok(paperBlock());
+    expect(t['success-light']).toBe(PAPER_SEMANTIC['success-light']);
+    expect(failsAA(semPairs(t))).toEqual([]);
+    expect(contrast(t['success-light'], PAPER.bg)).toBeGreaterThanOrEqual(AA);
+    const media = shell.slice(shell.indexOf('@media (prefers-color-scheme: light)'));
+    expect(media).toContain('--success-light:' + PAPER_SEMANTIC['success-light']);
+  });
+  it('(a) Dark mode keeps a light mint success text >= 4.5:1 on Dark bg', () => {
+    expect(failsAA([['#6cc79a', '#121417'], ['#8fd6b1', DARK.bg]])).toEqual([]);
+    expect(shell).toContain('--success-light: #8fd6b1');
+  });
+  it('(b) pageHead loads /skin-theme.js deferred, with no inline script', () => {
+    const head = pageHead({ title: 't', description: 'd' });
+    expect(head).toContain('<script src="/skin-theme.js" defer></script>');
+    expect(head).not.toMatch(/<script(?![^>]*\ssrc=)/i);
+  });
+  it('(c) the 404 response has zero #ffffff/#000000 backgrounds', async () => {
+    const res = await get('/definitely-not-a-page');
+    expect(res.status).toBe(404);
+    expect(pureSurfaces(await res.text())).toEqual([]);
+  });
+  it('guides carry no pure white surface', () => {
+    expect(pureSurfaces(readFileSync(new URL('../guides/index.js', import.meta.url), 'utf8'))).toEqual([]);
+  });
+  it('mutants: light-mint on Paper, missing script, white 404 card are caught', () => {
+    expect(failsAA(semPairs({ ...shellTok(paperBlock()), 'success-light': '#8fd6b1' }))).not.toEqual([]);
+    expect(pageHead({ title: 't', description: 'd' }).replace('/skin-theme.js', '/x.js')).not.toContain('/skin-theme.js');
+    expect(pureSurfaces('main{background:var(--card)} :root{--card: #ffffff;}')).not.toEqual([]);
   });
 });
 

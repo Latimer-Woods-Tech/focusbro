@@ -189,7 +189,7 @@ export function pageHead({ title, description, maxWidth = 720 }) {
 <meta name="description" content="${description}" />
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="/manifest.json">
-${pageShellStyle({ maxWidth })}</head>`;
+${pageShellStyle({ maxWidth })}<script src="/skin-theme.js" defer></script></head>`;
 }
 
 /**

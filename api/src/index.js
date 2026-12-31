@@ -2948,7 +2948,7 @@ function renderNotFoundPage() {
     :root {
       color-scheme: light;
       --bg: #f6f4ef;
-      --card: #ffffff;
+      --card: #faf9f5;
       --border: #d8d4cb;
       --text: #111318;
       --muted: #363a42;

@@ -14,16 +14,22 @@ export const PAPER = {
   bg: '#f5f4ec', surface: '#e8ebdc', ink: '#20291f', muted: '#4f5a49', line: '#d3d8c2',
   brand: '#3e5c3a', brandInk: '#ffffff', accent: '#c58a3a', accentInk: '#1d1405',
 };
+/** Foreground semantic tokens for light Paper surfaces (dark enough for AA on bg, surface and tints). */
+export const PAPER_SEMANTIC = {
+  success: '#1e5e3a', 'success-light': '#1e5e3a', 'warn-light': '#8a4710', 'danger-light': '#9b2c22',
+  'blue-light': '#2a5588', teal: '#1d6456', purple: '#54429e',
+};
 export const DARK = {
   bg: '#0e1621', surface: '#162334', ink: '#eef3f9', muted: '#aebccd', line: '#27384d',
   brand: '#4aaeff', brandInk: '#06101a', accent: '#ffcf4a', accentInk: '#1a1400',
 };
 
 /** Shared shell-page tokens for one palette (names match page-shell.js CSS). */
+const semanticVars = (dark) => (dark ? '' : Object.entries(PAPER_SEMANTIC).map(([k, v]) => `--${k}:${v};`).join(''));
 const shellVars = (p, dark) => `--bg:${p.bg};--bg-secondary:${p.bg};--bg-card:${p.surface};--bg-card-hover:${p.line};`
   + `--border:${p.line};--border-light:${p.line};--text:${p.ink};--text-muted:${p.muted};--text-dim:${p.muted};`
   + `--primary:${p.brand};--primary-light:${p.brand};--primary-dim:${p.line};--on-accent:${dark ? p.accentInk : p.brandInk};`
-  + `color-scheme:${dark ? 'dark' : 'light'};`;
+  + semanticVars(dark) + `color-scheme:${dark ? 'dark' : 'light'};`;
 
 /** Palette + theme-mode CSS for shell pages: Dark default, System follows the device, Paper explicit. */
 export const SHELL_SKIN_CSS = `:root{${shellVars(DARK, true)}--font:${FONT_BODY};--font-display:${FONT_HEADING};}

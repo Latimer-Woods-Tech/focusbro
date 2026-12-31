@@ -21,7 +21,7 @@ export const SHELL_CSS = `
     --guide-border-subtle: #ece8e0;
     --guide-border-strong: #d9d4ca;
     --guide-card-hover-border: #e2b878;
-    --guide-input-bg: #ffffff;
+    --guide-input-bg: #faf9f5;
     --guide-text: #1c1b19;
     --guide-text-secondary: #3d3b37;
     --guide-text-muted: #5d5a54;
