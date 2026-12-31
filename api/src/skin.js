@@ -52,7 +52,7 @@ function apply(m){
 function mount(){
   apply(get());
   if(d.getElementById('themeToggle')||d.querySelector('.skin-theme'))return;
-  var box=d.createElement('div');box.className='skin-theme';box.setAttribute('role','group');box.setAttribute('aria-label','Theme');
+  var box=d.createElement('aside');box.className='skin-theme';box.setAttribute('aria-label','Appearance');
   [['system','System'],['light','Paper'],['dark','Dark']].forEach(function(o){
     var b=d.createElement('button');b.type='button';b.textContent=o[1];b.setAttribute('data-theme-mode',o[0]);
     b.addEventListener('click',function(){try{localStorage.setItem(K,o[0]);}catch(e){}apply(o[0]);sync();});

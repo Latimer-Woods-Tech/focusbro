@@ -114,6 +114,10 @@ describe('SKIN-WAVE3 sage-cream — source of truth', () => {
     expect(source).toContain('id="themeToggle"');
     expect(hasToggle(source.slice(source.indexOf('function fbThemeMode')))).toBe(true);
     expect(hasToggle(SKIN_THEME_SCRIPT)).toBe(true);
+    // axe 'region': the floating toggle must live in a named landmark
+    expect(SKIN_THEME_SCRIPT).toContain("createElement('aside')");
+    expect(SKIN_THEME_SCRIPT).toContain("setAttribute('aria-label','Appearance')");
+    expect(SKIN_THEME_SCRIPT).not.toContain("createElement('div')");
     expect(shell).toContain('prefers-color-scheme: light');
     expect(shell).toContain(':root[data-theme="paper"]');
   });
