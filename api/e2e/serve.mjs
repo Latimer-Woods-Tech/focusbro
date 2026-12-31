@@ -11,6 +11,7 @@ import { renderMePage } from '../src/me.js';
 import { guides, renderGuidePage } from '../src/guides/index.js';
 import { GUIDE_VIEW_SCRIPT, CAFFEINE_SCRIPT, BREATH_SCRIPT } from '../src/guides/scripts.js';
 import { NATIVE_BRIDGE_SCRIPT } from '../src/native-bridge.js';
+import { SKIN_THEME_SCRIPT } from '../src/skin.js';
 import { renderProPage, PRO_PAGE_SCRIPT, isNativeAppRequest } from '../src/pro.js';
 import { renderReportPage } from '../src/report.js';
 import { renderFollowThroughPage, SAMPLE_FIGURES } from '../src/guides/follow-through.js';
@@ -70,6 +71,9 @@ http
       // The same bytes the Worker serves; in a browser it returns on line one.
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end(NATIVE_BRIDGE_SCRIPT);
+    } else if (path === '/skin-theme.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(SKIN_THEME_SCRIPT);
     } else if (path === '/pro/') {
       // The same renderer the Worker uses. No D1/Stripe here: the state comes
       // from ?fixture= (buy | signed-out | pro | unavailable), and the app is
