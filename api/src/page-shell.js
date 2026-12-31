@@ -9,6 +9,8 @@
 // copy string, and bit of markup is preserved, so the copy-law battery and the
 // page tests are untouched.
 //
+import { SHELL_SKIN_CSS } from './skin.js';
+
 // Pure, dependency-free, Worker-safe (a plain template-string builder).
 
 /**
@@ -44,7 +46,6 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
     --blue: #8fb0dd; --blue-dim: rgba(143,176,221,0.12); --blue-light: #a9c3e6;
     --teal: #6bbfae; --purple: #a99be6;
     --radius: 12px; --shadow: none;
-    --font: 'DM Sans', -apple-system, Segoe UI, Roboto, Arial, sans-serif;
   }
   * { box-sizing: border-box; }
   body { font-family: var(--font); max-width: ${maxWidth}px; margin: 0 auto; padding: 24px; line-height: 1.55; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; min-height: 100vh; }
@@ -162,6 +163,7 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
   .rhythm-next { color: var(--text-dim); font-size: 13px; margin: 0 0 6px; }
   .rhythm-toggle { font-size: 13px; }
   .next-step { background: var(--primary-dim); border: 1px solid var(--border-light); border-radius: 10px; padding: 12px 14px; color: var(--text); margin-top: 12px; }
+  ${SHELL_SKIN_CSS}
   @media print {
     :root { color-scheme: light; }
     body { background: #fff !important; color: #000 !important; max-width: none; padding: 0; min-height: 0; }
@@ -181,16 +183,13 @@ export function pageShellStyle({ maxWidth = 720 } = {}) {
  */
 export function pageHead({ title, description, maxWidth = 720 }) {
   return `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
 <title>${title}</title>
 <meta name="description" content="${description}" />
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="/manifest.json">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
-${pageShellStyle({ maxWidth })}</head>`;
+${pageShellStyle({ maxWidth })}<script src="/skin-theme.js" defer></script></head>`;
 }
 
 /**

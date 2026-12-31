@@ -45,7 +45,7 @@ export function privacySections() {
       + '<p>Aggregate campaign visit counts come from tagged links. We store the campaign labels, not a visitor ID, fingerprint, task, email, or contact information.</p>'],
     ['Hosting, analytics, and logs',
       '<p>FocusBro runs on <strong>Cloudflare</strong>, which hosts the app and the database. Visit counts come from Cloudflare Web Analytics, which does not use cookies or identify you. Like most websites, requests may be logged briefly with IP address and browser type for security and reliability, and sign-in attempts are counted against your IP address for a short time to stop password guessing; those counters expire on their own.</p>'
-      + '<p>The web app loads typefaces from <strong>Google Fonts</strong> (<code>fonts.googleapis.com</code> and <code>fonts.gstatic.com</code>). When your browser fetches those font files, Google receives standard request metadata such as your IP address and request headers to serve them. FocusBro sets no tracking cookies through Google Fonts.</p>'
+      + '<p>The web app uses the typefaces already on your device. It loads no fonts, scripts, or stylesheets from Google or any other outside font service, so no font request leaves your browser. FocusBro sets no tracking cookies.</p>'
       + '<p>When server error reporting is enabled, unhandled server errors send a scrubbed diagnostic report (error type, message, truncated stack trace, request method and path, and build release &mdash; with session tokens, email addresses, and phone numbers redacted before send) to <strong>Sentry</strong> so we can fix outages.</p>'],
     ['Cookies and ads',
       '<p>FocusBro shows no ads and uses no advertising or tracking cookies. The only cookie is the essential session cookie that keeps you signed in; it is not used for anything else.</p>'],
@@ -79,7 +79,7 @@ ${privacySections().map(([h, body]) => `<h2>${h}</h2>\n${body}`).join('\n\n')}`;
 /** GET /privacy.html */
 export function renderPrivacyPage() {
   return `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>FocusBro Privacy Policy</title><meta name="description" content="What FocusBro stores and why: your account, words and check-ins, phone number and texts, notifications, payments, deletion, and your rights." />
 <link rel="canonical" href="https://focusbro.net/privacy.html" />
 <meta property="og:title" content="FocusBro Privacy Policy" />

@@ -11,6 +11,7 @@ import { SW_CLIENT_SCRIPT } from './sw-client.js';
 import { guides, renderGuidePage, renderGuidesIndex } from './guides/index.js';
 import { GUIDE_VIEW_SCRIPT, CAFFEINE_SCRIPT, BREATH_SCRIPT } from './guides/scripts.js';
 import { NATIVE_BRIDGE_SCRIPT } from './native-bridge.js';
+import { SKIN_THEME_SCRIPT } from './skin.js';
 import { assetLinksResponse } from './assetlinks.js';
 import { FOLLOW_THROUGH, followThroughFigures, renderFollowThroughPage } from './guides/follow-through.js';
 import { registerAccountabilityRoutes, nextOccurrenceISO } from './accountability.js';
@@ -114,16 +115,16 @@ const CONTENT_SECURITY_POLICY = [
   // injection class this policy exists to stop; script-src stays strict, with
   // no 'unsafe-inline' and no 'unsafe-eval', which is what makes enforcing
   // worth anything.
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
-  "font-src 'self' https://fonts.gstatic.com",
+  "font-src 'self'",
   `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS}`,
   "form-action 'self'",
 ].join('; ');
 
 // Enforced baseline CSP for the legacy app shell (/) and signed-in surfaces
 // until Stage 3 extracts inline scripts. Allows the app shell's inline scripts
-// and Google Fonts while still enforcing framing, object, base-uri, form-action,
+// while still enforcing framing, object, base-uri, form-action,
 // and host restrictions. The strict CONTENT_SECURITY_POLICY above is sent
 // alongside it as Report-Only so Stage 3 regressions remain visible.
 const APP_SHELL_CSP = [
@@ -133,9 +134,9 @@ const APP_SHELL_CSP = [
   "frame-ancestors 'none'",
   `script-src 'self' 'unsafe-inline' ${ANALYTICS_SCRIPT_HOSTS}`,
   "frame-src 'none'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
-  "font-src 'self' https://fonts.gstatic.com",
+  "font-src 'self'",
   "media-src 'self' data: blob: https://api.groov.nexus",
   "worker-src 'self'",
   `connect-src 'self' ${ANALYTICS_CONNECT_HOSTS} https://api.groov.nexus`,
@@ -2183,6 +2184,7 @@ router.get('/guides/breath.js', (request, env) => scriptResponse(request, env, B
 // ── NATIVE APP BRIDGE (mobile/ — Capacitor shell of this site) ──
 // Loaded by the app shell and /me/. Returns on its first line in a browser; in
 // the app it schedules check-in notifications and keeps the soundscape alive.
+router.get('/skin-theme.js', (request, env) => scriptResponse(request, env, SKIN_THEME_SCRIPT));
 router.get('/native-bridge.js', (request, env) => scriptResponse(request, env, NATIVE_BRIDGE_SCRIPT));
 // The page half of the service worker: registers it on / and /me/, and clears
 // caches + push on sign-out (FBQ-04 R3/R5 — see sw-client.js).
@@ -2612,7 +2614,7 @@ router.get('/privacy', servePrivacy);
 
 const serveTerms = async () => {
   const page = `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>FocusBro Terms of Service</title><meta name="description" content="Terms of Service for FocusBro focus timers, wellness tools, and optional accountability check-ins." />
 <link rel="canonical" href="https://focusbro.net/terms.html" />
 <meta property="og:title" content="FocusBro Terms of Service" />
@@ -2639,7 +2641,7 @@ router.get('/terms', serveTerms);
 
 const serveAbout = async () => {
   const page = `<!doctype html>
-<html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<html lang="en" data-skin="green-craft/sage-cream"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>About FocusBro</title><meta name="description" content="What FocusBro is, how its focus and recovery tools work, and who builds it." />
 <link rel="canonical" href="https://focusbro.net/about.html" />
 <meta property="og:title" content="About FocusBro" />
@@ -2692,7 +2694,7 @@ router.get('/api/public/follow-through', async (request, env) => {
 
 const serveContact = async () => {
   const page = `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2731,7 +2733,7 @@ router.get('/contact', serveContact);
 
 const serveSupport = async () => {
   const page = `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2936,7 +2938,7 @@ router.get('/api/gallery', () => new Response(JSON.stringify({ error: 'Gone' }),
 // ── 404 Fallback ──
 function renderNotFoundPage() {
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-skin="green-craft/sage-cream">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -2946,7 +2948,7 @@ function renderNotFoundPage() {
     :root {
       color-scheme: light;
       --bg: #f6f4ef;
-      --card: #ffffff;
+      --card: #faf9f5;
       --border: #d8d4cb;
       --text: #111318;
       --muted: #363a42;
@@ -3067,10 +3069,10 @@ async function stampNativeApp(response, request) {
     const headers = new Headers(response.headers);
     headers.append('Vary', 'User-Agent');
     const init = { status: response.status, statusText: response.statusText, headers };
-    if (!isNativeAppRequest(request)) return new Response(response.body, init);
     const html = await response.text();
     headers.delete('Content-Length');
-    const body = /<html[^>]*data-native-app/i.test(html) ? html : html.replace(/<html(?=[\s>])/i, '<html data-native-app="app"');
+    let body = html;
+    if (isNativeAppRequest(request) && !/<html[^>]*data-native-app/i.test(body)) body = body.replace(/<html(?=[\s>])/i, '<html data-native-app="app"');
     return new Response(body, init);
   } catch (err) {
     console.error('[native-app] stamp failed:', err && err.message);

@@ -13,12 +13,12 @@ const env = { JWT_SECRET: 'test-secret', BUILD_SHA: 'test', KV_CACHE: { get: asy
 const get = (path) => worker.fetch(new Request(`https://focusbro.net${path}`), env, { waitUntil() {} });
 const directive = (csp, name) => csp.split('; ').find(d => d.startsWith(name + ' ')) || '';
 
-describe('enforced page-shell CSP allows Google Fonts', () => {
+describe('enforced page-shell CSP carries no external font hosts', () => {
   for (const path of ['/pro/', '/guides/']) {
-    it(`${path} permits fonts but keeps script-src strict`, async () => {
+    it(`${path} has no Google Fonts hosts and keeps script-src strict`, async () => {
       const csp = (await get(path)).headers.get('Content-Security-Policy');
-      expect(directive(csp, 'style-src')).toContain('https://fonts.googleapis.com');
-      expect(directive(csp, 'font-src')).toContain('https://fonts.gstatic.com');
+      expect(directive(csp, 'style-src')).not.toContain('fonts.googleapis.com');
+      expect(directive(csp, 'font-src')).toBe("font-src 'self'");
       expect(directive(csp, 'script-src')).not.toContain("'unsafe-inline'");
     });
   }
