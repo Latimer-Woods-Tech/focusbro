@@ -1668,9 +1668,9 @@ function buildMePageScript() {
   }
   function startGuest() {
     return fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; }); })
       .then(function (res) {
-        if (!res.ok) throw new Error(res.b.error || 'Could not start');
+        if (!res.ok) { var ge = new Error(res.b.error || 'Could not start'); ge.status = res.status; throw ge; }
         ANONYMOUS = false; GUEST = true;
         hide(el('anonNote')); show(el('signout')); show(el('consentCard')); show(el('claimCard'));
         return res.b;
@@ -2514,7 +2514,38 @@ function buildMePageScript() {
     if (status >= 500) return { retry: true, text: 'FocusBro had a server problem saving that' + (serverMsg ? ' (' + serverMsg + ')' : '') + '. Your words are still here. Tap Retry.' };
     return { retry: false, text: '' };
   }
+    // One deadline for the whole request (headers and body read), with or without AbortController.
+    function withDeadline(work, ctl) {
+      var tmr;
+      var limit = new Promise(function (_res, rej) {
+        tmr = setTimeout(function () {
+          try { if (ctl) ctl.abort(); } catch (x) {}
+          var te = new Error('timeout'); te.name = 'TimeoutError'; rej(te);
+        }, 15000);
+      });
+      return Promise.race([work, limit]).then(
+        function (v) { clearTimeout(tmr); return v; },
+        function (e) { clearTimeout(tmr); throw e; }
+      );
+    }
+    // One key per typed item, reused on every Retry of it, so a lost reply never saves twice.
+    function keyFor(sig) {
+      giveWord.keys = giveWord.keys || {};
+      if (!giveWord.keys[sig]) {
+        var k = '';
+        try { k = crypto.randomUUID(); } catch (x) {}
+        giveWord.keys[sig] = k || ('k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12));
+      }
+      return giveWord.keys[sig];
+    }
+    function setWordBusy(b) {
+      giveWord.busy = b;
+      var sb = el('commitSubmit'), rb = el('commitRetry');
+      if (sb) sb.disabled = b;
+      if (rb) rb.disabled = b;
+    }
     var auto = !!(opts && opts.auto);
+    if (giveWord.busy) return Promise.resolve();
     hide(el('commitMsg')); hide(el('commitErr')); if (el('commitRetry')) hide(el('commitRetry'));
     var entries = collectWordEntries();
     var titles = [];
@@ -2575,7 +2606,8 @@ function buildMePageScript() {
       timezone: tz,
       attribution: ATTRIBUTION
     };
-    return (ANONYMOUS ? startGuest() : Promise.resolve(null))
+    setWordBusy(true);
+    return withDeadline(ANONYMOUS ? startGuest() : Promise.resolve(null), null)
       .then(function () {
         var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
         var chain = Promise.resolve();
@@ -2592,15 +2624,16 @@ function buildMePageScript() {
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
+              var sig = JSON.stringify([entry.title, whenText, repeat, persona, channel]);
+              itemPayload.idempotency_key = keyFor(sig);
               var ctl = typeof AbortController === 'function' ? new AbortController() : null;
-              var tmr = ctl ? setTimeout(function () { try { ctl.abort(); } catch (x) {} }, 15000) : null;
-              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })
+              return withDeadline(fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })
                 .then(function (r) {
-                  if (tmr) clearTimeout(tmr);
                   return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; });
-                })
+                }), ctl)
                 .then(function (stepRes) {
                   if (stepRes.ok) {
+                    delete giveWord.keys[sig];
                     saved.push(entry.title);
                     lastBody = stepRes.b;
                     if (!tickedEmitted) {
@@ -2615,7 +2648,6 @@ function buildMePageScript() {
                   }
                 })
                 .catch(function (err) {
-                  if (tmr) clearTimeout(tmr);
                   unsaved.push(entry.title);
                   var wf = wordFailure(0, err);
                   canRetry = true;
@@ -2664,7 +2696,14 @@ function buildMePageScript() {
         if (sn) { sn._importIso = null; sn._importDisplay = ''; sn.value = ''; }
         hide(el('carryNote')); hide(el('importNote'));
       })
-      .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
+      .catch(function (err) {
+        var e = el('commitErr');
+        var wf = wordFailure(err && err.status, err, null);
+        e.textContent = wf.retry ? wf.text : ((err && err.message) || 'Could not save that commitment. Try again in a moment.');
+        show(e);
+        if (wf.retry && el('commitRetry')) show(el('commitRetry'));
+      })
+      .then(function () { setWordBusy(false); });
   }
   el('commitForm').addEventListener('submit', function (ev) { ev.preventDefault(); giveWord(); });
   if (el('commitRetry')) el('commitRetry').addEventListener('click', function () { giveWord(); });
@@ -3078,7 +3117,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
         </div>
       </div>
       <p class="muted" id="repeatHint">Pick a repeat and I’ll check in at the same time each day — the same warm nudge, on a rhythm.</p>
-      <div class="actions"><button type="submit">Give my word</button></div>
+      <div class="actions"><button type="submit" id="commitSubmit">Give my word</button></div>
     </form>
     <p class="ok hidden" id="commitMsg"></p>
     <p class="err hidden" id="commitErr" role="alert"></p>

@@ -2,7 +2,7 @@
  * FocusBro /me/ "Give my word": a failed save names the problem (offline, timeout,
  * server error), keeps what the person typed, and offers Retry. Retry resaves.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderMePage } from '../me.js';
 
 function extractFunction(source, name) {
@@ -17,11 +17,11 @@ function extractFunction(source, name) {
   throw new Error('unbalanced braces extracting ' + name);
 }
 
-function harness(fetchImpl) {
+function harness(fetchImpl, { anonymous = false, startGuest = () => Promise.resolve() } = {}) {
   const src = renderMePage();
   const mk = (value = '') => ({ value, textContent: '' });
   const nodes = {
-    commitMsg: mk(), commitErr: mk(), commitRetry: mk(), startAt: mk('in 30 min'),
+    commitMsg: mk(), commitErr: mk(), commitRetry: mk(), commitSubmit: mk(), startAt: mk('in 30 min'),
     repeat: mk('none'), persona: mk('ally'), channel: mk('push'), title: mk('Call the dentist'),
   };
   const el = (id) => nodes[id] || null;
@@ -34,7 +34,7 @@ function harness(fetchImpl) {
     body + '\nreturn { giveWord };'
   );
   const api = factory(el, fetchImpl, () => ({}), (n) => { if (n) n.shown = true; }, (n) => { if (n) n.shown = false; },
-    () => (nodes.title.value ? [{ title: nodes.title.value }] : []), false, 'test', () => Promise.resolve(),
+    () => (nodes.title.value ? [{ title: nodes.title.value }] : []), anonymous, 'test', startGuest,
     () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, {}, Intl);
   return { api, nodes, shown };
 }
@@ -89,5 +89,77 @@ describe('Give my word failure states', () => {
 
   it('the page has a Retry button next to the error', () => {
     expect(renderMePage()).toMatch(/<button type="button" class="hidden" id="commitRetry">Retry<\/button>/);
+  });
+});
+
+afterEach(() => { vi.useRealTimers(); });
+const flushAll = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+describe('Give my word: guest, in-flight, idempotency, deadline', () => {
+  it('a failed guest start offline is named and offers Retry', async () => {
+    const h = harness(() => Promise.resolve(res(201, {})), {
+      anonymous: true, startGuest: () => Promise.reject(new TypeError('Failed to fetch')),
+    });
+    await h.api.giveWord();
+    expect(h.nodes.commitErr.textContent).toMatch(/offline/i);
+    expect(h.nodes.commitErr.textContent).not.toMatch(/Failed to fetch/);
+    expect(h.shown(h.nodes.commitRetry)).toBe(true);
+  });
+
+  it('a guest start 5xx is named as a server problem with Retry', async () => {
+    const h = harness(() => Promise.resolve(res(201, {})), {
+      anonymous: true, startGuest: () => { const e = new Error('Could not start'); e.status = 503; return Promise.reject(e); },
+    });
+    await h.api.giveWord();
+    expect(h.nodes.commitErr.textContent).toMatch(/server problem/i);
+    expect(h.shown(h.nodes.commitRetry)).toBe(true);
+  });
+
+  it('while a request is in flight, a second submit or Retry sends nothing and buttons are disabled', async () => {
+    let release;
+    let calls = 0;
+    const h = harness(() => { calls++; return new Promise((r) => { release = () => r(res(201, { message: 'Got it' })); }); });
+    const first = h.api.giveWord();
+    await flushAll();
+    expect(h.nodes.commitSubmit.disabled).toBe(true);
+    expect(h.nodes.commitRetry.disabled).toBe(true);
+    await h.api.giveWord();
+    await h.api.giveWord();
+    expect(calls).toBe(1);
+    release();
+    await first;
+    expect(h.nodes.commitSubmit.disabled).toBe(false);
+    expect(h.nodes.commitRetry.disabled).toBe(false);
+  });
+
+  it('every retry of one submission reuses one idempotency key; a new submission gets a new one', async () => {
+    const keys = [];
+    let n = 0;
+    const h = harness((url, init) => {
+      keys.push(JSON.parse(init.body).idempotency_key);
+      return Promise.resolve(++n < 3 ? res(503, {}) : res(201, { message: 'Got it' }));
+    });
+    await h.api.giveWord();
+    await h.api.giveWord();
+    await h.api.giveWord();
+    expect(keys[0]).toBeTruthy();
+    expect(new Set(keys).size).toBe(1);
+    h.nodes.title.value = 'Call the dentist'; h.nodes.startAt.value = 'in 30 min';
+    await h.api.giveWord();
+    expect(keys[3]).toBeTruthy();
+    expect(keys[3]).not.toBe(keys[0]);
+  });
+
+  it('one 15 s deadline covers the body read too, with no AbortController', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('AbortController', undefined);
+    const h = harness(() => Promise.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) }));
+    const p = h.api.giveWord();
+    await vi.advanceTimersByTimeAsync(15001);
+    await p;
+    vi.unstubAllGlobals();
+    expect(h.nodes.commitErr.textContent).toMatch(/took too long/i);
+    expect(h.shown(h.nodes.commitRetry)).toBe(true);
+    expect(h.nodes.title.value).toBe('Call the dentist');
   });
 });

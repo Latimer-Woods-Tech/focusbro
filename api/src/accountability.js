@@ -3866,11 +3866,48 @@ export function registerAccountabilityRoutes(router, ctx) {
       }
 
       const id = generateUUID();
-      await env.DB.prepare(
-        `INSERT INTO commitments
-           (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-      ).bind(id, auth.userId, v.title, v.details, v.startAt, v.checkinAt, v.channel, v.persona, v.timezone, v.recurrence, v.localTime || null).run();
+      // Retry safety: one key per typed submission. A repeat from the same person gets
+      // the word already saved, never a second one (the reply may have been lost).
+      const idemKey = typeof body.idempotency_key === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.idempotency_key)
+        ? body.idempotency_key : null;
+      const savedAlready = async () => {
+        const row = await env.DB.prepare(
+          `SELECT id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status
+             FROM commitments WHERE user_id = ? AND idempotency_key = ?`
+        ).bind(auth.userId, idemKey).first();
+        if (!row) return null;
+        return jsonResponse({
+          commitment: {
+            id: row.id, title: row.title, details: row.details, start_at: row.start_at, checkin_at: row.checkin_at,
+            channel: row.channel, persona: row.persona, timezone: row.timezone,
+            recurrence: row.recurrence, local_time: row.local_time || null, status: row.status,
+          },
+          message: checkinPromptCopy({ title: row.title, persona: row.persona }),
+          already_saved: true,
+        }, 200);
+      };
+      if (idemKey) {
+        const prior = await savedAlready();
+        if (prior) return prior;
+      }
+      try {
+        await env.DB.prepare(
+          idemKey
+            ? `INSERT INTO commitments
+                 (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status, idempotency_key)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+            : `INSERT INTO commitments
+                 (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
+        ).bind(id, auth.userId, v.title, v.details, v.startAt, v.checkinAt, v.channel, v.persona, v.timezone, v.recurrence, v.localTime || null, ...(idemKey ? [idemKey] : [])).run();
+      } catch (insErr) {
+        // Two identical requests racing: the unique index lets one in; answer with it.
+        if (idemKey) {
+          const raced = await savedAlready();
+          if (raced) return raced;
+        }
+        throw insErr;
+      }
 
       // Schedule the first check-in row (pending delivery). For a recurring
       // commitment the delivery cron materializes each subsequent occurrence.
