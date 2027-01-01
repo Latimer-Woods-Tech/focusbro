@@ -19,10 +19,8 @@ Bundle ID **`net.focusbro.app`** (`5T3Q3YNAKV`) · Apple Team ID **`22W56AM87W`*
   - 6.9"/6.7" iPhone Screenshots (`APP_IPHONE_67`, set `167c76ba-85bf-453e-a144-180a41c14dc2`): all 6 `1290×2796` opaque RGB PNGs uploaded from `mobile/store/graphics/ios-6.9/`
   - App Review Information (`b9f766b7-ffde-4945-9ee7-0cdab1066264`): `demoAccountRequired: false` + reviewer walkthrough note
 - [x] **First TestFlight Build Uploaded:** Workflow run [`52187317439`](https://github.com/Latimer-Woods-Tech/focusbro/actions/runs/52187317439) (`main` @ `85c4e4dcf508ee1641e5f49540f47fa38f10a834`) → App Store Connect Build **`6a5d229e-147b-4e59-9906-9aa1b2636c48`** (`v0.1.0`, build `10045`, `ITSAppUsesNonExemptEncryption = false`).
-- [ ] **Remaining Founder Steps (One-Way Doors):**
-  1. Complete **App Privacy** nutrition labels (match `PrivacyInfo.xcprivacy`: No tracking; Linked for App Functionality: Email, User ID, Phone Number, Other User Content, Purchase History; Linked for Analytics: Product Interaction) and **Age Rating** (**4+**) + **Pricing** (**Free**) in App Store Connect.
-  2. Install Build `10045` via **TestFlight** on your iPhone (48–72h live check of lock-screen audio + Now Playing, Time-Sensitive check-ins, haptics, and Morning Routine).
-  3. Attach Build `10045` to iOS Version `1.0` and click **Submit for Review**.
+- [x] **Submitted:** the iOS app is submitted and `WAITING_FOR_REVIEW` in App Store Connect.
+- [ ] **Open founder item:** ASC privacy labels must be confirmed to match the iOS `PrivacyInfo.xcprivacy` (Email, User ID, Phone Number, Other User Content, Purchase History, Product Interaction).
 
 ## Locked v0.1.0 vs. v0.2.0 Scope
 

@@ -1316,16 +1316,34 @@ function buildMePageScript() {
     }
   }
 
+  // A failed load must never look like an empty list: name it and offer a retry.
+  function showListError() {
+    var host = el('listErr');
+    if (!host) return;
+    host.innerHTML = '<p class="msg err">Could not load your commitments just now \u2014 try again.</p><button type="button" id="listRetry">Retry</button>';
+    var btn = el('listRetry');
+    if (btn) btn.addEventListener('click', function () { loadList(); });
+  }
+  function clearListError() { var host = el('listErr'); if (host) host.innerHTML = ''; }
+
   function loadList() {
     return fetch('/api/commitments', { headers: authHeaders(), cache: 'no-store' })
-      .then(function (r) { if (r.status === 401) throw new Error('unauthorized'); return r.json(); })
+      .then(function (r) {
+        if (r.status === 401) throw new Error('unauthorized');
+        if (!r.ok) throw new Error('list-failed');
+        return r.json();
+      })
       .then(function (data) {
         var commitments = (data && data.commitments) || [];
+        clearListError();
         renderList(commitments);
         updateFirstRun(commitments);
         landOnWord();
       })
-      .catch(function () {});
+      .catch(function (e) {
+        if (e && e.message === 'unauthorized') { toSignin(); return; }
+        showListError();
+      });
   }
 
   // Which entry banner belongs on the page — mirrors entryState() in me.js.
@@ -2089,7 +2107,9 @@ function buildMePageScript() {
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
+        var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not check in just now — try again.';
+        if (msgHost) { msgHost.textContent = text; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
         if (res.ok) {
           if (outcome === 'kept' && (!res.b || res.b.recorded !== false) && window.FocusBroNative && typeof window.FocusBroNative.onWordKept === 'function') {
             var keptTotal = res.b && res.b.streak && typeof res.b.streak.total_kept === 'number' ? res.b.streak.total_kept : 1;
@@ -2114,6 +2134,7 @@ function buildMePageScript() {
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
         var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not set that down just now \u2014 try again.';
         var cls = 'msg ' + (res.ok ? 'ok' : 'err');
         if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
         if (res.ok) {
@@ -2141,7 +2162,9 @@ function buildMePageScript() {
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
+        var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not snooze just now — try again.';
+        if (msgHost) { msgHost.textContent = text; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not set that reminder just now — try again.'; msgHost.className = 'msg err'; } });
   }
@@ -2157,6 +2180,7 @@ function buildMePageScript() {
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
         var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not pause that just now \u2014 try again.';
         var cls = 'msg ' + (res.ok ? 'ok' : 'err');
         if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
         if (res.ok) {
@@ -2181,6 +2205,7 @@ function buildMePageScript() {
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
         var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not resume that just now \u2014 try again.';
         var cls = 'msg ' + (res.ok ? 'ok' : 'err');
         if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
         if (res.ok) {
@@ -2237,6 +2262,7 @@ function buildMePageScript() {
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
         var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not save that change just now \u2014 try again.';
         var cls = 'msg ' + (res.ok ? 'ok' : 'err');
         if (msgHost) { msgHost.textContent = text; msgHost.className = cls; }
         if (res.ok) {
@@ -3034,6 +3060,7 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
     <p class="err hidden" id="commitErr"></p>
   </div>
 
+  <div id="listErr" aria-live="polite"></div>
   <div id="list"></div>
 
   <div class="card hidden" id="momentumCard">
