@@ -51,7 +51,7 @@ describe('offline Reconnect decision', () => {
   });
   it('online during a check: the back status is shown and the button stays usable', () => {
     const R = load();
-    expect(R.BACK_STATUS).toBe('Connection is back. Tap Reconnect when you are ready.');
+    expect(R.BACK_STATUS).toBe('Connection is back. Tap Retry when you are ready.');
   });
   it('superseded failed probe keeps the back status, never says still offline, re-enables', () => {
     const R = load();
@@ -78,7 +78,7 @@ describe('offline Reconnect decision', () => {
     expect(html).toContain("'https://focusbro.net/'");
     expect(html).toContain('aria-disabled');
     expect(html).toMatch(/id="reconnectStatus"[^>]*aria-live="polite"/);
-    expect(html).toContain('Reconnect to FocusBro');
+    expect(html).toContain('Retry connection');
   });
 
   describe('probe timeout is a hard cap', () => {

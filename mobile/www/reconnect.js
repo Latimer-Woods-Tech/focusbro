@@ -5,7 +5,7 @@
   var TIMEOUT_MS = 8000;
 
   // probe result -> what the page should do. Only an explicit ok navigates.
-  var BACK_STATUS = 'Connection is back. Tap Reconnect when you are ready.';
+  var BACK_STATUS = 'Connection is back. Tap Retry when you are ready.';
 
   // superseded: an `online` event arrived while this check ran. A failed probe then
   // must not claim "still offline"; an ok probe still navigates (the person tapped).

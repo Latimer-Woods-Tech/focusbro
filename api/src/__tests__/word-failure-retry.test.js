@@ -26,17 +26,14 @@ function harness(fetchImpl) {
   };
   const el = (id) => nodes[id] || null;
   const shown = (n) => n.shown === true;
-  // Older pages have no wordFailure: stub it so the pre-fix giveWord runs and the
-  // assertions (not a ReferenceError) fail.
-  const names = src.includes('function wordFailure(') ? ['wordFailure', 'giveWord'] : ['giveWord'];
-  const body = names.map((n) => extractFunction(src, n)).join('\n');
+  const body = extractFunction(src, 'giveWord');
   const factory = new Function(
     'el', 'fetch', 'authHeaders', 'show', 'hide', 'collectWordEntries', 'ANONYMOUS', 'ATTRIBUTION',
     'startGuest', 'notifyMorningRoutineTicked', 'loadStreak', 'loadList', 'loadKept', 'loadConsent',
     'ensurePush', 'window', 'Intl',
     body + '\nreturn { giveWord };'
   );
-  const api = factory(el, fetchImpl, () => ({}), (n) => { n.shown = true; }, (n) => { n.shown = false; },
+  const api = factory(el, fetchImpl, () => ({}), (n) => { if (n) n.shown = true; }, (n) => { if (n) n.shown = false; },
     () => (nodes.title.value ? [{ title: nodes.title.value }] : []), false, 'test', () => Promise.resolve(),
     () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, {}, Intl);
   return { api, nodes, shown };

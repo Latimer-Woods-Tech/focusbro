@@ -2501,8 +2501,21 @@ function buildMePageScript() {
   // a missing time (that only happens on a manual submit; the auto path never
   // fires without a prefilled "when").
   function giveWord(opts) {
+    // Names why a save failed: offline, timeout, or a server error. Input stays in the
+    // fields; the named retryable kinds get a Retry button.
+    function wordFailure(status, err, serverMsg) {
+    var name = err && err.name;
+    if (!status) {
+      if (name === 'AbortError' || name === 'TimeoutError') {
+        return { retry: true, text: 'That took too long to save. Your words are still here. Tap Retry.' };
+      }
+      return { retry: true, text: 'You look offline, so that was not saved. Your words are still here. Tap Retry when you are back online.' };
+    }
+    if (status >= 500) return { retry: true, text: 'FocusBro had a server problem saving that' + (serverMsg ? ' (' + serverMsg + ')' : '') + '. Your words are still here. Tap Retry.' };
+    return { retry: false, text: '' };
+  }
     var auto = !!(opts && opts.auto);
-    hide(el('commitMsg')); hide(el('commitErr'));
+    hide(el('commitMsg')); hide(el('commitErr')); if (el('commitRetry')) hide(el('commitRetry'));
     var entries = collectWordEntries();
     var titles = [];
     for (var ti = 0; ti < entries.length; ti++) titles.push(entries[ti].title);
@@ -2564,7 +2577,7 @@ function buildMePageScript() {
     };
     return (ANONYMOUS ? startGuest() : Promise.resolve(null))
       .then(function () {
-        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false;
+        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
         var chain = Promise.resolve();
         for (var i = 0; i < entries.length; i++) {
           (function (entry) {
@@ -2579,9 +2592,12 @@ function buildMePageScript() {
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
-              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload) })
+              var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+              var tmr = ctl ? setTimeout(function () { try { ctl.abort(); } catch (x) {} }, 15000) : null;
+              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })
                 .then(function (r) {
-                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b }; });
+                  if (tmr) clearTimeout(tmr);
+                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; });
                 })
                 .then(function (stepRes) {
                   if (stepRes.ok) {
@@ -2593,12 +2609,17 @@ function buildMePageScript() {
                     }
                   } else {
                     unsaved.push(entry.title);
-                    if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
+                    var wf = stepRes.status ? wordFailure(stepRes.status, null, stepRes.b && stepRes.b.error) : { retry: false, text: '' };
+                    if (wf.retry) canRetry = true;
+                    if (!firstErr) { firstErr = wf.retry ? wf.text : ((stepRes.b && stepRes.b.error) || 'Could not save that.'); }
                   }
                 })
                 .catch(function (err) {
+                  if (tmr) clearTimeout(tmr);
                   unsaved.push(entry.title);
-                  if (!firstErr) { firstErr = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; }
+                  var wf = wordFailure(0, err);
+                  canRetry = true;
+                  if (!firstErr) { firstErr = wf.text; }
                 });
             });
           })(entries[i]);
@@ -2611,7 +2632,8 @@ function buildMePageScript() {
             saved: saved,
             unsaved: unsaved,
             b: lastBody || {},
-            error: firstErr
+            error: firstErr,
+            canRetry: canRetry
           };
         });
       })
@@ -2630,6 +2652,7 @@ function buildMePageScript() {
           var e = el('commitErr');
           e.textContent = res.error || 'Could not save that.';
           show(e);
+          if (res.canRetry && el('commitRetry')) show(el('commitRetry'));
           return;
         }
         for (var c = 0; c < slotIds.length; c++) {
@@ -2644,6 +2667,7 @@ function buildMePageScript() {
       .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
   }
   el('commitForm').addEventListener('submit', function (ev) { ev.preventDefault(); giveWord(); });
+  if (el('commitRetry')) el('commitRetry').addEventListener('click', function () { giveWord(); });
 
   // Native-only Morning routine card (FocusLockChannel.java on https://focusbro.net).
   // Hidden on desktop / regular web when window.focusLockNative is absent.
@@ -3057,7 +3081,8 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
       <div class="actions"><button type="submit">Give my word</button></div>
     </form>
     <p class="ok hidden" id="commitMsg"></p>
-    <p class="err hidden" id="commitErr"></p>
+    <p class="err hidden" id="commitErr" role="alert"></p>
+    <button type="button" class="hidden" id="commitRetry">Retry</button>
   </div>
 
   <div id="listErr" aria-live="polite"></div>
