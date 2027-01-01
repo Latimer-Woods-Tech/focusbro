@@ -49,6 +49,29 @@ describe('offline Reconnect decision', () => {
     const slow = await R.probe((u, i) => new Promise((_, rej) => i.signal.addEventListener('abort', () => rej(new Error('abort')))), 20);
     expect(slow).toEqual({ ok: false, timedOut: true });
   });
+  it('online during a check: the back status is shown and the button stays usable', () => {
+    const R = load();
+    expect(R.BACK_STATUS).toBe('Connection is back. Tap Reconnect when you are ready.');
+  });
+  it('superseded failed probe keeps the back status, never says still offline, re-enables', () => {
+    const R = load();
+    for (const res of [{ ok: false }, { ok: false, timedOut: true }]) {
+      const d = R.decide(res, true);
+      expect(d.navigate).toBe(false);
+      expect(d.enableButton).toBe(true);
+      expect(d.status).toBe(R.BACK_STATUS);
+      expect(d.status).not.toMatch(/still seems offline/i);
+    }
+  });
+  it('superseded ok probe still navigates (the person tapped Reconnect)', () => {
+    expect(load().decide({ ok: true }, true).navigate).toBe(true);
+  });
+  it('offline.html does not suppress the online status while checking and marks the check superseded', () => {
+    const html = readFileSync(resolve(WWW, 'offline.html'), 'utf8');
+    expect(html).not.toMatch(/if \(!checking\) rStatus/);
+    expect(html).toContain('superseded = true');
+    expect(html).toContain('FBReconnect.BACK_STATUS');
+  });
   it('offline.html wires it: destination unchanged, aria-disabled, polite status', () => {
     const html = readFileSync(resolve(WWW, 'offline.html'), 'utf8');
     expect(html).toContain('src="reconnect.js"');

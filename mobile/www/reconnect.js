@@ -5,9 +5,16 @@
   var TIMEOUT_MS = 8000;
 
   // probe result -> what the page should do. Only an explicit ok navigates.
-  function decide(result) {
+  var BACK_STATUS = 'Connection is back. Tap Reconnect when you are ready.';
+
+  // superseded: an `online` event arrived while this check ran. A failed probe then
+  // must not claim "still offline"; an ok probe still navigates (the person tapped).
+  function decide(result, superseded) {
     if (result && result.ok === true) {
       return { navigate: true, status: 'Connected. Opening FocusBro…', enableButton: false };
+    }
+    if (superseded === true) {
+      return { navigate: false, status: BACK_STATUS, enableButton: true };
     }
     return {
       navigate: false,
@@ -37,5 +44,5 @@
     );
   }
 
-  root.FBReconnect = { decide: decide, probe: probe, PROBE_URL: PROBE_URL, TIMEOUT_MS: TIMEOUT_MS };
+  root.FBReconnect = { decide: decide, probe: probe, PROBE_URL: PROBE_URL, BACK_STATUS: BACK_STATUS, TIMEOUT_MS: TIMEOUT_MS };
 })(globalThis);
