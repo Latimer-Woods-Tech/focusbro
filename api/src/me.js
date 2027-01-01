@@ -1667,14 +1667,25 @@ function buildMePageScript() {
     maybeAutoGiveWord();
   }
   function startGuest() {
-    return fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    // One guest creation at a time: Retry while one is in flight joins it. A generation
+    // token plus an abort on timeout means a late reply can never flip ANONYMOUS or the DOM.
+    if (startGuest.pending) return startGuest.pending;
+    var gen = (startGuest.gen = (startGuest.gen || 0) + 1);
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var tmr = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (x) {} startGuest.gen = gen + 1; if (startGuest.pending === p) startGuest.pending = null; }, 15000);
+    var p = fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: ctl ? ctl.signal : undefined })
       .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; }); })
       .then(function (res) {
+        if (gen !== startGuest.gen) { var le = new Error('timeout'); le.name = 'TimeoutError'; throw le; }
         if (!res.ok) { var ge = new Error(res.b.error || 'Could not start'); ge.status = res.status; throw ge; }
         ANONYMOUS = false; GUEST = true;
         hide(el('anonNote')); show(el('signout')); show(el('consentCard')); show(el('claimCard'));
         return res.b;
       });
+    startGuest.pending = p;
+    var done = function () { clearTimeout(tmr); if (startGuest.pending === p) startGuest.pending = null; };
+    p.then(done, done);
+    return p;
   }
   // Check-ins are delivered by push. Ask on the gesture that earned it — the
   // first word — never on load; record what the browser said, so the funnel

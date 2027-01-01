@@ -3854,17 +3854,6 @@ export function registerAccountabilityRoutes(router, ctx) {
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, 400);
       const v = parsed.value;
 
-      // FBQ-17 R4: a ceiling on ACTIVE words per person (kept/released ones are free).
-      const activeRow = await env.DB.prepare(
-        `SELECT COUNT(*) AS c FROM commitments WHERE user_id = ? AND status = 'active'`
-      ).bind(auth.userId).first();
-      if (activeRow && Number(activeRow.c) >= config.data.maxActiveCommitments) {
-        return jsonResponse({
-          error: `You’re already holding ${config.data.maxActiveCommitments} words — that’s a lot to carry. Set one down or mark one kept, then give this one.`,
-          code: 'active_limit',
-        }, 409);
-      }
-
       const id = generateUUID();
       // Retry safety: one key per typed submission. A repeat from the same person gets
       // the word already saved, never a second one (the reply may have been lost).
@@ -3890,16 +3879,38 @@ export function registerAccountabilityRoutes(router, ctx) {
         const prior = await savedAlready();
         if (prior) return prior;
       }
+      // The ceiling comes AFTER the key lookup: retrying a saved 50th word returns it, not 409.
+      // FBQ-17 R4: a ceiling on ACTIVE words per person (kept/released ones are free).
+      const activeRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM commitments WHERE user_id = ? AND status = 'active'`
+      ).bind(auth.userId).first();
+      if (activeRow && Number(activeRow.c) >= config.data.maxActiveCommitments) {
+        return jsonResponse({
+          error: `You’re already holding ${config.data.maxActiveCommitments} words — that’s a lot to carry. Set one down or mark one kept, then give this one.`,
+          code: 'active_limit',
+        }, 409);
+      }
+
+      const checkinId = generateUUID();
+      const insCommitment = env.DB.prepare(
+        idemKey
+          ? `INSERT INTO commitments
+               (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status, idempotency_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+          : `INSERT INTO commitments
+               (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
+      ).bind(id, auth.userId, v.title, v.details, v.startAt, v.checkinAt, v.channel, v.persona, v.timezone, v.recurrence, v.localTime || null, ...(idemKey ? [idemKey] : []));
+      // First check-in row (pending delivery); a recurring word's later occurrences come from the cron.
+      const insCheckin = env.DB.prepare(
+        `INSERT INTO commitment_checkins
+           (id, commitment_id, user_id, scheduled_for, channel, status)
+         VALUES (?, ?, ?, ?, ?, 'pending')`
+      ).bind(checkinId, id, auth.userId, v.checkinAt, v.channel);
       try {
-        await env.DB.prepare(
-          idemKey
-            ? `INSERT INTO commitments
-                 (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status, idempotency_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
-            : `INSERT INTO commitments
-                 (id, user_id, title, details, start_at, checkin_at, channel, persona, timezone, recurrence, local_time, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-        ).bind(id, auth.userId, v.title, v.details, v.startAt, v.checkinAt, v.channel, v.persona, v.timezone, v.recurrence, v.localTime || null, ...(idemKey ? [idemKey] : [])).run();
+        // One atomic batch: the word and its first check-in land together or not at all,
+        // so a retry can never return a word that has no check-in.
+        await env.DB.batch([insCommitment, insCheckin]);
       } catch (insErr) {
         // Two identical requests racing: the unique index lets one in; answer with it.
         if (idemKey) {
@@ -3908,15 +3919,6 @@ export function registerAccountabilityRoutes(router, ctx) {
         }
         throw insErr;
       }
-
-      // Schedule the first check-in row (pending delivery). For a recurring
-      // commitment the delivery cron materializes each subsequent occurrence.
-      const checkinId = generateUUID();
-      await env.DB.prepare(
-        `INSERT INTO commitment_checkins
-           (id, commitment_id, user_id, scheduled_for, channel, status)
-         VALUES (?, ?, ?, ?, ?, 'pending')`
-      ).bind(checkinId, id, auth.userId, v.checkinAt, v.channel).run();
 
       // Remember this tone as the person's standing default (the vision's
       // "persona ... per user"), so /me/ pre-selects it next time instead of

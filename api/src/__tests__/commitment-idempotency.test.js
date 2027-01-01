@@ -17,14 +17,21 @@ const ctx = {
 
 function makeDB() {
   const rows = [];
+  const checkins = [];
+  const state = { active: 0, failCheckin: false };
   return {
-    rows,
+    rows, checkins, state,
+    async batch(stmts) {
+      const snapR = rows.length, snapC = checkins.length;
+      try { for (const st of stmts) await st.run(); } catch (e) { rows.length = snapR; checkins.length = snapC; throw e; }
+      return [];
+    },
     prepare(sql) {
       let p = [];
       const st = {
         bind(...a) { p = a; return st; },
         async first() {
-          if (/COUNT\(\*\)/i.test(sql)) return { c: 0 };
+          if (/COUNT\(\*\)/i.test(sql)) return { c: state.active };
           if (/FROM commitments\s+WHERE user_id = \? AND idempotency_key = \?/i.test(sql)) {
             return rows.find((r) => r.user_id === p[0] && r.idempotency_key === p[1]) || null;
           }
@@ -36,6 +43,10 @@ function makeDB() {
             const key = /idempotency_key/i.test(sql) ? p[11] : null;
             rows.push({ id: p[0], user_id: p[1], title: p[2], details: p[3], start_at: p[4], checkin_at: p[5],
               channel: p[6], persona: p[7], timezone: p[8], recurrence: p[9], local_time: p[10], status: 'active', idempotency_key: key });
+          }
+          if (/INSERT INTO commitment_checkins/i.test(sql)) {
+            if (state.failCheckin) throw new Error('D1 checkin insert failed');
+            checkins.push({ id: p[0], commitment_id: p[1] });
           }
           return { success: true, meta: { changes: 1 } };
         },
@@ -80,5 +91,29 @@ describe('commitment create idempotency', () => {
     await post('u1', body());
     await post('u1', body());
     expect(db.rows).toHaveLength(2);
+  });
+  it('retrying a saved word at the 50-word ceiling returns it, not 409', async () => {
+    const { db, post } = setup();
+    const a = await post('u1', body({ idempotency_key: 'key-abcdef-123456' }));
+    expect(a.status).toBe(201);
+    db.state.active = 50;
+    const b = await post('u1', body({ idempotency_key: 'key-abcdef-123456' }));
+    expect(b.status).toBe(200);
+    expect((await b.json()).already_saved).toBe(true);
+    const c = await post('u1', body({ idempotency_key: 'key-other-7654321' }));
+    expect(c.status).toBe(409);
+  });
+  it('a failed check-in insert leaves no commitment, so the retry saves both', async () => {
+    const { db, post } = setup();
+    db.state.failCheckin = true;
+    const a = await post('u1', body({ idempotency_key: 'key-abcdef-123456' }));
+    expect(a.status).toBe(500);
+    expect(db.rows).toHaveLength(0);
+    db.state.failCheckin = false;
+    const b = await post('u1', body({ idempotency_key: 'key-abcdef-123456' }));
+    expect(b.status).toBe(201);
+    expect(db.rows).toHaveLength(1);
+    expect(db.checkins).toHaveLength(1);
+    expect(db.checkins[0].commitment_id).toBe(db.rows[0].id);
   });
 });
