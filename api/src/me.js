@@ -2607,7 +2607,8 @@ function buildMePageScript() {
       attribution: ATTRIBUTION
     };
     setWordBusy(true);
-    return withDeadline(ANONYMOUS ? startGuest() : Promise.resolve(null), null)
+    var guestStep = (ANONYMOUS ? startGuest() : Promise.resolve(null));
+    return withDeadline(guestStep, null)
       .then(function () {
         var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
         var chain = Promise.resolve();
