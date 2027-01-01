@@ -40,6 +40,7 @@ function makeDB({ prefRow = null, streakRow = null } = {}) {
   const runs = [];
   const db = {
     runs,
+    async batch(stmts) { for (const s of stmts) await s.run(); return []; },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -98,6 +99,7 @@ describe('per-user default companion tone', () => {
     const runs = [];
     const db = {
       runs,
+      async batch(stmts) { for (const s of stmts) await s.run(); return []; },
       prepare(sql) {
         let params = [];
         const stmt = {
