@@ -3,7 +3,7 @@
  * The pure decision lives in mobile/www/reconnect.js (a classic script that
  * offline.html loads), evaluated here the same way a WebView would.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ describe('offline Reconnect decision', () => {
     expect(init.cache).toBe('no-store');
     expect((await R.probe(async () => { throw new TypeError('offline'); })).ok).toBe(false);
     const slow = await R.probe((u, i) => new Promise((_, rej) => i.signal.addEventListener('abort', () => rej(new Error('abort')))), 20);
-    expect(slow).toEqual({ ok: false, timedOut: true });
+    expect(slow).toEqual({ ok: false, timedOut: true, reason: 'timeout' });
   });
   it('online during a check: the back status is shown and the button stays usable', () => {
     const R = load();
@@ -79,5 +79,46 @@ describe('offline Reconnect decision', () => {
     expect(html).toContain('aria-disabled');
     expect(html).toMatch(/id="reconnectStatus"[^>]*aria-live="polite"/);
     expect(html).toContain('Reconnect to FocusBro');
+  });
+
+  describe('probe timeout is a hard cap', () => {
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+    it('(a) a fetch that never settles, with no AbortController, times out at 8 s', async () => {
+      vi.useFakeTimers();
+      vi.stubGlobal('AbortController', undefined);
+      const R = load();
+      let out;
+      R.probe(() => new Promise(() => {})).then((r) => { out = r; });
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(out).toEqual({ ok: false, timedOut: true, reason: 'timeout' });
+      expect(R.decide(out).navigate).toBe(false);
+    });
+
+    it('(b) a fetch that resolves after the timeout is ignored: no navigation', async () => {
+      vi.useFakeTimers();
+      const R = load();
+      let late;
+      let out;
+      R.probe(() => new Promise((res) => { late = res; })).then((r) => { out = r; });
+      await vi.advanceTimersByTimeAsync(8000);
+      late({});
+      await vi.advanceTimersByTimeAsync(1);
+      expect(out).toEqual({ ok: false, timedOut: true, reason: 'timeout' });
+      expect(R.decide(out).navigate).toBe(false);
+    });
+
+    it('(c) a fetch that resolves before 8 s is still ok', async () => {
+      vi.useFakeTimers();
+      const R = load();
+      let out;
+      R.probe(() => new Promise((res) => setTimeout(() => res({}), 3000))).then((r) => { out = r; });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(out).toEqual({ ok: true });
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(out).toEqual({ ok: true });
+    });
   });
 });

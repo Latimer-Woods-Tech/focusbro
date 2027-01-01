@@ -23,25 +23,38 @@
     };
   }
 
-  // Resolves {ok:true} or {ok:false, timedOut?}. Never rejects.
-  // no-cors: the page runs from the app origin, and any response (opaque or not) proves reachability.
+  // Resolves {ok:true} or {ok:false, ...}. Never rejects, and never outlives timeoutMs:
+  // an independent timer races the fetch, the first to settle wins, and a late fetch
+  // result is ignored. no-cors: the page runs from the app origin, and any response
+  // (opaque or not) proves reachability.
   function probe(fetchFn, timeoutMs) {
     var ms = timeoutMs || TIMEOUT_MS;
-    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
-    var timedOut = false;
-    var timer = setTimeout(function () { timedOut = true; if (ctl) ctl.abort(); }, ms);
-    var done;
-    try {
-      done = Promise.resolve(fetchFn(PROBE_URL, {
-        method: 'GET', mode: 'no-cors', cache: 'no-store', signal: ctl ? ctl.signal : undefined
-      }));
-    } catch (e) {
-      done = Promise.reject(e);
-    }
-    return done.then(
-      function () { clearTimeout(timer); return { ok: true }; },
-      function () { clearTimeout(timer); return timedOut ? { ok: false, timedOut: true } : { ok: false }; }
-    );
+    return new Promise(function (resolve) {
+      var settled = false;
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        if (ctl) { try { ctl.abort(); } catch (e) { /* ignore */ } }
+        resolve({ ok: false, timedOut: true, reason: 'timeout' });
+      }, ms);
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      }
+      try {
+        Promise.resolve(fetchFn(PROBE_URL, {
+          method: 'GET', mode: 'no-cors', cache: 'no-store', signal: ctl ? ctl.signal : undefined
+        })).then(
+          function () { finish({ ok: true }); },
+          function () { finish({ ok: false }); }
+        );
+      } catch (e) {
+        finish({ ok: false });
+      }
+    });
   }
 
   root.FBReconnect = { decide: decide, probe: probe, PROBE_URL: PROBE_URL, BACK_STATUS: BACK_STATUS, TIMEOUT_MS: TIMEOUT_MS };
