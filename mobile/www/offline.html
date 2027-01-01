@@ -128,9 +128,10 @@
       </div>
     </div>
 
-    <button type="button" class="ghost" onclick="window.location.href='https://focusbro.net/'">Reconnect to
-      FocusBro</button>
+    <div id="reconnectStatus" role="status" aria-live="polite" style="font-size:0.85rem;min-height:1.2em;color:#cbd5e1;margin-bottom:0.5rem;"></div>
+    <button type="button" class="ghost" id="reconnectBtn" aria-disabled="false">Reconnect to FocusBro</button>
   </main>
+  <script src="reconnect.js"></script>
   <script>
     (function () {
       var secs = 1500, endAt = null, tId = null;
@@ -165,6 +166,25 @@
       });
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') syncTimer();
+      });
+
+      var rBtn = document.getElementById('reconnectBtn');
+      var rStatus = document.getElementById('reconnectStatus');
+      var checking = false;
+      function setBusy(b) { checking = b; rBtn.disabled = b; rBtn.setAttribute('aria-disabled', b ? 'true' : 'false'); }
+      rBtn.addEventListener('click', function () {
+        if (checking) return;
+        setBusy(true);
+        rStatus.textContent = 'Checking connection\u2026';
+        window.FBReconnect.probe(window.fetch.bind(window)).then(function (res) {
+          var d = window.FBReconnect.decide(res);
+          rStatus.textContent = d.status;
+          if (d.navigate) { window.location.href = 'https://focusbro.net/'; return; }
+          setBusy(false);
+        });
+      });
+      window.addEventListener('online', function () {
+        if (!checking) rStatus.textContent = 'Connection is back. Tap Reconnect when you are ready.';
       });
 
       var phases = ['Inhale', 'Hold', 'Exhale', 'Hold'];
