@@ -33,15 +33,15 @@ function harness(fetchImpl) {
   };
   // Older pages have no showListError/clearListError: stub them so the
   // pre-fix loadList runs and the assertions (not a ReferenceError) fail.
-  const names = ['loadList', 'pause'];
+  const names = ['loadList', 'pause', 'resolve', 'snooze'];
   if (src.includes('function showListError(')) names.unshift('showListError', 'clearListError');
   const body = names.map((n) => extractFunction(src, n)).join('\n');
   const factory = new Function(
-    'el', 'fetch', 'authHeaders', 'renderList', 'updateFirstRun', 'landOnWord', 'toSignin', 'document', 'window',
-    body + '\nreturn { loadList, pause };'
+    'el', 'fetch', 'authHeaders', 'loadStreak', 'loadKept', 'renderList', 'updateFirstRun', 'landOnWord', 'toSignin', 'document', 'window',
+    body + '\nreturn { loadList, pause, resolve, snooze };'
   );
   const msgHost = { textContent: '', className: '' };
-  const api = factory(el, fetchImpl, () => ({}), (c) => { log.rendered = c; }, () => {}, () => {},
+  const api = factory(el, fetchImpl, () => ({}), () => {}, () => {}, (c) => { log.rendered = c; }, () => {}, () => {},
     () => { log.signin++; }, { querySelector: () => msgHost }, {});
   return { api, nodes, log, msgHost };
 }
@@ -87,6 +87,22 @@ describe('/me/ commitments list load failure', () => {
     h.api.pause('abc');
     await flush();
     expect(h.msgHost.textContent).toBe('Could not pause that just now — try again.');
+    expect(h.msgHost.className).toBe('msg err');
+  });
+
+  it('a check-in that fails with an empty body now says so', async () => {
+    const h = harness(() => Promise.resolve(res(500, {})));
+    h.api.resolve('abc', 'kept');
+    await flush();
+    expect(h.msgHost.textContent).toBe('Could not check in just now — try again.');
+    expect(h.msgHost.className).toBe('msg err');
+  });
+
+  it('a snooze that fails with an empty body now says so', async () => {
+    const h = harness(() => Promise.resolve(res(500, {})));
+    h.api.snooze('abc');
+    await flush();
+    expect(h.msgHost.textContent).toBe('Could not snooze just now — try again.');
     expect(h.msgHost.className).toBe('msg err');
   });
 });

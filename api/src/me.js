@@ -2107,7 +2107,9 @@ function buildMePageScript() {
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
+        var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not check in just now — try again.';
+        if (msgHost) { msgHost.textContent = text; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
         if (res.ok) {
           if (outcome === 'kept' && (!res.b || res.b.recorded !== false) && window.FocusBroNative && typeof window.FocusBroNative.onWordKept === 'function') {
             var keptTotal = res.b && res.b.streak && typeof res.b.streak.total_kept === 'number' ? res.b.streak.total_kept : 1;
@@ -2160,7 +2162,9 @@ function buildMePageScript() {
     })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
       .then(function (res) {
-        if (msgHost) { msgHost.textContent = res.b.message || res.b.error || ''; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
+        var text = res.b.message || res.b.error || '';
+        if (!res.ok && !text) text = 'Could not snooze just now — try again.';
+        if (msgHost) { msgHost.textContent = text; msgHost.className = 'msg ' + (res.ok ? 'ok' : 'err'); }
       })
       .catch(function () { if (msgHost) { msgHost.textContent = 'Could not set that reminder just now — try again.'; msgHost.className = 'msg err'; } });
   }
