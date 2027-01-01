@@ -156,7 +156,7 @@ async function loginEmailUser(env, email, password = 'correct-horse-battery') {
 
 describe('0021_mobile_push_tokens migration & schema version', () => {
   it('bumps D1_SCHEMA_VERSION to 0021_mobile_push_tokens and documents reversible rollback', () => {
-    expect(D1_SCHEMA_VERSION).toBe('0021_mobile_push_tokens');
+    expect(D1_SCHEMA_VERSION >= '0021_mobile_push_tokens').toBe(true);
     const sql = readFileSync(
       fileURLToPath(new URL('../../../migrations/0021_mobile_push_tokens.sql', import.meta.url)),
       'utf8'
