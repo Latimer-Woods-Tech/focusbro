@@ -43,6 +43,11 @@ describe('home page tap targets', () => {
     expect(px('.sound-volume input[type="range"]::-webkit-slider-thumb', 'width', css)).toBeGreaterThanOrEqual(24);
     expect(px('.sound-volume input[type="range"]::-moz-range-thumb', 'width', css)).toBeGreaterThanOrEqual(24);
   });
+  it('no !important background shorthand on the slider resets background-clip (thin track, padded hit area)', () => {
+    const all = rules(home.slice(0, home.indexOf('</style>', home.indexOf('/* R8 tap targets */'))))
+      .filter((r) => r.sel.includes('.sound-volume input[type="range"]'));
+    for (const r of all) expect(r.body, r.sel.join()).not.toMatch(/(?:^|[;\s])background\s*:[^;]*!important/);
+  });
   it('served html.js carries the same block (regenerated)', () => { expect(servedHtml).toBe(home); });
 });
 
