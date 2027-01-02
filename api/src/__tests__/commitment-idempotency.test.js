@@ -18,13 +18,14 @@ const ctx = {
 function makeDB() {
   const rows = [];
   const checkins = [];
-  const state = { active: 0, failCheckin: false };
+  const state = { active: 0, failCheckin: false, slotTaken: false };
   return {
     rows, checkins, state,
     async batch(stmts) {
       const snapR = rows.length, snapC = checkins.length;
-      try { for (const st of stmts) await st.run(); } catch (e) { rows.length = snapR; checkins.length = snapC; throw e; }
-      return [];
+      const out = [];
+      try { for (const st of stmts) out.push(await st.run()); } catch (e) { rows.length = snapR; checkins.length = snapC; throw e; }
+      return out;
     },
     prepare(sql) {
       let p = [];
@@ -40,12 +41,14 @@ function makeDB() {
         async all() { return { results: [] }; },
         async run() {
           if (/INSERT INTO commitments/i.test(sql)) {
+            if (state.slotTaken) return { success: true, meta: { changes: 0 } };
             const key = /idempotency_key/i.test(sql) ? p[11] : null;
             rows.push({ id: p[0], user_id: p[1], title: p[2], details: p[3], start_at: p[4], checkin_at: p[5],
               channel: p[6], persona: p[7], timezone: p[8], recurrence: p[9], local_time: p[10], status: 'active', idempotency_key: key });
           }
           if (/INSERT INTO commitment_checkins/i.test(sql)) {
             if (state.failCheckin) throw new Error('D1 checkin insert failed');
+            if (!rows.some((r) => r.id === p[5])) return { success: true, meta: { changes: 0 } };
             checkins.push({ id: p[0], commitment_id: p[1] });
           }
           return { success: true, meta: { changes: 1 } };
@@ -115,5 +118,24 @@ describe('commitment create idempotency', () => {
     expect(db.rows).toHaveLength(1);
     expect(db.checkins).toHaveLength(1);
     expect(db.checkins[0].commitment_id).toBe(db.rows[0].id);
+  });
+  it('a zero-change insert (slot taken between check and insert) returns 409 and leaves no check-in', async () => {
+    const { db, post } = setup();
+    db.state.slotTaken = true;
+    const a = await post('u1', body({ idempotency_key: 'key-abcdef-123456' }));
+    expect(a.status).toBe(409);
+    expect((await a.json()).code).toBe('active_limit');
+    expect(db.rows).toHaveLength(0);
+    expect(db.checkins).toHaveLength(0);
+  });
+  it('the commitment insert carries the ceiling inside the statement', async () => {
+    const { db, post } = setup();
+    const seen = [];
+    const orig = db.prepare.bind(db);
+    db.prepare = (sql) => { seen.push(sql); return orig(sql); };
+    await post('u1', body());
+    const ins = seen.find((q) => /INSERT INTO commitments/i.test(q));
+    expect(ins).toMatch(/WHERE \(SELECT COUNT\(\*\) FROM commitments WHERE user_id = \? AND status = 'active'\) < \?/);
+    expect(seen.find((q) => /INSERT INTO commitment_checkins/i.test(q))).toMatch(/WHERE EXISTS/);
   });
 });
