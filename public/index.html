@@ -2139,7 +2139,7 @@
   .status-pill.active { color: var(--success) !important; border-color: rgba(var(--success-rgb), 0.35) !important; }
   .status-pill.inactive .status-dot { background: var(--text-dim); animation: none; }
   .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
-  #presencePill .status-dot, .status-dot.live { background: var(--success); animation: none; }
+  .status-dot.live { background: var(--success); animation: none; }
   .status-dot.live { margin-right: 4px; vertical-align: 1px; }
   body.zen-mode .zen-btn { color: var(--primary) !important; border-color: rgba(var(--primary-rgb), 0.45) !important; }
 
@@ -2386,6 +2386,11 @@
   .footer { border-top: 1px solid var(--border); color: var(--text-dim); }
   .footer a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; display: inline-flex; align-items: center; min-height: 36px; min-width: 36px; padding: 6px 6px; }
   .footer a:hover { color: var(--text); }
+  /* Separators are borders, not text, so none can sit at a line end. */
+  .footer a.fsep { border-left: 1px solid var(--border); margin-left: 4px; }
+  .footer a.fsep:first-of-type { border-left: 0; }
+  .footer .footer-note { display: block; margin-top: 4px; }
+  .footer .build-id { display: block; margin-top: 4px; font-size: 11px; }
 
   ::-webkit-scrollbar-thumb { background: rgba(var(--line-rgb), 0.12); }
   ::-webkit-scrollbar-thumb:hover { background: rgba(var(--line-rgb), 0.2); }
@@ -2598,14 +2603,15 @@ function fbSyncThemeIcon() {
   </div>
   <div class="header-status">
     <a class="account-link" id="accountLink" href="/me/">Sign in</a>
-    <button class="zen-btn" id="zenBtn" onclick="toggleZen()" title="Z — hide everything except Pomodoro + Tasks"><svg class="ic" aria-hidden="true"><use href="#i-flower-2"/></svg> Zen</button>
-    <div class="status-pill inactive" id="awakePill">
+    <button class="zen-btn" id="zenBtn" onclick="toggleZen()" title="Z — Zen mode: hides the sidebar, the top row (Pomodoro and Tasks), the keep-awake card, the intention banner and the time bar; other cards stay visible" aria-label="Zen mode: hides the sidebar, the top row (Pomodoro and Tasks), the keep-awake card, the intention banner and the time bar; other cards stay visible"><svg class="ic" aria-hidden="true"><use href="#i-flower-2"/></svg> Zen</button>
+    <div class="status-pill inactive" id="awakePill" title="Keep-awake status: Awake means FocusBro is trying to keep your screen on (not every browser allows it); Inactive means it is not trying">
       <div class="status-dot"></div>
       <span id="awakeStatusText">Inactive</span>
+      <span class="sr-only">Keep-awake status: Awake means FocusBro is trying to keep your screen on, though not every browser allows it. Inactive means it is not trying.</span>
     </div>
-    <div class="status-pill" id="presencePill" style="background: var(--blue-dim); color: var(--blue); border: 1px solid rgba(var(--blue-rgb), 0.2);" title="Focus session screen protection active">
-      <span class="status-dot"></span>
+    <div class="status-pill" id="presencePill" style="background: var(--blue-dim); color: var(--blue); border: 1px solid rgba(var(--blue-rgb), 0.2);" title="Focus: a label for the focus tools. It does not show whether a session is running">
       <span>Focus</span>
+      <span class="sr-only">Focus label. It does not show whether a focus session is running.</span>
     </div>
     <div class="status-pill" id="offlinePill" style="display:none; background: rgba(var(--warn-rgb), 0.12); color: var(--warn); border: 1px solid rgba(var(--warn-rgb), 0.25);" title="No internet connection — your data is saved locally">
       <span><svg class="ic" aria-hidden="true"><use href="#i-wifi-off"/></svg></span>
@@ -3548,15 +3554,16 @@ function fbSyncThemeIcon() {
 
 <!-- FOOTER -->
 <footer class="footer">
-  FocusBro — built by <a href="https://latwoodtech.com/products/">Latimer + Woods Tech</a> &nbsp;|&nbsp;
-  <a href="/about.html">About</a> &nbsp;|&nbsp;
-  <a href="/guides/">Guides</a> &nbsp;|&nbsp;
-  <a href="/me/">Accountability</a> &nbsp;|&nbsp;
-  <a href="/privacy.html">Privacy</a> &nbsp;|&nbsp;
-  <a href="/terms.html">Terms</a> &nbsp;|&nbsp;
-  <a href="/contact.html">Contact</a> &nbsp;|&nbsp;
-  <a href="/account/delete">Delete account</a> &nbsp;|&nbsp;
-  Local data stays in your browser by default. No ads, no tracking cookies.
+  FocusBro — built by <a href="https://latwoodtech.com/products/">Latimer + Woods Tech</a>
+  <a class="fsep" href="/about.html">About</a>
+  <a class="fsep" href="/guides/">Guides</a>
+  <a class="fsep" href="/me/">Accountability</a>
+  <a class="fsep" href="/privacy.html">Privacy</a>
+  <a class="fsep" href="/terms.html">Terms</a>
+  <a class="fsep" href="/contact.html">Contact</a>
+  <a class="fsep" href="/account/delete">Delete account</a>
+  <span class="footer-note">Local data stays in your browser by default. No ads, no tracking cookies.</span>
+  <!--BUILD_ID-->
 </footer>
 
 </div><!-- /app-shell -->
@@ -5431,9 +5438,11 @@ function toggleZen() {
   if (document.body.classList.contains('zen-mode')) {
     btn.innerHTML = fbIcon('x') + ' Exit Zen';
     btn.title = 'Z — exit zen mode';
+    btn.setAttribute('aria-label', 'Exit Zen mode and show the hidden sections again');
   } else {
     btn.innerHTML = fbIcon('flower-2') + ' Zen';
-    btn.title = 'Z — hide everything except Pomodoro + Tasks';
+    btn.title = 'Z — Zen mode: hides the sidebar, the top row (Pomodoro and Tasks), the keep-awake card, the intention banner and the time bar; other cards stay visible';
+    btn.setAttribute('aria-label', 'Zen mode: hides the sidebar, the top row (Pomodoro and Tasks), the keep-awake card, the intention banner and the time bar; other cards stay visible');
   }
 }
 
