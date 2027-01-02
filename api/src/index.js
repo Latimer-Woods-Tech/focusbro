@@ -2641,9 +2641,18 @@ export function buildIdHtml(env) {
   return `<span class="build-id">Build ${sha.slice(0, 8)}</span>`;
 }
 
+export const BUILD_STAMP_PLACEHOLDER = '<!--BUILD_SHA-->';
+
+/** data-build value: first 8 hex of env.BUILD_SHA, else 'dev' (the client check skips 'dev'). */
+function buildStamp(env) {
+  const sha = String((env && env.BUILD_SHA) || '').trim().toLowerCase();
+  return /^[0-9a-f]{8,40}$/.test(sha) ? sha.slice(0, 8) : 'dev';
+}
+
 /** The served shell, stamped with the home variant when it is not the default. */
 export function shellHtml(env, url) {
-  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''))
+  const page = htmlContent.replace(BUILD_STAMP_PLACEHOLDER, () => buildStamp(env))
+    .replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''))
     .replace(BUILD_ID_PLACEHOLDER, () => buildIdHtml(env));
   return homeVariantFor(env, url) === 'promise'
     ? page.replace('<body>', '<body data-home="promise">')
@@ -2653,17 +2662,16 @@ export function shellHtml(env, url) {
 router.get('/', async (request, env) => {
   return new Response(shellHtml(env, request.url), {
     status: 200,
-    // Edge-cacheable like /index.html so the 212KB entry page isn't re-fetched
-    // from the worker on every visit. The deploy workflow purges CF cache, so a
-    // new release is served immediately despite the 5-min TTL.
-    headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' }
+    // Revalidate every load: WKWebView (iOS app) kept a 300s copy and showed the old
+    // layout after a deploy. The ETag-less 212KB shell is cheap; staleness is not.
+    headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }
   });
 });
 
 router.get('/index.html', async (request, env) => {
   return new Response(shellHtml(env, request.url), {
     status: 200,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' }
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }
   });
 });
 

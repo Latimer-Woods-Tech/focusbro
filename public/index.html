@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-skin="green-craft/sage-cream">
+<html lang="en" data-build="<!--BUILD_SHA-->" data-skin="green-craft/sage-cream">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7601,5 +7601,31 @@ document.addEventListener('keydown', (e) => {
 <!-- Native app bridge (mobile/): a no-op in a browser. Kept as ONE isolated line. -->
 <script src="/native-bridge.js" defer></script>
 <script src="/sw-client.js" defer></script>
+<script id="build-check">
+(function () {
+  // Warm-page staleness: when the app returns to the foreground, ask /health which
+  // build is live and reload once if it is not the build this page was served from.
+  var last = 0;
+  function check() {
+    try {
+      var mine = document.documentElement.getAttribute('data-build');
+      if (!mine || mine === 'dev') return;
+      var now = Date.now();
+      if (now - last < 30000) return;
+      last = now;
+      fetch('/health', { cache: 'no-store' })
+        .then(function (r) { return r && r.ok ? r.json() : null; })
+        .then(function (j) {
+          var sha = j && typeof j.build_sha === 'string' ? j.build_sha.toLowerCase() : '';
+          if (/^[0-9a-f]{8,}$/.test(sha) && sha.slice(0, 8) !== mine) location.reload();
+        })
+        .catch(function () {});
+    } catch (e) { /* never break the page */ }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') check();
+  });
+})();
+</script>
 </body>
 </html>
