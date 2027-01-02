@@ -19,12 +19,21 @@ for (const [name, html] of Object.entries(served)) {
       const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]]);
       const big = rules.filter(([, body]) => /min-height:\s*44px/.test(body)).map(([sel]) => sel);
       expect(big.length).toBeGreaterThan(0);
-      for (const sel of big) {
+      for (const sel of big.filter((x) => x !== '.skip:focus')) {
         for (const part of sel.split(',').map((x) => x.trim())) {
           expect(part, 'selector must be scoped to nav').toMatch(/^nav\s+a$/);
         }
       }
       expect(rules.some(([sel, body]) => /^nav\s+a$/.test(sel) && /display:\s*inline-(?:block|flex)/.test(body))).toBe(true);
+    });
+    it('focused skip link is hidden until focus and reaches a 44px target', () => {
+      const css = (html.match(/<style>([\s\S]*?)<\/style>/i) || [])[1] || '';
+      const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]]);
+      const base = rules.find(([sel]) => sel === '.skip');
+      const focus = rules.find(([sel]) => sel === '.skip:focus');
+      expect(base?.[1]).toMatch(/left:\s*-9999px/);
+      expect(focus?.[1]).toMatch(/min-height:\s*44px/);
+      expect(focus?.[1]).toMatch(/display:\s*inline-(?:block|flex)/);
     });
   });
 }
