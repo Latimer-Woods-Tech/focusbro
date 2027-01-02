@@ -1667,14 +1667,33 @@ function buildMePageScript() {
     maybeAutoGiveWord();
   }
   function startGuest() {
-    return fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
-      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+    // One guest creation at a time: Retry while one is in flight joins it. A generation
+    // token plus an abort on timeout means a late reply can never flip ANONYMOUS or the DOM.
+    if (startGuest.pending) return startGuest.pending;
+    var gen = (startGuest.gen = (startGuest.gen || 0) + 1);
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var tmr = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (x) {} startGuest.gen = gen + 1; if (startGuest.pending === p) startGuest.pending = null; }, 15000);
+    // One key per guest attempt, kept until it succeeds and sent with every Retry, so a lost
+    // reply never makes a second guest: the server answers the same key with the same guest.
+    if (!startGuest.key) {
+      var gk = '';
+      try { gk = crypto.randomUUID(); } catch (x) {}
+      startGuest.key = gk || ('g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12));
+    }
+    var p = fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ attempt_key: startGuest.key }), signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; }); })
       .then(function (res) {
-        if (!res.ok) throw new Error(res.b.error || 'Could not start');
+        if (gen !== startGuest.gen) { var le = new Error('timeout'); le.name = 'TimeoutError'; throw le; }
+        if (!res.ok) { var ge = new Error(res.b.error || 'Could not start'); ge.status = res.status; throw ge; }
+        startGuest.key = null;
         ANONYMOUS = false; GUEST = true;
         hide(el('anonNote')); show(el('signout')); show(el('consentCard')); show(el('claimCard'));
         return res.b;
       });
+    startGuest.pending = p;
+    var done = function () { clearTimeout(tmr); if (startGuest.pending === p) startGuest.pending = null; };
+    p.then(done, done);
+    return p;
   }
   // Check-ins are delivered by push. Ask on the gesture that earned it — the
   // first word — never on load; record what the browser said, so the funnel
@@ -2501,8 +2520,56 @@ function buildMePageScript() {
   // a missing time (that only happens on a manual submit; the auto path never
   // fires without a prefilled "when").
   function giveWord(opts) {
+    // Names why a save failed: offline, timeout, or a server error. Input stays in the
+    // fields; the named retryable kinds get a Retry button.
+    function wordFailure(status, err, serverMsg) {
+    var name = err && err.name;
+    if (!status) {
+      if (name === 'AbortError' || name === 'TimeoutError') {
+        return { retry: true, text: 'That took too long to save. Your words are still here. Tap Retry.' };
+      }
+      return { retry: true, text: 'You look offline, so that was not saved. Your words are still here. Tap Retry when you are back online.' };
+    }
+    if (status >= 500) return { retry: true, text: 'FocusBro had a server problem saving that' + (serverMsg ? ' (' + serverMsg + ')' : '') + '. Your words are still here. Tap Retry.' };
+    return { retry: false, text: '' };
+  }
+    // One deadline for the whole request (headers and body read), with or without AbortController.
+    function withDeadline(work, ctl) {
+      var tmr;
+      var limit = new Promise(function (_res, rej) {
+        tmr = setTimeout(function () {
+          try { if (ctl) ctl.abort(); } catch (x) {}
+          var te = new Error('timeout'); te.name = 'TimeoutError'; rej(te);
+        }, 15000);
+      });
+      return Promise.race([work, limit]).then(
+        function (v) { clearTimeout(tmr); return v; },
+        function (e) { clearTimeout(tmr); throw e; }
+      );
+    }
+    // One key per typed item, reused on every Retry of it, so a lost reply never saves twice.
+    // The key lives with the entry (slot record: title, settings, key), is made once when the entry
+    // is first saved, and moves with the entry when saved slots are compacted away.
+    function keyFor(entry, cfg) {
+      giveWord.keys = giveWord.keys || {};
+      var rec = giveWord.keys[entry.id || ''];
+      if (!rec || rec.title !== entry.title || rec.cfg !== cfg) {
+        var k = '';
+        try { k = crypto.randomUUID(); } catch (x) {}
+        rec = { title: entry.title, cfg: cfg, key: k || ('k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12)) };
+        giveWord.keys[entry.id || ''] = rec;
+      }
+      return rec.key;
+    }
+    function setWordBusy(b) {
+      giveWord.busy = b;
+      var sb = el('commitSubmit'), rb = el('commitRetry');
+      if (sb) sb.disabled = b;
+      if (rb) rb.disabled = b;
+    }
     var auto = !!(opts && opts.auto);
-    hide(el('commitMsg')); hide(el('commitErr'));
+    if (giveWord.busy) return Promise.resolve();
+    hide(el('commitMsg')); hide(el('commitErr')); if (el('commitRetry')) hide(el('commitRetry'));
     var entries = collectWordEntries();
     var titles = [];
     for (var ti = 0; ti < entries.length; ti++) titles.push(entries[ti].title);
@@ -2562,9 +2629,11 @@ function buildMePageScript() {
       timezone: tz,
       attribution: ATTRIBUTION
     };
-    return (ANONYMOUS ? startGuest() : Promise.resolve(null))
+    setWordBusy(true);
+    var guestStep = (ANONYMOUS ? startGuest() : Promise.resolve(null));
+    return withDeadline(guestStep, null)
       .then(function () {
-        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false;
+        var saved = [], unsaved = [], unsavedRecs = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
         var chain = Promise.resolve();
         for (var i = 0; i < entries.length; i++) {
           (function (entry) {
@@ -2579,12 +2648,15 @@ function buildMePageScript() {
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
-              return fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload) })
+              itemPayload.idempotency_key = keyFor(entry, JSON.stringify([whenText, repeat, persona, channel]));
+              var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+              return withDeadline(fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })
                 .then(function (r) {
-                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, b: b }; });
-                })
+                  return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; });
+                }), ctl)
                 .then(function (stepRes) {
                   if (stepRes.ok) {
+                    delete giveWord.keys[entry.id || ''];
                     saved.push(entry.title);
                     lastBody = stepRes.b;
                     if (!tickedEmitted) {
@@ -2592,13 +2664,17 @@ function buildMePageScript() {
                       notifyMorningRoutineTicked(saved, true);
                     }
                   } else {
-                    unsaved.push(entry.title);
-                    if (!firstErr) { firstErr = (stepRes.b && stepRes.b.error) || 'Could not save that.'; }
+                    unsaved.push(entry.title); unsavedRecs.push(giveWord.keys[entry.id || '']);
+                    var wf = stepRes.status ? wordFailure(stepRes.status, null, stepRes.b && stepRes.b.error) : { retry: false, text: '' };
+                    if (wf.retry) canRetry = true;
+                    if (!firstErr) { firstErr = wf.retry ? wf.text : ((stepRes.b && stepRes.b.error) || 'Could not save that.'); }
                   }
                 })
                 .catch(function (err) {
-                  unsaved.push(entry.title);
-                  if (!firstErr) { firstErr = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; }
+                  unsaved.push(entry.title); unsavedRecs.push(giveWord.keys[entry.id || '']);
+                  var wf = wordFailure(0, err);
+                  canRetry = true;
+                  if (!firstErr) { firstErr = wf.text; }
                 });
             });
           })(entries[i]);
@@ -2610,14 +2686,21 @@ function buildMePageScript() {
             tickedEmitted: tickedEmitted,
             saved: saved,
             unsaved: unsaved,
+            unsavedRecs: unsavedRecs,
             b: lastBody || {},
-            error: firstErr
+            error: firstErr,
+            canRetry: canRetry
           };
         });
       })
       .then(function (res) {
         var slotIds = ['title', 'title2', 'title3'];
         if (res.anySaved) {
+          var movedKeys = {};
+          for (var s = 0; s < slotIds.length; s++) {
+            if (s < res.unsaved.length && res.unsavedRecs[s]) movedKeys[slotIds[s]] = res.unsavedRecs[s];
+          }
+          giveWord.keys = movedKeys;
           for (var s = 0; s < slotIds.length; s++) {
             var slotNode = el(slotIds[s]);
             if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';
@@ -2630,6 +2713,7 @@ function buildMePageScript() {
           var e = el('commitErr');
           e.textContent = res.error || 'Could not save that.';
           show(e);
+          if (res.canRetry && el('commitRetry')) show(el('commitRetry'));
           return;
         }
         for (var c = 0; c < slotIds.length; c++) {
@@ -2641,9 +2725,17 @@ function buildMePageScript() {
         if (sn) { sn._importIso = null; sn._importDisplay = ''; sn.value = ''; }
         hide(el('carryNote')); hide(el('importNote'));
       })
-      .catch(function (err) { var e = el('commitErr'); e.textContent = (err && err.message) || 'Could not save that commitment. Try again in a moment.'; show(e); });
+      .catch(function (err) {
+        var e = el('commitErr');
+        var wf = wordFailure(err && err.status, err, null);
+        e.textContent = wf.retry ? wf.text : ((err && err.message) || 'Could not save that commitment. Try again in a moment.');
+        show(e);
+        if (wf.retry && el('commitRetry')) show(el('commitRetry'));
+      })
+      .then(function () { setWordBusy(false); });
   }
   el('commitForm').addEventListener('submit', function (ev) { ev.preventDefault(); giveWord(); });
+  if (el('commitRetry')) el('commitRetry').addEventListener('click', function () { giveWord(); });
 
   // Native-only Morning routine card (FocusLockChannel.java on https://focusbro.net).
   // Hidden on desktop / regular web when window.focusLockNative is absent.
@@ -3054,10 +3146,11 @@ ${pageNav([{ href: '/', label: 'Home' }, { href: '/me/report', label: 'Weekly re
         </div>
       </div>
       <p class="muted" id="repeatHint">Pick a repeat and I’ll check in at the same time each day — the same warm nudge, on a rhythm.</p>
-      <div class="actions"><button type="submit">Give my word</button></div>
+      <div class="actions"><button type="submit" id="commitSubmit">Give my word</button></div>
     </form>
     <p class="ok hidden" id="commitMsg"></p>
-    <p class="err hidden" id="commitErr"></p>
+    <p class="err hidden" id="commitErr" role="alert"></p>
+    <button type="button" class="hidden" id="commitRetry">Retry</button>
   </div>
 
   <div id="listErr" aria-live="polite"></div>

@@ -322,8 +322,10 @@ CREATE TABLE IF NOT EXISTS commitments (
   rescheduled_from TEXT,                        -- prior commitment id, if this is a no-shame retry
   created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+  idempotency_key  TEXT,                        -- one per typed submission; a retried POST returns this row
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_commitments_idem ON commitments(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- ── COMMITMENT CHECK-INS (each scheduled moment the bro shows up) ──
 CREATE TABLE IF NOT EXISTS commitment_checkins (
@@ -516,3 +518,10 @@ CREATE TABLE IF NOT EXISTS phone_verifications (
 
 CREATE TABLE IF NOT EXISTS sms_send_counters (scope TEXT NOT NULL, scope_key TEXT NOT NULL, bucket_date TEXT NOT NULL, segments INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (scope, scope_key, bucket_date));
 CREATE TABLE IF NOT EXISTS sms_reply_guard (guard_key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, window_start TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+
+-- Retry safety for guest creation (0023): one key per attempt; a repeat within 10 minutes returns the same guest.
+CREATE TABLE IF NOT EXISTS guest_attempts (
+  attempt_key TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL,
+  created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);

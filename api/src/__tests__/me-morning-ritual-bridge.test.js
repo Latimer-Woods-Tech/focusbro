@@ -819,7 +819,7 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(partial.dom.title2.value).toBe(''); // cleared after compaction
     expect(partial.dom.startAt.value).toBe('in 30 min'); // whenText preserved for retry!
     expect(partial.dom.commitErr.classList.contains('hidden')).toBe(false);
-    expect(partial.dom.commitErr.textContent).toBe('Temporary D1 failure');
+    expect(partial.dom.commitErr.textContent).toContain('Temporary D1 failure');
     expect(partial.dom.commitMsg.classList.contains('hidden')).toBe(true);
     expect(partial.sent).toEqual([{ op: 'ticked' }]); // >=1 saved immediately emits ticked!
 
@@ -848,7 +848,7 @@ describe('4. >=1 today-list commitment save emits dateless { op: "ticked" }', ()
     expect(netPartial.dom.title.value).toBe('Call accountant');
     expect(netPartial.dom.title2.value).toBe('');
     expect(netPartial.dom.commitErr.classList.contains('hidden')).toBe(false);
-    expect(netPartial.dom.commitErr.textContent).toBe('Failed to fetch');
+    expect(netPartial.dom.commitErr.textContent).toMatch(/offline/i);
     expect(netPartial.sent).toEqual([{ op: 'ticked' }]);
 
     netPartial.setResponses([{ ok: true, body: { message: 'Got it' } }]);
