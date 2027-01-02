@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { renderPrivacyPage } from '../privacy.js';
 
 // /privacy is served by renderPrivacyPage (api/src/privacy.js); public/privacy.html is the static twin.
-const served = { worker: renderPrivacyPage(), static: readFileSync('public/privacy.html', 'utf-8') };
+const served = { worker: renderPrivacyPage(), static: readFileSync(new URL('../../../public/privacy.html', import.meta.url), 'utf-8') };
 
 for (const [name, html] of Object.entries(served)) {
   describe(`privacy a11y (${name})`, () => {
@@ -14,11 +14,17 @@ for (const [name, html] of Object.entries(served)) {
       expect(mains).toHaveLength(1);
       expect(mains[0]).toContain(`id="${m[1]}"`);
     });
-    it('link tap targets are at least 44px', () => {
+    it('standalone nav links get 44px targets; inline text links keep inline layout', () => {
       const css = (html.match(/<style>([\s\S]*?)<\/style>/i) || [])[1] || '';
-      const rules = (css.match(/(?:^|[}\s])a\s*\{[^}]*\}/g) || []).join(' ');
-      expect(rules).toMatch(/min-height:\s*44px/);
-      expect(rules).toMatch(/display:\s*inline-(?:block|flex)/);
+      const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]]);
+      const big = rules.filter(([, body]) => /min-height:\s*44px/.test(body)).map(([sel]) => sel);
+      expect(big.length).toBeGreaterThan(0);
+      for (const sel of big) {
+        for (const part of sel.split(',').map((x) => x.trim())) {
+          expect(part, 'selector must be scoped to nav').toMatch(/^nav\s+a$/);
+        }
+      }
+      expect(rules.some(([sel, body]) => /^nav\s+a$/.test(sel) && /display:\s*inline-(?:block|flex)/.test(body))).toBe(true);
     });
   });
 }
