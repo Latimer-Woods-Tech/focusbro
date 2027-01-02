@@ -2669,12 +2669,13 @@ function fbSyncThemeIcon() {
       </ul>
       <div class="home-sample" id="homeSample">
         <p class="home-sample-tag"><strong>Sample</strong> &mdash; an example, not saved as your data</p>
-        <blockquote class="home-sample-msg">You said you&rsquo;d call the landlord. I&rsquo;m here &mdash; ready to go? We&rsquo;ve got this. Reply DONE, LATER or HELP ME START.</blockquote>
+        <blockquote class="home-sample-msg">You said you&rsquo;d call the landlord. I&rsquo;m here &mdash; ready to go? We&rsquo;ve got this.</blockquote>
+        <p class="home-sample-btns">Buttons on the check-in: <strong>I did it</strong> &middot; <strong>Not yet</strong></p>
         <p class="home-sample-how"><strong>How it works</strong></p>
         <ol class="home-how">
           <li>Give your word and pick a time.</li>
           <li>I check in when it is time to start.</li>
-          <li>Reply DONE, LATER or HELP ME START.</li>
+          <li>Tap I did it or Not yet on the check-in.</li>
         </ol>
       </div>
       <div class="home-start">
@@ -5245,10 +5246,11 @@ function loadHomeWords() {
   fetch('/api/commitments', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
-      const words = ((data && data.commitments) || []).filter((c) => c && c.status === 'active').slice(0, 5);
-      if (!words.length) return;
+      const all = (data && data.commitments) || [];
       const sample = document.getElementById('homeSample');
-      if (sample) sample.hidden = true;
+      if (sample && all.length) sample.hidden = true;
+      const words = all.filter((c) => c && c.status === 'active').slice(0, 5);
+      if (!words.length) return;
       host.textContent = '';
       for (const w of words) {
         const li = document.createElement('li');

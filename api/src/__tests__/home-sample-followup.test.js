@@ -18,13 +18,18 @@ describe('home empty state', () => {
     expect(m, 'homeSample node missing').toBeTruthy();
     expect(m[1]).toMatch(/Sample/);
     expect(m[1]).toMatch(/You said you(?:&rsquo;|')d /);
-    expect(m[1]).toMatch(/Reply DONE, LATER or HELP ME START/);
+    expect(m[1]).toMatch(/I did it/);
+    expect(m[1]).toMatch(/Not yet/);
+    expect(m[1]).not.toMatch(/DONE|LATER|HELP ME START|\btext(s|ing)?\b|\bSMS\b/i);
   });
 
   it('shows a How it works list of exactly 3 steps', () => {
     const m = card().match(/How it works[\s\S]*?<ol[^>]*>([\s\S]*?)<\/ol>/);
     expect(m, 'how-it-works list missing').toBeTruthy();
     expect((m[1].match(/<li\b/g) || []).length).toBe(3);
+    expect(m[1]).toMatch(/I did it/);
+    expect(m[1]).toMatch(/Not yet/);
+    expect(m[1]).not.toMatch(/DONE|LATER|HELP ME START|\btext(s|ing)?\b|\bSMS\b/i);
   });
 
   it('hides the sample once real entries exist, and leaves it when none', async () => {
@@ -42,5 +47,8 @@ describe('home empty state', () => {
     };
     expect(await run([])).toBe(false);
     expect(await run([{ id: 'a', title: 'call mum', status: 'active' }])).toBe(true);
+    for (const status of ['kept', 'released', 'paused']) {
+      expect(await run([{ id: 'b', title: 'call mum', status }]), status).toBe(true);
+    }
   });
 });
