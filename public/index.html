@@ -2386,6 +2386,11 @@
   .footer { border-top: 1px solid var(--border); color: var(--text-dim); }
   .footer a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; display: inline-flex; align-items: center; min-height: 36px; min-width: 36px; padding: 6px 6px; }
   .footer a:hover { color: var(--text); }
+  /* Separators are borders, not text, so none can sit at a line end. */
+  .footer a.fsep { border-left: 1px solid var(--border); margin-left: 4px; }
+  .footer a.fsep:first-of-type { border-left: 0; }
+  .footer .footer-note { display: block; margin-top: 4px; }
+  .footer .build-id { display: block; margin-top: 4px; font-size: 11px; opacity: .75; }
 
   ::-webkit-scrollbar-thumb { background: rgba(var(--line-rgb), 0.12); }
   ::-webkit-scrollbar-thumb:hover { background: rgba(var(--line-rgb), 0.2); }
@@ -2598,14 +2603,16 @@ function fbSyncThemeIcon() {
   </div>
   <div class="header-status">
     <a class="account-link" id="accountLink" href="/me/">Sign in</a>
-    <button class="zen-btn" id="zenBtn" onclick="toggleZen()" title="Z — hide everything except Pomodoro + Tasks"><svg class="ic" aria-hidden="true"><use href="#i-flower-2"/></svg> Zen</button>
-    <div class="status-pill inactive" id="awakePill">
+    <button class="zen-btn" id="zenBtn" onclick="toggleZen()" title="Z — hide everything except Pomodoro + Tasks" aria-label="Zen mode: hide everything except Pomodoro and Tasks"><svg class="ic" aria-hidden="true"><use href="#i-flower-2"/></svg> Zen</button>
+    <div class="status-pill inactive" id="awakePill" title="Keep-awake status: Active means FocusBro is keeping your screen on; Inactive means it is not">
       <div class="status-dot"></div>
       <span id="awakeStatusText">Inactive</span>
+      <span class="sr-only">Keep-awake status: Active means your screen is kept on, Inactive means it is not.</span>
     </div>
     <div class="status-pill" id="presencePill" style="background: var(--blue-dim); color: var(--blue); border: 1px solid rgba(var(--blue-rgb), 0.2);" title="Focus session screen protection active">
       <span class="status-dot"></span>
       <span>Focus</span>
+      <span class="sr-only">Focus session: screen protection is active while a focus session runs.</span>
     </div>
     <div class="status-pill" id="offlinePill" style="display:none; background: rgba(var(--warn-rgb), 0.12); color: var(--warn); border: 1px solid rgba(var(--warn-rgb), 0.25);" title="No internet connection — your data is saved locally">
       <span><svg class="ic" aria-hidden="true"><use href="#i-wifi-off"/></svg></span>
@@ -3548,15 +3555,16 @@ function fbSyncThemeIcon() {
 
 <!-- FOOTER -->
 <footer class="footer">
-  FocusBro — built by <a href="https://latwoodtech.com/products/">Latimer + Woods Tech</a> &nbsp;|&nbsp;
-  <a href="/about.html">About</a> &nbsp;|&nbsp;
-  <a href="/guides/">Guides</a> &nbsp;|&nbsp;
-  <a href="/me/">Accountability</a> &nbsp;|&nbsp;
-  <a href="/privacy.html">Privacy</a> &nbsp;|&nbsp;
-  <a href="/terms.html">Terms</a> &nbsp;|&nbsp;
-  <a href="/contact.html">Contact</a> &nbsp;|&nbsp;
-  <a href="/account/delete">Delete account</a> &nbsp;|&nbsp;
-  Local data stays in your browser by default. No ads, no tracking cookies.
+  FocusBro — built by <a href="https://latwoodtech.com/products/">Latimer + Woods Tech</a>
+  <a class="fsep" href="/about.html">About</a>
+  <a class="fsep" href="/guides/">Guides</a>
+  <a class="fsep" href="/me/">Accountability</a>
+  <a class="fsep" href="/privacy.html">Privacy</a>
+  <a class="fsep" href="/terms.html">Terms</a>
+  <a class="fsep" href="/contact.html">Contact</a>
+  <a class="fsep" href="/account/delete">Delete account</a>
+  <span class="footer-note">Local data stays in your browser by default. No ads, no tracking cookies.</span>
+  <!--BUILD_ID-->
 </footer>
 
 </div><!-- /app-shell -->

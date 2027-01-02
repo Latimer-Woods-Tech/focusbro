@@ -16,7 +16,8 @@ import worker, { homeVariantFor, shellHtml } from '../index.js';
 import rawHtml from '../html.js';
 import { PRO_HOME_LINE_PLACEHOLDER } from '../pro.js';
 // With Pro not purchasable (these tests' env has no Stripe key) the served shell is the built shell minus the placeholder; see home-pro-price.test.js.
-const servedHtml = rawHtml.replace(PRO_HOME_LINE_PLACEHOLDER, '');
+// The footer build marker is likewise empty without a BUILD_SHA (see build-id.test.js).
+const servedHtml = rawHtml.replace(PRO_HOME_LINE_PLACEHOLDER, '').replace('<!--BUILD_ID-->', '');
 import config from '../config.js';
 import { isFeatureEnabled } from '../features.js';
 

@@ -89,7 +89,7 @@ export function renderPrivacyPage() {
 <meta property="og:type" content="website" />
 <meta property="og:image" content="https://focusbro.net/og.png" /></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
-<nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a> | <a href="/account/delete">Delete your account</a></nav>
+<style>nav a.nsep{border-left:1px solid #9ca3af;margin-left:10px;padding-left:10px}</style><nav style="font-size:14px;color:#374151;"><a href="/">Home</a> <a class="nsep" href="/terms.html">Terms</a> <a class="nsep" href="/about.html">About</a> <a class="nsep" href="/contact.html">Contact</a> <a class="nsep" href="/account/delete">Delete your account</a></nav>
 ${privacyPolicyBody()}
 </body></html>`;
 }

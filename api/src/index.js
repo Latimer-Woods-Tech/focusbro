@@ -2628,9 +2628,23 @@ export function homeVariantFor(env, url) {
   return isFeatureEnabled('homePromiseFirst') ? 'promise' : 'toolkit';
 }
 
+export const BUILD_ID_PLACEHOLDER = '<!--BUILD_ID-->';
+
+/**
+ * Footer build marker: the short git sha of the deployed build, taken from
+ * env.BUILD_SHA (set by deploy.yml via --var BUILD_SHA:$GITHUB_SHA). Renders
+ * nothing when unset, "development", or not a hex sha. Exported for tests.
+ */
+export function buildIdHtml(env) {
+  const sha = String((env && env.BUILD_SHA) || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{7,40}$/.test(sha)) return '';
+  return `<span class="build-id">Build ${sha.slice(0, 8)}</span>`;
+}
+
 /** The served shell, stamped with the home variant when it is not the default. */
 export function shellHtml(env, url) {
-  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''));
+  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''))
+    .replace(BUILD_ID_PLACEHOLDER, () => buildIdHtml(env));
   return homeVariantFor(env, url) === 'promise'
     ? page.replace('<body>', '<body data-home="promise">')
     : page;
