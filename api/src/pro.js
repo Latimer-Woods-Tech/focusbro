@@ -63,6 +63,17 @@ export function proFeatureList() {
     { title: 'Saved mixes', desc: 'Name the soundscapes that work for you and bring them back in one tap.' },
   ];
 }
+/**
+ * The one-line Pro teaser on the web home page (public/index.html carries the
+ * `<!--PRO_HOME_LINE-->` placeholder; shellHtml fills it). Price and feature
+ * names come from this file only. `.pro-buy` hides it in the native app via CSS,
+ * and stampNativeApp strips the whole block from the markup for the app.
+ */
+export const PRO_HOME_LINE_PLACEHOLDER = '<!--PRO_HOME_LINE-->';
+export function proHomeLineHtml() {
+  const live = proFeatureList().filter((f) => !/not available/i.test(f.title)).map((f) => f.title.replace(/^Your /, '').replace(/^./, (c) => c.toLowerCase()));
+  return `<!--pro-home--><p class="accountability-proof pro-buy" data-pro-home>FocusBro Pro is ${PRO_PRICE_LABEL}, once: ${live.join(' and ')}. <a href="/pro/">See Pro</a></p><!--/pro-home-->`;
+}
 export function proPriceCopy() { return `${PRO_PRICE_LABEL}, once. No subscription — it\u2019s yours to keep.`; }
 export function proFreeStaysCopy() { return 'Everything you use for free today stays free.'; }
 export function proUnavailableCopy() { return 'Pro is not available right now. Everything you already use keeps working — check back soon.'; }
