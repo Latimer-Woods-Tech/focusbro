@@ -18,14 +18,17 @@
     a { color: #0b63ce; }
     nav { margin-bottom: 20px; }
     nav a.nsep { border-left: 1px solid #9ca3af; margin-left: 10px; padding-left: 10px; }
+    nav a{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box}.skip{position:absolute;left:-9999px;top:0}.skip:focus{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box;left:8px;top:8px;background:#fff;color:#111827;padding:0 12px;z-index:10}
   </style>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to main content</a>
   <!-- Same policy the Worker serves at /privacy.html (api/src/privacy.js). Keep them in step. -->
   <nav>
     <a href="/index.html">Home</a> <a class="nsep" href="/terms.html">Terms</a> <a class="nsep" href="/about.html">About</a> <a class="nsep" href="/contact.html">Contact</a> <a class="nsep" href="/account/delete">Delete your account</a>
   </nav>
 
+<main id="main">
 <h1>Privacy Policy</h1>
 <p><strong>Last updated: December 8, 2026</strong></p>
 
@@ -86,5 +89,6 @@
 
 <h2>Contact</h2>
 <p>Privacy questions or data requests: <a href="mailto:support@focusbro.net">support@focusbro.net</a>. FocusBro is operated by Latimer Woods Tech.</p>
+</main>
 </body>
 </html>
