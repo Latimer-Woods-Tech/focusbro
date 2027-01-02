@@ -2560,6 +2560,15 @@ async function healthDetailTokenMatches(request, expectedToken) {
   return provided.length > 0 && digestsMatch;
 }
 
+// Public, non-sensitive: the same value is already stamped into the shell (data-build).
+// Separate from /health, which hides build_sha when HEALTH_DETAIL_TOKEN is set.
+router.get('/build-id', async (request, env) => {
+  return new Response(JSON.stringify({ build: buildStamp(env) }), {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+  });
+});
+
 router.get('/health', async (request, env) => {
   const cron = await readCronHealth(env, { staleSeconds: CRON_STALE_SECONDS });
   // what this build expects, and what the database reported having applied on
