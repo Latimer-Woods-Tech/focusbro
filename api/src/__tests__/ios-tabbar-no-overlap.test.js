@@ -60,7 +60,14 @@ describe('iOS tab bar: opaque, nothing under it, no input zoom', () => {
     expect(blk, 'no mobile input/select/textarea font-size:16px rule').toBeDefined();
   });
 
-  it('(e) viewport meta does not disable zoom', () => {
+  it('(e) input-zoom fix: mobile input/select/textarea font-size parses to >= 16px, and zoom stays enabled', () => {
+    // Regression: fails on the pre-fix stylesheet, which had no such rule.
+    const blk = mediaBlocks().find((m) => /max-width:\s*680px|pointer:\s*coarse/.test(m.query)
+      && /(^|[\s,}])input\s*,\s*select\s*,\s*textarea\s*\{[^}]*font-size:\s*\d+px/.test(m.body));
+    expect(blk, 'no mobile rule sets input/select/textarea font-size').toBeDefined();
+    const px = Number(blk.body.match(/(?:^|[\s,}])input\s*,\s*select\s*,\s*textarea\s*\{[^}]*font-size:\s*(\d+)px/)[1]);
+    expect(px).toBeGreaterThanOrEqual(16);
+    // Guard (passes before and after the fix by design): the fix must not disable user zoom.
     const meta = servedHtml.match(/<meta[^>]*name="viewport"[^>]*>/i)[0];
     expect(meta).not.toMatch(/maximum-scale|user-scalable/i);
   });
