@@ -1841,6 +1841,27 @@
     display: flex;
     gap: 16px;
   }
+  .cmd-close {
+    flex-shrink: 0;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -10px -10px -10px 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    border-radius: 10px;
+    color: var(--text-muted);
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .cmd-close:hover { background: var(--primary-dim); color: var(--text); }
+  /* Touch: no keyboard, so no keyboard hints */
+  @media (pointer: coarse) {
+    .cmd-footer { display: none; }
+  }
 
   /* ── VIEW FADE TRANSITIONS ── */
   .app-shell {
@@ -3609,6 +3630,7 @@ function fbSyncThemeIcon() {
       <span class="cmd-input-icon"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg></span>
       <input class="cmd-input" id="cmdInput" placeholder="Search tools, views, actions..."
              autocomplete="off" oninput="filterCmds(this.value)" onkeydown="cmdKeyNav(event)" />
+      <button type="button" class="cmd-close" aria-label="Close" onclick="closeCmdPalette()">&times;</button>
     </div>
     <ul class="cmd-list" id="cmdList"></ul>
     <div class="cmd-footer">
@@ -6952,7 +6974,8 @@ function openCmdPalette() {
   el.classList.add('open');
   const input = document.getElementById('cmdInput');
   input.value = '';
-  input.focus();
+  // Touch: focusing raises the on-screen keyboard over the list; let the user tap the field.
+  if (!window.matchMedia('(pointer: coarse)').matches) input.focus();
   cmdSelectedIndex = 0;
   renderCmdList(CMD_LIST);
 }
