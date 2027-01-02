@@ -1290,17 +1290,38 @@ router.post('/auth/guest', async (request, env) => {
     if (rateLimitResult.limited) {
       return jsonResponse({ error: 'Too many new words from this connection. Try again in a few minutes.' }, 429);
     }
-    const userId = generateUUID();
+    let userId = generateUUID();
     const email = `guest-${userId}@${GUEST_EMAIL_DOMAIN}`;
     // Nobody can sign in with this; a guest gets in by the cookie, and later by claiming.
     const passwordHash = await hashPassword(generateUUID() + generateUUID());
-    await env.DB.prepare(
-      `INSERT INTO users (id, email, password_hash, is_guest, created_at, updated_at)
-       VALUES (?, ?, ?, 1, datetime('now'), datetime('now'))`
-    ).bind(userId, email, passwordHash).run();
+    const insertUser = `INSERT INTO users (id, email, password_hash, is_guest, created_at, updated_at)`;
+    let created = false, adopted = false;
     if (attemptKey) {
-      await env.DB.prepare(`DELETE FROM guest_attempts WHERE attempt_key = ? AND created_at < datetime('now', '-10 minutes')`).bind(attemptKey).run();
-      await env.DB.prepare(`INSERT OR IGNORE INTO guest_attempts (attempt_key, user_id, created_at) VALUES (?, ?, datetime('now'))`).bind(attemptKey, userId).run();
+      // Claim the key FIRST, in one batch: the user row is written only if this request holds the
+      // key, so the loser of a race creates no user and gets the winner's guest below.
+      await env.DB.batch([
+        env.DB.prepare(`DELETE FROM guest_attempts WHERE attempt_key = ? AND created_at < datetime('now', '-10 minutes')`).bind(attemptKey),
+        env.DB.prepare(`INSERT INTO guest_attempts (attempt_key, user_id, created_at) VALUES (?, ?, datetime('now')) ON CONFLICT(attempt_key) DO NOTHING`).bind(attemptKey, userId),
+        env.DB.prepare(
+          `${insertUser}
+           SELECT ?, ?, ?, 1, datetime('now'), datetime('now')
+            WHERE EXISTS (SELECT 1 FROM guest_attempts WHERE attempt_key = ? AND user_id = ?)`
+        ).bind(userId, email, passwordHash, attemptKey, userId),
+      ]);
+      const held = await env.DB.prepare(
+        `SELECT g.user_id AS id, u.is_guest AS is_guest, u.is_active AS is_active FROM guest_attempts g
+           LEFT JOIN users u ON u.id = g.user_id WHERE g.attempt_key = ?`
+      ).bind(attemptKey).first();
+      if (held && held.id === userId) created = true;
+      else if (held && held.is_guest === 1 && held.is_active === 1) { userId = held.id; adopted = true; } // the winner's guest
+    }
+    if (!created && !adopted) {
+      // no key, or the key is held by an account that is no longer a guest: a plain new guest
+      userId = generateUUID();
+      await env.DB.prepare(
+        `${insertUser}
+         VALUES (?, ?, ?, 1, datetime('now'), datetime('now'))`
+      ).bind(userId, `guest-${userId}@${GUEST_EMAIL_DOMAIN}`, passwordHash).run();
     }
     const sessionId = generateUUID();
     const token = await generateToken(userId, env.JWT_SECRET, sessionId);

@@ -2548,14 +2548,18 @@ function buildMePageScript() {
       );
     }
     // One key per typed item, reused on every Retry of it, so a lost reply never saves twice.
-    function keyFor(sig) {
+    // The key lives with the entry (slot record: title, settings, key), is made once when the entry
+    // is first saved, and moves with the entry when saved slots are compacted away.
+    function keyFor(entry, cfg) {
       giveWord.keys = giveWord.keys || {};
-      if (!giveWord.keys[sig]) {
+      var rec = giveWord.keys[entry.id || ''];
+      if (!rec || rec.title !== entry.title || rec.cfg !== cfg) {
         var k = '';
         try { k = crypto.randomUUID(); } catch (x) {}
-        giveWord.keys[sig] = k || ('k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12));
+        rec = { title: entry.title, cfg: cfg, key: k || ('k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12)) };
+        giveWord.keys[entry.id || ''] = rec;
       }
-      return giveWord.keys[sig];
+      return rec.key;
     }
     function setWordBusy(b) {
       giveWord.busy = b;
@@ -2629,7 +2633,7 @@ function buildMePageScript() {
     var guestStep = (ANONYMOUS ? startGuest() : Promise.resolve(null));
     return withDeadline(guestStep, null)
       .then(function () {
-        var saved = [], unsaved = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
+        var saved = [], unsaved = [], unsavedRecs = [], lastBody = null, firstErr = null, tickedEmitted = false, canRetry = false;
         var chain = Promise.resolve();
         for (var i = 0; i < entries.length; i++) {
           (function (entry) {
@@ -2644,8 +2648,7 @@ function buildMePageScript() {
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
-              var sig = JSON.stringify([entry.id || '', entry.title, whenText, repeat, persona, channel]);
-              itemPayload.idempotency_key = keyFor(sig);
+              itemPayload.idempotency_key = keyFor(entry, JSON.stringify([whenText, repeat, persona, channel]));
               var ctl = typeof AbortController === 'function' ? new AbortController() : null;
               return withDeadline(fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })
                 .then(function (r) {
@@ -2653,7 +2656,7 @@ function buildMePageScript() {
                 }), ctl)
                 .then(function (stepRes) {
                   if (stepRes.ok) {
-                    delete giveWord.keys[sig];
+                    delete giveWord.keys[entry.id || ''];
                     saved.push(entry.title);
                     lastBody = stepRes.b;
                     if (!tickedEmitted) {
@@ -2661,14 +2664,14 @@ function buildMePageScript() {
                       notifyMorningRoutineTicked(saved, true);
                     }
                   } else {
-                    unsaved.push(entry.title);
+                    unsaved.push(entry.title); unsavedRecs.push(giveWord.keys[entry.id || '']);
                     var wf = stepRes.status ? wordFailure(stepRes.status, null, stepRes.b && stepRes.b.error) : { retry: false, text: '' };
                     if (wf.retry) canRetry = true;
                     if (!firstErr) { firstErr = wf.retry ? wf.text : ((stepRes.b && stepRes.b.error) || 'Could not save that.'); }
                   }
                 })
                 .catch(function (err) {
-                  unsaved.push(entry.title);
+                  unsaved.push(entry.title); unsavedRecs.push(giveWord.keys[entry.id || '']);
                   var wf = wordFailure(0, err);
                   canRetry = true;
                   if (!firstErr) { firstErr = wf.text; }
@@ -2683,6 +2686,7 @@ function buildMePageScript() {
             tickedEmitted: tickedEmitted,
             saved: saved,
             unsaved: unsaved,
+            unsavedRecs: unsavedRecs,
             b: lastBody || {},
             error: firstErr,
             canRetry: canRetry
@@ -2692,6 +2696,11 @@ function buildMePageScript() {
       .then(function (res) {
         var slotIds = ['title', 'title2', 'title3'];
         if (res.anySaved) {
+          var movedKeys = {};
+          for (var s = 0; s < slotIds.length; s++) {
+            if (s < res.unsaved.length && res.unsavedRecs[s]) movedKeys[slotIds[s]] = res.unsavedRecs[s];
+          }
+          giveWord.keys = movedKeys;
           for (var s = 0; s < slotIds.length; s++) {
             var slotNode = el(slotIds[s]);
             if (slotNode) slotNode.value = s < res.unsaved.length ? res.unsaved[s] : '';

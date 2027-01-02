@@ -172,4 +172,27 @@ describe('Give my word: guest, in-flight, idempotency, deadline', () => {
     expect(keys[0]).toBeTruthy();
     expect(keys[0]).not.toBe(keys[1]);
   });
+  it('B commits but its reply is lost, A saves, slots compact: the retry reuses B\'s original key', async () => {
+    const sent = [];
+    const entries = [{ id: 'title', title: 'Word A' }, { id: 'title2', title: 'Word B' }];
+    const h = harness((url, init) => {
+      const b = JSON.parse(init.body);
+      sent.push({ title: b.title, key: b.idempotency_key });
+      return b.title === 'Word B' && sent.length === 2 ? Promise.reject(new TypeError('lost reply')) : Promise.resolve(res(201, { message: 'Got it' }));
+    }, { entries });
+    h.nodes.title.value = 'Word A';
+    h.nodes.title2 = { value: 'Word B', textContent: '' };
+    h.nodes.title3 = { value: '', textContent: '' };
+    await h.api.giveWord();
+    const bFirst = sent.find((x) => x.title === 'Word B');
+    expect(bFirst.key).toBeTruthy();
+    // compaction moved B into the first slot, so the next read sees B at slot 'title'
+    expect(h.nodes.title.value).toBe('Word B');
+    entries.length = 0;
+    entries.push({ id: 'title', title: h.nodes.title.value });
+    await h.api.giveWord();
+    const retry = sent[sent.length - 1];
+    expect(retry.title).toBe('Word B');
+    expect(retry.key).toBe(bFirst.key);
+  });
 });

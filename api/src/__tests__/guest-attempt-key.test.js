@@ -48,4 +48,22 @@ suite('guest start is idempotent per attempt key', () => {
     const b = await guest(e, { attempt_key: 'attempt-key-0123456789' });
     expect(b).not.toBe(a);
   });
+  it('the loser of a race gets the winner\'s guest and creates no orphan user', async () => {
+    const e = env();
+    const winner = await guest(e, { attempt_key: 'attempt-key-0123456789' });
+    // The loser read "no guest yet" before the winner committed: hide the fast-path lookup once.
+    const real = e.DB;
+    e.DB = {
+      sqlite: real.sqlite,
+      batch: (stmts) => real.batch(stmts),
+      prepare(sql) {
+        if (sql.includes('guest_attempts g JOIN users')) return { bind: () => ({ first: async () => null }) };
+        return real.prepare(sql);
+      },
+    };
+    const before = guests(e);
+    const loser = await guest(e, { attempt_key: 'attempt-key-0123456789' });
+    expect(loser).toBe(winner);
+    expect(guests(e)).toBe(before);
+  });
 });
