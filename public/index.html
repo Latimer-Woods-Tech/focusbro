@@ -2467,6 +2467,19 @@
     .time-bar-fill { transition: none !important; }
   }
 
+  /* R8 tap targets */
+  .btn, .btn-sm { min-height: 44px; }
+  .btn-sm { min-width: 44px; }
+  .fidget-toolbar button { min-height: 44px; min-width: 44px; padding: 4px 10px; }
+  .sound-volume input[type="range"] { box-sizing: content-box; height: 4px; padding: 20px 0; background-clip: content-box; }
+  .sound-volume input[type="range"]::-webkit-slider-thumb { width: 24px; height: 24px; }
+  .sound-volume input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; }
+
+  /* R8 focus under tab bar */
+  @media (max-width: 680px) {
+    html { scroll-padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 8px); }
+    a, button, input, select, textarea, [tabindex], summary { scroll-margin-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 8px); }
+  }
 </style>
 </head>
 <body>
