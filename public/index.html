@@ -2444,6 +2444,11 @@
   body[data-home="promise"]:not([data-view="focus"]):not([data-view="rest"]):not([data-view="stats"]) .time-bar-wrap { display: none !important; }
   body[data-home="promise"]:not([data-view="focus"]):not([data-view="rest"]):not([data-view="stats"]) .dashboard { grid-template-columns: minmax(0, 1fr) !important; max-width: 1400px; }
   .home-words { list-style: none; margin: 0 0 18px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .home-sample { margin: 8px 0 12px; padding: 10px 12px; border: 1px dashed var(--border, currentColor); border-radius: 10px; font-size: 14px; }
+  .home-sample[hidden] { display: none; }
+  .home-sample p { margin: 0 0 6px; color: var(--text-muted); }
+  .home-sample-msg { margin: 0 0 10px; padding-left: 10px; border-left: 3px solid var(--primary); }
+  .home-how { margin: 4px 0 0; padding-left: 20px; }
   .home-words-empty { color: var(--text-muted); font-size: 14px; padding: 6px 0; }
   .home-word { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-inset); color: var(--text); text-decoration: none; }
   .home-word:hover { border-color: rgba(var(--primary-rgb), 0.55); }
@@ -2663,6 +2668,17 @@ function fbSyncThemeIcon() {
       <ul class="home-words" id="homeWords">
         <li class="home-words-empty">Give your word above and it shows up here.</li>
       </ul>
+      <div class="home-sample" id="homeSample">
+        <p class="home-sample-tag"><strong>Sample</strong> &mdash; an example, not saved as your data</p>
+        <blockquote class="home-sample-msg">You said you&rsquo;d call the landlord. I&rsquo;m here &mdash; ready to go? We&rsquo;ve got this.</blockquote>
+        <p class="home-sample-btns">Buttons on the check-in: <strong>I did it</strong> &middot; <strong>Not yet</strong></p>
+        <p class="home-sample-how"><strong>How it works</strong></p>
+        <ol class="home-how">
+          <li>Give your word and pick a time.</li>
+          <li>I check in when it is time to start.</li>
+          <li>Tap I did it or Not yet on the check-in.</li>
+        </ol>
+      </div>
       <div class="home-start">
         <button class="btn btn-accent" type="button" onclick="setView('focus')"><svg class="ic" aria-hidden="true"><use href="#i-timer"/></svg> Start a focus block</button>
         <button class="btn" type="button" onclick="setView('rest')"><svg class="ic" aria-hidden="true"><use href="#i-leaf"/></svg> Restore</button>
@@ -5231,7 +5247,10 @@ function loadHomeWords() {
   fetch('/api/commitments', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
-      const words = ((data && data.commitments) || []).filter((c) => c && c.status === 'active').slice(0, 5);
+      const all = (data && data.commitments) || [];
+      const sample = document.getElementById('homeSample');
+      if (sample && all.length) sample.hidden = true;
+      const words = all.filter((c) => c && c.status === 'active').slice(0, 5);
       if (!words.length) return;
       host.textContent = '';
       for (const w of words) {
