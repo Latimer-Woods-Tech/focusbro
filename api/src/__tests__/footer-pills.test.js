@@ -64,4 +64,28 @@ describe('header status pills explain themselves', () => {
       expect(t).not.toMatch(/is keeping your screen|is kept on|kept on,/i);
     }
   });
+
+  it('Zen label says what Zen hides (incl. the top row with Pomodoro and Tasks), not "everything except"', () => {
+    const btn = servedHtml.match(/<button class="zen-btn"[^>]*>/)[0];
+    const label = btn.match(/aria-label="([^"]*)"/)[1];
+    const title = btn.match(/title="([^"]*)"/)[1];
+    for (const t of [label, title]) {
+      expect(t).not.toMatch(/except Pomodoro|except the Pomodoro/i);
+      expect(t).toMatch(/hides?/i);
+      expect(t).toMatch(/sidebar/i);
+      expect(t).toMatch(/top row/i);
+    }
+    const js = servedHtml.match(/function toggleZen\(\) \{[\s\S]*?\n\}/)[0];
+    expect(js).not.toMatch(/except Pomodoro/i);
+    expect(js).toMatch(/aria-label/);
+  });
+
+  it('Focus pill is a plain label: no status dot, no claim of live state', () => {
+    const start = servedHtml.indexOf('id="presencePill"');
+    const block = servedHtml.slice(start, servedHtml.indexOf('id="offlinePill"'));
+    expect(block).not.toMatch(/status-dot/);
+    expect(block).not.toMatch(/protection (is )?active|session .{0,20}active/i);
+    expect(block).toMatch(/does not show/i);
+    expect(servedHtml).not.toMatch(/#presencePill \.status-dot/);
+  });
 });
