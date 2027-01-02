@@ -2682,9 +2682,11 @@ const serveTerms = async () => {
 <meta property="og:url" content="https://focusbro.net/terms.html" />
 <meta property="og:site_name" content="FocusBro" />
 <meta property="og:type" content="website" />
-<meta property="og:image" content="https://focusbro.net/og.png" /></head>
+<meta property="og:image" content="https://focusbro.net/og.png" /><style>nav a{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box}.skip{position:absolute;left:-9999px;top:0}.skip:focus{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box;left:8px;top:8px;background:#fff;color:#111827;padding:0 12px;z-index:10}</style></head>
 <body style="font-family:Arial,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111827;">
+<a class="skip" href="#main">Skip to main content</a>
 <nav><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a></nav>
+<main id="main">
 <h1>Terms of Service</h1><p style="color:#6b7280;">Last updated: December 8, 2026</p>
 <h2>Use of the service</h2><p>FocusBro is provided for lawful productivity and wellness support. You are responsible for how you use the app, your focus sessions, and any optional accountability check-ins you turn on.</p>
 <h2>No medical advice</h2><p>FocusBro is informational only. It is not medical, psychiatric, or crisis-care advice, and it does not diagnose or treat any condition. If you are in crisis, contact a local emergency service.</p>
@@ -2693,6 +2695,7 @@ const serveTerms = async () => {
 <h2>Availability and warranties</h2><p>FocusBro is provided on an &quot;as is&quot; and &quot;as available&quot; basis without warranties of any kind.</p>
 <h2>Limitation of liability</h2><p>To the extent permitted by law, FocusBro and its operators are not liable for indirect or consequential damages resulting from use of the service.</p>
 <h2>Contact</h2><p>Questions about these terms: <a href="mailto:support@focusbro.net">support@focusbro.net</a>.</p>
+</main>
 </body></html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
 };
@@ -2709,9 +2712,11 @@ const serveAbout = async () => {
 <meta property="og:url" content="https://focusbro.net/about.html" />
 <meta property="og:site_name" content="FocusBro" />
 <meta property="og:type" content="website" />
-<meta property="og:image" content="https://focusbro.net/og.png" /></head>
+<meta property="og:image" content="https://focusbro.net/og.png" /><style>nav a{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box}.skip{position:absolute;left:-9999px;top:0}.skip:focus{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box;left:8px;top:8px;background:#fff;color:#111827;padding:0 12px;z-index:10}</style></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
+<a class="skip" href="#main">Skip to main content</a>
 <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/contact.html">Contact</a></nav>
+<main id="main">
 <h1>About FocusBro</h1>
 
 <p>FocusBro is a browser-based focus and wellness toolkit. It brings together the small set of practices that reliably help people start work, stay with it, and recover between efforts: a Pomodoro timer, box and 4-7-8 breathing, a 5-4-3-2-1 grounding exercise, body scans, short movement breaks, a gratitude journal, and reminders to rest your eyes and drink water. Everything runs in the browser, so you can open a session and begin without installing anything or creating an account.</p>
@@ -2726,6 +2731,7 @@ const serveAbout = async () => {
 
 <h2>Who builds it</h2>
 <p>FocusBro is built and maintained by Latimer Woods Tech. If you have feedback, a bug report, or a request for a tool you wish existed, we would like to hear it &mdash; see the <a href="/contact.html">Contact</a> page. To understand how we handle data and advertising, read our <a href="/privacy.html">Privacy Policy</a>.</p>
+</main>
 </body></html>`;
   return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
 };
@@ -2767,10 +2773,11 @@ const serveContact = async () => {
   <meta property="og:site_name" content="FocusBro" />
   <meta property="og:type" content="website" />
   <meta property="og:image" content="https://focusbro.net/og.png" />
-</head>
+<style>nav a{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box}.skip{position:absolute;left:-9999px;top:0}.skip:focus{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box;left:8px;top:8px;background:#fff;color:#111827;padding:0 12px;z-index:10}</style></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
+<a class="skip" href="#main">Skip to main content</a>
   <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/privacy.html">Privacy</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a></nav>
-  <main>
+  <main id="main">
     <h1>Contact</h1>
 
     <p>FocusBro is built and maintained by Latimer Woods Tech. Email reaches the team directly.</p>
