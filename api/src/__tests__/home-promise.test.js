@@ -13,7 +13,10 @@
 
 import { describe, it, expect } from 'vitest';
 import worker, { homeVariantFor, shellHtml } from '../index.js';
-import servedHtml from '../html.js';
+import rawHtml from '../html.js';
+import { proHomeLineHtml, PRO_HOME_LINE_PLACEHOLDER } from '../pro.js';
+// The served shell is the built shell with the one Pro line filled in (home-pro-price.test.js).
+const servedHtml = rawHtml.replace(PRO_HOME_LINE_PLACEHOLDER, proHomeLineHtml);
 import config from '../config.js';
 import { isFeatureEnabled } from '../features.js';
 
