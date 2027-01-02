@@ -1673,11 +1673,19 @@ function buildMePageScript() {
     var gen = (startGuest.gen = (startGuest.gen || 0) + 1);
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var tmr = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (x) {} startGuest.gen = gen + 1; if (startGuest.pending === p) startGuest.pending = null; }, 15000);
-    var p = fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: ctl ? ctl.signal : undefined })
+    // One key per guest attempt, kept until it succeeds and sent with every Retry, so a lost
+    // reply never makes a second guest: the server answers the same key with the same guest.
+    if (!startGuest.key) {
+      var gk = '';
+      try { gk = crypto.randomUUID(); } catch (x) {}
+      startGuest.key = gk || ('g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12));
+    }
+    var p = fetch('/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ attempt_key: startGuest.key }), signal: ctl ? ctl.signal : undefined })
       .then(function (r) { return r.json().catch(function () { return {}; }).then(function (b) { return { ok: r.ok, status: r.status, b: b }; }); })
       .then(function (res) {
         if (gen !== startGuest.gen) { var le = new Error('timeout'); le.name = 'TimeoutError'; throw le; }
         if (!res.ok) { var ge = new Error(res.b.error || 'Could not start'); ge.status = res.status; throw ge; }
+        startGuest.key = null;
         ANONYMOUS = false; GUEST = true;
         hide(el('anonNote')); show(el('signout')); show(el('consentCard')); show(el('claimCard'));
         return res.b;
@@ -2636,7 +2644,7 @@ function buildMePageScript() {
                 timezone: tz,
                 attribution: ATTRIBUTION
               };
-              var sig = JSON.stringify([entry.title, whenText, repeat, persona, channel]);
+              var sig = JSON.stringify([entry.id || '', entry.title, whenText, repeat, persona, channel]);
               itemPayload.idempotency_key = keyFor(sig);
               var ctl = typeof AbortController === 'function' ? new AbortController() : null;
               return withDeadline(fetch('/api/commitments', { method: 'POST', headers: authHeaders(), body: JSON.stringify(itemPayload), signal: ctl ? ctl.signal : undefined })

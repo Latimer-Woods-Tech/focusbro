@@ -17,7 +17,7 @@ function extractFunction(source, name) {
   throw new Error('unbalanced braces extracting ' + name);
 }
 
-function harness(fetchImpl, { anonymous = false, startGuest = () => Promise.resolve() } = {}) {
+function harness(fetchImpl, { anonymous = false, startGuest = () => Promise.resolve(), entries = null } = {}) {
   const src = renderMePage();
   const mk = (value = '') => ({ value, textContent: '' });
   const nodes = {
@@ -34,7 +34,7 @@ function harness(fetchImpl, { anonymous = false, startGuest = () => Promise.reso
     body + '\nreturn { giveWord };'
   );
   const api = factory(el, fetchImpl, () => ({}), (n) => { if (n) n.shown = true; }, (n) => { if (n) n.shown = false; },
-    () => (nodes.title.value ? [{ title: nodes.title.value }] : []), anonymous, 'test', startGuest,
+    () => (entries || (nodes.title.value ? [{ title: nodes.title.value }] : [])), anonymous, 'test', startGuest,
     () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, {}, Intl);
   return { api, nodes, shown };
 }
@@ -161,5 +161,15 @@ describe('Give my word: guest, in-flight, idempotency, deadline', () => {
     expect(h.nodes.commitErr.textContent).toMatch(/took too long/i);
     expect(h.shown(h.nodes.commitRetry)).toBe(true);
     expect(h.nodes.title.value).toBe('Call the dentist');
+  });
+  it('two slots with the same title get different idempotency keys', async () => {
+    const keys = [];
+    let n = 0;
+    const h = harness((url, init) => { keys.push(JSON.parse(init.body).idempotency_key); return ++n === 1 ? Promise.reject(new TypeError('lost reply')) : Promise.resolve(res(201, { message: 'Got it' })); },
+      { entries: [{ id: 'title', title: 'Call the dentist' }, { id: 'title2', title: 'Call the dentist' }] });
+    await h.api.giveWord();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[0]).not.toBe(keys[1]);
   });
 });

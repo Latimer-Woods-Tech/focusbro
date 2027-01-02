@@ -67,4 +67,22 @@ describe('startGuest deadline, late reply and single flight', () => {
     await c;
     expect(calls).toBe(2);
   });
+
+  it('every Retry sends the same attempt key until one succeeds, then a new one', async () => {
+    const keys = [];
+    let fail = true;
+    const h = harness((url, init) => {
+      keys.push(JSON.parse(init.body).attempt_key);
+      return Promise.resolve(fail ? { ok: false, status: 503, json: () => Promise.resolve({}) } : { ok: true, status: 201, json: () => Promise.resolve({}) });
+    });
+    await h.startGuest().catch(() => {});
+    await h.startGuest().catch(() => {});
+    fail = false;
+    await h.startGuest();
+    await h.startGuest();
+    expect(keys[0]).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toBe(keys[0]);
+    expect(keys[3]).not.toBe(keys[0]);
+  });
 });
