@@ -24,7 +24,7 @@ import { registerPushRoutes } from './push-routes.js';
 import { renderMePage } from './me.js';
 import { serveAudio } from './audio.js';
 import { registerReportRoutes, renderReportPage } from './report.js';
-import { registerProRoutes, isNativeAppRequest } from './pro.js';
+import { registerProRoutes, isNativeAppRequest, proConfigured, proHomeLineHtml, PRO_HOME_LINE_PLACEHOLDER } from './pro.js';
 import { registerAccountDeleteRoutes } from './account-delete.js';
 import { renderPrivacyPage } from './privacy.js';
 import {
@@ -2630,9 +2630,10 @@ export function homeVariantFor(env, url) {
 
 /** The served shell, stamped with the home variant when it is not the default. */
 export function shellHtml(env, url) {
+  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''));
   return homeVariantFor(env, url) === 'promise'
-    ? htmlContent.replace('<body>', '<body data-home="promise">')
-    : htmlContent;
+    ? page.replace('<body>', '<body data-home="promise">')
+    : page;
 }
 
 router.get('/', async (request, env) => {
@@ -3117,7 +3118,11 @@ async function stampNativeApp(response, request) {
     const html = await response.text();
     headers.delete('Content-Length');
     let body = html;
-    if (isNativeAppRequest(request) && !/<html[^>]*data-native-app/i.test(body)) body = body.replace(/<html(?=[\s>])/i, '<html data-native-app="app"');
+    if (isNativeAppRequest(request)) {
+      // Google Play + Apple 3.1.1: no price in the app's markup, not merely hidden by CSS.
+      body = body.replace(/<!--pro-home-->[\s\S]*?<!--\/pro-home-->/g, '');
+      if (!/<html[^>]*data-native-app/i.test(body)) body = body.replace(/<html(?=[\s>])/i, '<html data-native-app="app"');
+    }
     return new Response(body, init);
   } catch (err) {
     console.error('[native-app] stamp failed:', err && err.message);

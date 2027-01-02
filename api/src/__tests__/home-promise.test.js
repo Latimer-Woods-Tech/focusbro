@@ -13,7 +13,10 @@
 
 import { describe, it, expect } from 'vitest';
 import worker, { homeVariantFor, shellHtml } from '../index.js';
-import servedHtml from '../html.js';
+import rawHtml from '../html.js';
+import { PRO_HOME_LINE_PLACEHOLDER } from '../pro.js';
+// With Pro not purchasable (these tests' env has no Stripe key) the served shell is the built shell minus the placeholder; see home-pro-price.test.js.
+const servedHtml = rawHtml.replace(PRO_HOME_LINE_PLACEHOLDER, '');
 import config from '../config.js';
 import { isFeatureEnabled } from '../features.js';
 
