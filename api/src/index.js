@@ -2637,7 +2637,7 @@ export const BUILD_ID_PLACEHOLDER = '<!--BUILD_ID-->';
  */
 export function buildIdHtml(env) {
   const sha = String((env && env.BUILD_SHA) || '').trim().toLowerCase();
-  if (!/^[0-9a-f]{7,40}$/.test(sha)) return '';
+  if (!/^[0-9a-f]{8,40}$/.test(sha)) return '';
   return `<span class="build-id">Build ${sha.slice(0, 8)}</span>`;
 }
 

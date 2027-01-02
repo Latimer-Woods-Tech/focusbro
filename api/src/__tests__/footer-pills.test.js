@@ -53,4 +53,15 @@ describe('header status pills explain themselves', () => {
       expect(servedHtml.slice(start, start + 700)).toMatch(/<span class="sr-only">[^<]{12,}<\/span>/);
     });
   }
+
+  it('the keep-awake explanation does not promise the screen is kept on (wake lock can be unsupported or denied)', () => {
+    const start = servedHtml.indexOf('id="awakePill"');
+    const block = servedHtml.slice(start - 120, start + 900);
+    const title = block.match(/title="([^"]*)"/)[1];
+    const sr = block.match(/<span class="sr-only">([^<]*)<\/span>/)[1];
+    for (const t of [title, sr]) {
+      expect(t).toMatch(/trying to keep/i);
+      expect(t).not.toMatch(/is keeping your screen|is kept on|kept on,/i);
+    }
+  });
 });

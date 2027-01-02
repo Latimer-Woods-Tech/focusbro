@@ -18,7 +18,7 @@ describe('build id stamping', () => {
     expect(f).toContain('Build deadbeef');
     expect(f).not.toContain('8a350ef0');
   });
-  for (const [label, e] of [['unset', {}], ['development', { BUILD_SHA: 'development' }], ['empty', { BUILD_SHA: '' }], ['non-hex', { BUILD_SHA: 'dev-unreleased' }]]) {
+  for (const [label, e] of [['unset', {}], ['development', { BUILD_SHA: 'development' }], ['empty', { BUILD_SHA: '' }], ['non-hex', { BUILD_SHA: 'dev-unreleased' }], ['7 hex chars', { BUILD_SHA: '8a350ef' }]]) {
     it(`renders nothing when BUILD_SHA is ${label}`, () => {
       expect(buildIdHtml(e)).toBe('');
       const f = foot(shellHtml(e, 'https://focusbro.net/'));
