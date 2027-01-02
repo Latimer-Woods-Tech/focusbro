@@ -87,9 +87,12 @@ export function renderPrivacyPage() {
 <meta property="og:url" content="https://focusbro.net/privacy.html" />
 <meta property="og:site_name" content="FocusBro" />
 <meta property="og:type" content="website" />
-<meta property="og:image" content="https://focusbro.net/og.png" /></head>
+<meta property="og:image" content="https://focusbro.net/og.png" /><style>a{display:inline-block;min-height:44px;line-height:44px;box-sizing:border-box}.skip{position:absolute;left:-9999px;top:0}.skip:focus{left:8px;top:8px;background:#fff;color:#111827;padding:0 12px;z-index:10}</style></head>
 <body style="font-family:Arial,Helvetica,sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.65;color:#111827;">
+<a class="skip" href="#main">Skip to main content</a>
 <nav style="font-size:14px;color:#374151;"><a href="/">Home</a> | <a href="/terms.html">Terms</a> | <a href="/about.html">About</a> | <a href="/contact.html">Contact</a> | <a href="/account/delete">Delete your account</a></nav>
+<main id="main">
 ${privacyPolicyBody()}
+</main>
 </body></html>`;
 }
