@@ -24,7 +24,7 @@ import { registerPushRoutes } from './push-routes.js';
 import { renderMePage } from './me.js';
 import { serveAudio } from './audio.js';
 import { registerReportRoutes, renderReportPage } from './report.js';
-import { registerProRoutes, isNativeAppRequest, proHomeLineHtml, PRO_HOME_LINE_PLACEHOLDER } from './pro.js';
+import { registerProRoutes, isNativeAppRequest, proConfigured, proHomeLineHtml, PRO_HOME_LINE_PLACEHOLDER } from './pro.js';
 import { registerAccountDeleteRoutes } from './account-delete.js';
 import { renderPrivacyPage } from './privacy.js';
 import {
@@ -2630,7 +2630,7 @@ export function homeVariantFor(env, url) {
 
 /** The served shell, stamped with the home variant when it is not the default. */
 export function shellHtml(env, url) {
-  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, proHomeLineHtml);
+  const page = htmlContent.replace(PRO_HOME_LINE_PLACEHOLDER, () => (proConfigured(env) ? proHomeLineHtml() : ''));
   return homeVariantFor(env, url) === 'promise'
     ? page.replace('<body>', '<body data-home="promise">')
     : page;
