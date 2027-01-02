@@ -2402,7 +2402,7 @@
     .header { padding: 12px 20px; }
   }
   @media (max-width: 680px) {
-    .app-nav { background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(16px); border-top: 1px solid var(--border); }
+    .app-nav { background: var(--bg); backdrop-filter: none; border-top: 1px solid var(--border); }
     .nav-item { font-size: 20px; }
     .nav-item.active::before { left: 30%; right: 30%; top: 0; bottom: auto; width: auto; height: 2px; border-radius: 0 0 2px 2px; }
     .accountability-hero { margin: 14px 12px 14px; width: calc(100% - 24px); padding: 24px 18px 18px; border-radius: 16px; }
@@ -2479,6 +2479,26 @@
   @media (max-width: 680px) {
     html { scroll-padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 8px); }
     a, button, input, select, textarea, [tabindex], summary { scroll-margin-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 8px); }
+  }
+
+  /* iOS device pass 2027-01-02: opaque tab bar, nothing scrolls under it, no input zoom */
+  :root { --tabbar-h: 56px; }
+  @media (max-width: 680px) {
+    .app-nav { height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); padding-bottom: env(safe-area-inset-bottom, 0px); box-sizing: border-box; }
+    .app-shell { padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 8px); }
+    html { scroll-padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 8px); }
+  }
+  /* iOS zooms any focused control under 16px and stays zoomed; zoom itself stays enabled */
+  @media (max-width: 680px), (pointer: coarse) {
+    input, select, textarea { font-size: 16px !important; }
+  }
+  /* landscape phones: short bar, icon and label side by side, labels not clipped */
+  @media (orientation: landscape) and (max-height: 500px) and (max-width: 680px) {
+    :root { --tabbar-h: 48px; }
+    .app-nav { height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); align-items: center; }
+    .nav-item { flex-direction: row; gap: 6px; height: 44px; max-width: 120px; font-size: 18px; }
+    .nav-item .nav-label { font-size: 11px; line-height: 1.2; overflow: visible; }
+    .app-shell { padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 8px); }
   }
 </style>
 </head>
